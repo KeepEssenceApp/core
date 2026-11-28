@@ -659,6 +659,78 @@ describe("core#24: the built-in assistant's summary does not give the digest's c
     });
   }
 
+  // Project's ruling 7244142418 (QA's request on f5c92ac): a topic clause in front does not turn a later count of the day's saves into the digest's
+  // count. One named case per sentence of the ruling, each language asserted and not assumed, so none rests on a row in a shared table.
+  // The four negatives: asked once more (two calls, never a third on later ticks), the correction names the scope, the second answer is what is stored,
+  // and both calls are on record (the usage shown, and usage_records: 2 x 120/40). The two controls, whose saving is part of the verb's object:
+  // one call, stored as the model wrote it, one call on record. The Chinese cases run on a Chinese account and get a Chinese second answer.
+  const accountOf = async (lang: "en" | "zh") => {
+    const day = await dayOf(3, lang);
+    if (lang === "zh") expect((await call(day.off, "PATCH", "/v1/settings", { token: day.ann.token, body: { always_my_language: true } })).status).toBe(200);
+    return day;
+  };
+  const ticks = async (env: any) => {
+    for (let n = 0; n < 3; n++) {
+      advance(60_000);
+      await runMinute(env);
+    }
+  };
+
+  for (const [lang, first, second] of [
+    ["en", "This digest covers tea, and you saved a grand total of three items today.", "This digest covers 3 items."],
+    ["zh", "本期摘要涵盖茶艺，你今天存入的内容共3条。", "这份每日摘要汇总了3条解读。"],
+    ["en", "This digest covers tea and you saved a grand total of three items today.", "This digest covers 3 items."],
+    ["zh", "本期摘要涵盖茶艺和咖啡，你今天存入的内容共3条。", "这份每日摘要汇总了3条解读。"],
+  ] as const) {
+    it(`ruling 7244142418, negative (${lang}): two calls, two on record, the second answer is stored: ${first}`, async () => {
+      const { ann } = await accountOf(lang);
+      const calls: any[] = [];
+      const env = makeEnv({ ...LLM, OUTBOUND: answering(calls, [first, second]) });
+      await runMinute(env);
+      const asked = calls.filter(isDigest);
+      expect(asked).toHaveLength(2);
+      expect(contentOf(asked[0]).correction).toBeUndefined();
+      expect(contentOf(asked[1]).correction).toMatch(/3 is how many this digest covers, not how many were saved that day/);
+      const d = await digestOf(env, ann.token);
+      expect(d.summary).toBe(second);
+      expect(d.summary).not.toBe(first);
+      expect(d.question).toBe(QUESTION);
+      await ticks(env);
+      expect(calls.filter(isDigest)).toHaveLength(2);
+      expect(await usageOf(env, ann.token)).toMatchObject({ calls: 2 });
+      const rows = await recorded(env);
+      expect(rows.reduce((n, r) => n + r.calls, 0)).toBe(2);
+      expect(rows.reduce((n, r) => n + r.input_tokens, 0)).toBe(240);
+      expect(rows.reduce((n, r) => n + r.output_tokens, 0)).toBe(80);
+    });
+  }
+
+  for (const [lang, summary] of [
+    ["en", "This digest covers the items you saved today, a total of 3 items."],
+    ["zh", "本期摘要涵盖你今天存入的内容，共3条。"],
+  ] as const) {
+    it(`ruling 7244142418, control (${lang}): the saving is the verb's object, so one call, stored as written, one on record: ${summary}`, async () => {
+      const { ann } = await accountOf(lang);
+      const calls: any[] = [];
+      // A second answer is available and would be stored if the check asked again; it must never be asked for.
+      const env = makeEnv({ ...LLM, OUTBOUND: answering(calls, [summary, "A second answer that must not be asked for."]) });
+      await runMinute(env);
+      const asked = calls.filter(isDigest);
+      expect(asked).toHaveLength(1);
+      expect(contentOf(asked[0]).correction).toBeUndefined();
+      const d = await digestOf(env, ann.token);
+      expect(d.summary).toBe(summary);
+      expect(d.question).toBe(QUESTION);
+      await ticks(env);
+      expect(calls.filter(isDigest)).toHaveLength(1);
+      expect(await usageOf(env, ann.token)).toMatchObject({ calls: 1 });
+      const rows = await recorded(env);
+      expect(rows.reduce((n, r) => n + r.calls, 0)).toBe(1);
+      expect(rows.reduce((n, r) => n + r.input_tokens, 0)).toBe(120);
+      expect(rows.reduce((n, r) => n + r.output_tokens, 0)).toBe(40);
+    });
+  }
+
   it("a wrong number is still refused as before, in the digest's own words too: asked once more, with both numbers", async () => {
     const { ann } = await dayOf(16);
     const calls: any[] = [];
