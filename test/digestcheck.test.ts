@@ -1,7 +1,7 @@
 // core#3 / internal-qa #27: a daily digest's summary does not state a count that is not the digest's.
 // The pure rule; the digest flow is in digest-count.test.ts. Every sentence here is made up.
 import { describe, expect, it } from "vitest";
-import { fallbackSummary, mismatchReason, statedTotals, wrongTotal } from "../src/services/digestcheck";
+import { builtinCorrection, fallbackSummary, mismatchReason, statedTotals, wrongScope, wrongTotal } from "../src/services/digestcheck";
 
 describe("the numbers a summary states as how many items it covers", () => {
   it("English: digits and number words, before or after the item word", () => {
@@ -215,5 +215,154 @@ describe("core#18 review: the digest's own count, said next to another count or 
     expect(wrongTotal("这份每日摘要汇总了15条：3条讲茶，12条讲咖啡。", 16)).toBe(15);
     expect(wrongTotal("This digest covers 15 items, which span tea and coffee.", 16)).toBe(15);
     expect(wrongTotal("这份每日摘要汇总了15条关于茶的解读。", 16)).toBe(15);
+  });
+});
+
+// core#24 / internal-qa #27 (Project's ruling 7243783544): the snapshot says how many items THIS digest covers; it cannot say how many
+// were saved that day. A count framed as saved is the wrong scope for the built-in assistant even when the number is the snapshot's.
+// Every sentence is made up, except the one QA observed on the deployed digest of 2026-11-28 (snapshot 3, a fourth item saved at 23:06).
+describe("core#24: a count framed as saved is the wrong scope, even when it equals the snapshot", () => {
+  it("the observed sentence and the ruling's other examples: the number is found, and the number check alone lets them through", () => {
+    const cases: [string, number][] = [
+      ["Three items were saved on 2026-11-28.", 3], // QA's observed sentence
+      ["You saved 16 items today.", 16],
+      ["今天存入了3条。", 3],
+      ["今天共存了3条内容。", 3],
+    ];
+    for (const [text, total] of cases) {
+      expect(`${text} => ${wrongScope(text)}`).toBe(`${text} => ${total}`);
+      // Before core#24 this was the whole check, and the number was right: it passed. That is the fault.
+      expect(`${text} => ${wrongTotal(text, total)}`).toBe(`${text} => null`);
+    }
+  });
+
+  it("the other ways to say the day's saves, en and zh: saved / collected / captured / added / came in, 存入 / 存了 / 保存 / 收藏 / 收集 / 记录", () => {
+    const framed: [string, number][] = [
+      ["You saved a total of 3 items today.", 3],
+      ["You saved about three things.", 3],
+      ["3 items were saved on 2026-11-28.", 3],
+      ["Sixteen things have been collected so far.", 16],
+      ["You collected 3 articles.", 3],
+      ["You captured 3 links today.", 3],
+      ["You added just 1 item.", 1],
+      ["3 items came in today.", 3],
+      ["A total of 3 items were saved today.", 3],
+      ["Today you saved 3 items, mostly about tea and brewing.", 3],
+      ["今天存入了 15 条，大多和茶有关。", 15],
+      ["今天存入了十五条。", 15],
+      ["总共存入了 16 条内容。", 16],
+      ["当天保存了3条。", 3],
+      ["今天收藏了3篇文章。", 3],
+      ["今天收集了3条。", 3],
+      ["今天记录了3条。", 3],
+      ["15 条已存入。", 15],
+      ["3条内容被保存。", 3],
+      ["摘要显示今天存入了3条。", 3], // the digest named, but the count is still the day's saves
+      ["This digest shows you saved 3 items today.", 3],
+    ];
+    for (const [text, n] of framed) expect(`${text} => ${wrongScope(text)}`).toBe(`${text} => ${n}`);
+  });
+
+  it("a saved count among other sentences is still found, and the first one is named", () => {
+    expect(wrongScope("This digest covers 3 items. You saved 3 items today.")).toBe(3);
+    expect(wrongScope("Mostly tea. Three items were saved on 2026-11-28, and 5 minutes of reading in total.")).toBe(3);
+    expect(wrongScope("今天存入了3条。这份每日摘要汇总了3条解读。")).toBe(3);
+  });
+
+  it("what the digest covers, no number, and the digest's own sentences are not the wrong scope", () => {
+    for (const text of [
+      "This digest covers 3 items.",
+      "This digest covers three items, mostly about tea.",
+      "Today's digest covers 16 analyses.",
+      "It covers a total of 16 links.",
+      "The summary covered 3 items.",
+      "这份每日摘要汇总了3条解读。",
+      "本份摘要涵盖了十五条讲茶的内容。",
+      "这份摘要包含了15条与茶有关的解读。",
+      "A short note on brewing tea.",
+      "You saved a lot today, mostly about tea.",
+      "",
+    ]) expect(`${text} => ${wrongScope(text)}`).toBe(`${text} => null`);
+    for (const total of [1, 2, 3, 16, 200]) {
+      for (const lang of ["en", "zh"] as const) {
+        const s = fallbackSummary(total, lang);
+        expect(`${lang} ${total} ${wrongScope(s)} ${builtinCorrection(s, total)}`).toBe(`${lang} ${total} null null`);
+      }
+    }
+  });
+
+  it("when the digest is what covers the count, the verb of scope decides, even if the items are said to have been saved", () => {
+    for (const text of ["This digest covers 3 items saved on 2026-11-28.", "This digest covers 3 items saved today.", "这份每日摘要汇总了3条今天存入的解读。"]) {
+      expect(`${text} => ${wrongScope(text)}`).toBe(`${text} => null`);
+    }
+    // ... and a summary that says both still has its saved count found.
+    expect(wrongScope("This digest covers 3 items. Three items were saved on 2026-11-28.")).toBe(3);
+  });
+
+  it("the controls from core#18 stay as they were: subsets, partitions, another quantity, a topic or a source are not the day's saves", () => {
+    for (const text of [
+      "这份每日摘要汇总了16条。其中共3条讲茶。",
+      "This digest covers 3 items about tea and 13 about coffee.",
+      "This digest covers 16 items. Of these, 3 items were saved from videos.",
+      "This digest covers 16 items, including 3 items saved from videos.",
+      "Steep the tea for a total of 5 minutes.",
+      "This digest covers 16 items. The reading adds up to a total of 3 hours.",
+      "这份每日摘要汇总了16条。茶叶合计50克。",
+      "这份每日摘要汇总了16条。阅读时间共3个小时。",
+    ]) expect(`${text} => ${wrongScope(text)}`).toBe(`${text} => null`);
+    // A part said alone, with no whole stated, is no claim at all.
+    for (const text of ["You saved 3 items about tea.", "今天存入了3条讲茶的，13条讲咖啡的。"]) expect(`${text} => ${wrongScope(text)}`).toBe(`${text} => null`);
+    // A whole saved count with a part after it: the whole is still the wrong scope; the part is not.
+    expect(wrongScope("今天存入了16条，其中存入了3条视频。")).toBe(16);
+  });
+
+  it("the edges the ruling does not name stay as they were: a bare total, and a count of analyses, name no saving", () => {
+    for (const text of ["共 3 条，其中有几条值得读。", "A total of 3 items, none urgent.", "3 items in total.", "解读了约两篇。", "Two items were analysed."]) {
+      expect(`${text} => ${wrongScope(text)}`).toBe(`${text} => null`);
+    }
+  });
+
+  it("a wrong number is still the number check's: the same words with a number that is not the digest's are refused as before", () => {
+    const wrong: [string, number][] = [
+      ["This digest covers 15 items, which span tea and coffee.", 15],
+      ["You saved 15 items today.", 15],
+      ["这份每日摘要汇总了15条关于茶的解读。", 15],
+      ["Three items were saved on 2026-11-28.", 3],
+    ];
+    for (const [text, n] of wrong) expect(`${text} => ${wrongTotal(text, 16)}`).toBe(`${text} => ${n}`);
+    expect(statedTotals("Three items were saved on 2026-11-28.")).toEqual([3]);
+  });
+});
+
+describe("core#24: the correction the built-in assistant sends back", () => {
+  it("is null for a summary that agrees: the digest's own count, no number, a subset or another quantity", () => {
+    for (const [text, total] of [
+      ["This digest covers 3 items.", 3],
+      ["这份每日摘要汇总了3条解读。", 3],
+      ["A short note on brewing tea.", 3],
+      ["This digest covers 3 items about tea and 13 about coffee.", 16],
+      ["This digest covers 16 items. Steep the tea for a total of 5 minutes.", 16],
+    ] as const) expect(`${text} => ${builtinCorrection(text, total)}`).toBe(`${text} => null`);
+  });
+
+  it("a number that is not the digest's: names both numbers, and says the number may be said only as what the digest covers", () => {
+    const c = builtinCorrection("You saved 15 items today.", 16)!;
+    expect(c).toContain("15");
+    expect(c).toContain("16");
+    expect(c).toMatch(/this digest covers 16 items/);
+    expect(c).toMatch(/not that 16 were saved/);
+    expect(c).toMatch(/no number/);
+  });
+
+  it("the digest's number said as how many were saved: says it counts what the digest covers, not the day's saves, and asks for that or no number", () => {
+    const c = builtinCorrection("Three items were saved on 2026-11-28.", 3)!;
+    expect(c).toContain("3 items were saved");
+    expect(c).toMatch(/3 is how many this digest covers, not how many were saved that day/);
+    expect(c).toMatch(/say that this digest covers 3 items, or give no number/);
+    expect(builtinCorrection("今天存入了3条。", 3)).toContain("3 items were saved");
+  });
+
+  it("a wrong number wins when a summary has both faults: its correction already carries the scope", () => {
+    expect(builtinCorrection("You saved 15 items today. Three items were saved.", 16)).toMatch(/^Your summary said 15 items, but this digest covers 16\./);
   });
 });

@@ -66,7 +66,7 @@ describe("QA #25 export", () => {
     const digest = doc.digests[0];
     expect(digest.day).toBe("2026-11-24");
     expect(digest.read).toBe(false);
-    expect(digest.summary).toBe("You saved 2 things today.");
+    expect(digest.summary).toBe("This digest covers 2 things.");
     expect(digest.question).toBe("What would you brew tomorrow?");
     expect(digest.entries.map((e: any) => e.item_id).sort()).toEqual([...itemIds].sort());
     expect(digest.worth).toHaveLength(2);

@@ -20,6 +20,14 @@
 // A summary that does not agree is never stored: the built-in assistant asks once more,
 // then writes the sentence itself from the snapshot (see fallbackSummary); another assistant is
 // refused with the reason, as the contract says for a result that breaks a field rule.
+//
+// What the number counts is a second question (core#24, internal-qa #27): the snapshot says how many items THIS digest covers,
+// it cannot say how many were saved that day (an item saved after the digest was written is not in it). So for the built-in
+// assistant only, a whole-set count framed as saved ("You saved 3 items today", "Three items were saved on 2026-11-28",
+// "今天存入了3条") is the wrong scope even when the number equals the snapshot's: see wrongScope and builtinCorrection. The
+// same counts said as what the digest covers ("This digest covers 3 items", "这份每日摘要汇总了3条解读") are fine, and so is no
+// number. This is a guard on the forms statedTotals already finds; it adds none, and wrongTotal (which another assistant's
+// result is checked with: the contract only refuses a different number) is not touched by it.
 
 const EN_ONES: Record<string, number> = {
   zero: 0, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12,
@@ -96,22 +104,33 @@ const WHOLE_DAY_ZH = /今天|今日|当天|本日|这份|摘要|每日|全部|�
 
 const NOT_A_COUNT_ZH = "(?!小时|钟头|月|星期|礼拜|分钟|秒|人|步|克|斤|公斤|毫升|升|元|块|度|岁|次|遍)";
 
-/** Each pattern has the number in its first capture group. They find a number stated as the total, never one that is only near an item word. */
-const PATTERNS: { re: RegExp; tier: Tier; after: RegExp; scope?: RegExp }[] = [
+/**
+ * Said by the matched words themselves (never by what is near them): the number is how many were SAVED, the owner's own act
+ * (saved, collected, captured, added, came in; 存入, 存了, 保存, 收藏, 收集, 记录), as opposed to what a digest takes in
+ * (covers, summarised, 汇总, 涵盖, 包含) or what is done to an item afterwards (analysed, 解读, 分析).
+ */
+const SAVED_VERB_EN = /^(?:saved|collected|captured|added)\b/i;
+const SAVED_END_EN = /(?:saved|collected|captured|added|came\s+in)$/i;
+const SAVED_VERB_ZH = /^(?:存入|存了|收藏|收集|保存|记录)/;
+const SAVED_IN_ZH = /存入|收集|保存/;
+const SAVED_END_ZH = /(?:存入|收集|保存)$/;
+
+/** Each pattern has the number in its first capture group. They find a number stated as the total, never one that is only near an item word. `saved` is tested on the matched words: does it frame the number as how many were saved. */
+const PATTERNS: { re: RegExp; tier: Tier; after: RegExp; scope?: RegExp; saved?: RegExp }[] = [
   // saved 15 items / saved a total of fifteen things / covers about 16 links
-  { re: new RegExp(`\\b${EN_SAVE_VERB}\\s+(?:(?:a\\s+)?total\\s+of\\s+|about\\s+|around\\s+|roughly\\s+|only\\s+|just\\s+|exactly\\s+)?(${EN_NUM})\\s+(?:new\\s+|different\\s+|separate\\s+)?${EN_THING}\\b`, "dgi"), tier: "whole", after: TOPIC_AFTER_EN, scope: SCOPE_VERB_EN },
+  { re: new RegExp(`\\b${EN_SAVE_VERB}\\s+(?:(?:a\\s+)?total\\s+of\\s+|about\\s+|around\\s+|roughly\\s+|only\\s+|just\\s+|exactly\\s+)?(${EN_NUM})\\s+(?:new\\s+|different\\s+|separate\\s+)?${EN_THING}\\b`, "dgi"), tier: "whole", after: TOPIC_AFTER_EN, scope: SCOPE_VERB_EN, saved: SAVED_VERB_EN },
   // 15 items were saved / 15 things have been collected
-  { re: new RegExp(`\\b(${EN_NUM})\\s+(?:new\\s+)?${EN_THING}\\s+(?:were\\s+|was\\s+|have\\s+been\\s+|got\\s+)?(?:saved|collected|captured|added|analy[sz]ed|summari[sz]ed|came\\s+in)\\b`, "dgi"), tier: "whole", after: SOURCE_AFTER_EN },
+  { re: new RegExp(`\\b(${EN_NUM})\\s+(?:new\\s+)?${EN_THING}\\s+(?:were\\s+|was\\s+|have\\s+been\\s+|got\\s+)?(?:saved|collected|captured|added|analy[sz]ed|summari[sz]ed|came\\s+in)\\b`, "dgi"), tier: "whole", after: SOURCE_AFTER_EN, saved: SAVED_END_EN },
   // a total of 15 items / a total of 15 across the day: the thing counted is the items, or the whole day is said
   { re: new RegExp(`\\btotal\\s+of\\s+(${EN_NUM})(?=\\s+(?:new\\s+)?${EN_THING}\\b|\\s+(?:across|over|during|within|for)\\s+(?:the|this|that|all)\\s+(?:day|digest|summary)\\b|\\s+(?:today|altogether|overall|in\\s+all|in\\s+total)\\b)`, "dgi"), tier: "whole", after: TOPIC_AFTER_EN },
   // 16 items in total / 15 things altogether
   { re: new RegExp(`\\b(${EN_NUM})\\s+${EN_THING}\\s+(?:in\\s+total|in\\s+all|altogether|overall)\\b`, "dgi"), tier: "whole", after: TOPIC_AFTER_EN },
   // 共 15 条 / 一共有十五条 / 总共存入了 15 条 : the unit is the items' (not 小时, 克 ...), and the word is a bare one
-  { re: new RegExp(`(?:共计|合计|总计|一共|总共|共)\\s*(?:有|是|为|存入了?|收集了?|保存了?|解读了?)?\\s*(${ZH_NUM})\\s*${ZH_UNIT}${NOT_A_COUNT_ZH}`, "dg"), tier: "bare", after: TOPIC_AFTER_ZH },
+  { re: new RegExp(`(?:共计|合计|总计|一共|总共|共)\\s*(?:有|是|为|存入了?|收集了?|保存了?|解读了?)?\\s*(${ZH_NUM})\\s*${ZH_UNIT}${NOT_A_COUNT_ZH}`, "dg"), tier: "bare", after: TOPIC_AFTER_ZH, saved: SAVED_IN_ZH },
   // 存入了 15 条 / 解读了约十五篇
-  { re: new RegExp(`${ZH_SAVE_VERB}\\s*(?:共|总共|一共|大约|约|差不多)?\\s*(${ZH_NUM})\\s*${ZH_UNIT}${NOT_A_COUNT_ZH}`, "dg"), tier: "whole", after: TOPIC_AFTER_ZH, scope: SCOPE_VERB_ZH },
+  { re: new RegExp(`${ZH_SAVE_VERB}\\s*(?:共|总共|一共|大约|约|差不多)?\\s*(${ZH_NUM})\\s*${ZH_UNIT}${NOT_A_COUNT_ZH}`, "dg"), tier: "whole", after: TOPIC_AFTER_ZH, scope: SCOPE_VERB_ZH, saved: SAVED_VERB_ZH },
   // 15 条已存入 / 15 条内容被收集
-  { re: new RegExp(`(${ZH_NUM})\\s*${ZH_UNIT}\\s*(?:内容|条目|解读|链接|文章)?\\s*(?:已经|已|都)?\\s*(?:被)?(?:存入|收集|保存|解读|汇总)`, "dg"), tier: "whole", after: TOPIC_AFTER_ZH },
+  { re: new RegExp(`(${ZH_NUM})\\s*${ZH_UNIT}\\s*(?:内容|条目|解读|链接|文章)?\\s*(?:已经|已|都)?\\s*(?:被)?(?:存入|收集|保存|解读|汇总)`, "dg"), tier: "whole", after: TOPIC_AFTER_ZH, saved: SAVED_END_ZH },
 ];
 
 /** The sentences of a summary, with where each stands. */
@@ -119,12 +138,18 @@ function sentences(text: string): { start: number; end: number }[] {
   return [...text.matchAll(/[^.!?;。！？；\n]+/g)].map((m) => ({ start: m.index!, end: m.index! + m[0].length }));
 }
 
-/** The numbers the summary states as how many items were saved or covered, in the order they appear. */
-export function statedTotals(summary: string): number[] {
+/**
+ * A number stated as the total, with how it is framed: `saved` when some pattern that found it says it is how many were saved,
+ * `covers` when some pattern that found it says what the digest covers (a verb of scope). A claim can be both ("This digest
+ * covers 3 items saved on 2026-11-28": the digest's count, said of items that were saved); then the verb of scope decides.
+ */
+type Claim = { at: number; n: number; saved: boolean; covers: boolean };
+
+function claims(summary: string): Claim[] {
   const all = sentences(summary);
   // Keyed by where the number itself stands: two patterns that find the same number found one claim.
-  const found = new Map<number, number>();
-  for (const { re, tier, after, scope } of PATTERNS) {
+  const found = new Map<number, Claim>();
+  for (const { re, tier, after, scope, saved } of PATTERNS) {
     for (const m of summary.matchAll(re)) {
       const n = toNumber(m[1]);
       const at = m.indices?.[1]?.[0];
@@ -142,15 +167,54 @@ export function statedTotals(summary: string): number[] {
       if (SUBSET_BEFORE.test(before) || (ofTheDigest ? after.test(rest) && PARTITION_AFTER.test(rest) : after.test(rest))) continue;
       // A bare total word is about the whole day only in the first sentence or beside a whole-day word.
       if (tier === "bare" && sentenceIndex > 0 && !WHOLE_DAY_ZH.test(before)) continue;
-      found.set(at, n);
+      const prev = found.get(at);
+      found.set(at, {
+        at,
+        n,
+        saved: (prev?.saved ?? false) || (saved?.test(m[0]) ?? false),
+        covers: (prev?.covers ?? false) || (scope?.test(m[0]) ?? false),
+      });
     }
   }
-  return [...found.entries()].sort((a, b) => a[0] - b[0]).map(([, n]) => n);
+  return [...found.values()].sort((a, b) => a.at - b.at);
+}
+
+/** The numbers the summary states as how many items were saved or covered, in the order they appear. */
+export function statedTotals(summary: string): number[] {
+  return claims(summary).map((c) => c.n);
 }
 
 /** The first number the summary states as the total that is not `total`; null when it states none, or only the right one. */
 export function wrongTotal(summary: string, total: number): number | null {
   return statedTotals(summary).find((n) => n !== total) ?? null;
+}
+
+/**
+ * The first number the summary states as how many items were SAVED (the day's saves, "today", "on 2026-11-28"); null when it
+ * states none. The snapshot gives how many this digest covers and cannot give that, so such a sentence is the wrong scope even
+ * when its number is the snapshot's (core#24): an item saved after the digest was written makes it false. A number said as what
+ * the digest covers ("This digest covers 3 items"), a subset, another quantity and prose without a number are not found here;
+ * neither is a bare total ("共 3 条", "a total of 3 items") or an analysis count, which name no saving.
+ */
+export function wrongScope(summary: string): number | null {
+  return claims(summary).find((c) => c.saved && !c.covers)?.n ?? null;
+}
+
+/**
+ * What the built-in assistant tells the model when its summary will not do (a number that is not the digest's, or the digest's
+ * number said as how many were saved), in the words of the one correction it is allowed; null when the summary will do.
+ * The wrong number is named first: it is the plainer fault, and its correction also says what the number may be said as.
+ */
+export function builtinCorrection(summary: string, total: number): string | null {
+  const stated = wrongTotal(summary, total);
+  if (stated !== null) {
+    return `Your summary said ${stated} items, but this digest covers ${total}. Write the summary again: say that this digest covers ${total} items (not that ${total} were saved), or give no number.`;
+  }
+  const saved = wrongScope(summary);
+  if (saved !== null) {
+    return `Your summary said ${saved} items were saved, but ${total} is how many this digest covers, not how many were saved that day (more can be saved after the digest is written). Write the summary again: say that this digest covers ${total} items, or give no number.`;
+  }
+  return null;
 }
 
 /**

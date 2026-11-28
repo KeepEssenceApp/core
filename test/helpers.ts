@@ -271,7 +271,7 @@ export function builtinModel(calls: any[] = [], overrides: { triage?: (input: an
     }
     return overrides.digest
       ? overrides.digest(input)
-      : { summary: `You saved ${input.analyses.length} things today.`, worth: input.analyses.filter((a: any) => a.verdict === "worth_deep_dive").map((a: any) => ({ item_id: a.item_id, line: `Worth it: ${a.title}`.slice(0, 160) })), question: "What would you brew tomorrow?" };
+      : { summary: `This digest covers ${input.analyses.length} things.`, worth: input.analyses.filter((a: any) => a.verdict === "worth_deep_dive").map((a: any) => ({ item_id: a.item_id, line: `Worth it: ${a.title}`.slice(0, 160) })), question: "What would you brew tomorrow?" };
   }, calls);
 }
 

@@ -7,7 +7,7 @@ import type { Lang } from "./errors";
 import { builtinActor, getUser } from "./services/accounts";
 import { askModel, callModel, extractJson, modelConfigured, type ContentBlock, type ModelBudget } from "./services/model";
 import { digestDue } from "./services/digests";
-import { fallbackSummary, wrongTotal } from "./services/digestcheck";
+import { builtinCorrection, fallbackSummary } from "./services/digestcheck";
 import { ANALYSIS_MAX_ATTEMPTS, capLeft, claimWork, digestCallsSpent, getContext, getDigestContext, getRules, noteAnalysisFailure, recordUnsubmittedUsage, recordUnusedUsage, releaseClaim, submitResults, type UsageInput } from "./services/work";
 import type { AssistantActor, UserRow } from "./types";
 import { shorten, truncate } from "./util";
@@ -416,7 +416,7 @@ export async function analyseForUser(env: Env, userId: string, origin: string): 
 
 const DIGEST_SYSTEM = (target: Target) =>
   `You write the owner's daily digest from the analyses of what they saved. Write in ${target.name}${target.from === "account" ? ", whatever language the analyses are in: translate what you report" : " (most of the analyses are in it): do not translate it into another language"}. Plain text, no images, no tags, no long quotes. Answer with JSON only:\n` +
-  `{"summary": a few sentences on what was saved, at most 600 characters. The input's "total" is how many items this digest covers: if the summary says how many items were saved or covered, it says exactly that number; when unsure, it says no number;\n` +
+  `{"summary": a few sentences on what was saved, at most 600 characters. The input's "total" is how many items this digest covers. It is not how many items were saved that day: an item saved after the digest was written is not in it. If the summary gives a count, it says that this digest covers exactly that number (for example "This digest covers 3 items", in the language you write in) and never calls it how many were saved, today, on a date or that day; otherwise it gives no number;\n` +
   ` "worth": [{"item_id": string, "line": one sentence with the conclusion, at most 160 characters}] — only items whose verdict is worth_deep_dive and that the owner has not marked (signal is null) and has not queued;\n` +
   ` "question": one question to sleep on, at most 160 characters}`;
 
@@ -500,10 +500,11 @@ export async function digestForUser(env: Env, user: UserRow): Promise<boolean> {
       first ??= { summary: said, question: asked, worth: x.worth };
       // The set can have grown while the model wrote (an analysis landing before midnight): what is checked against is what is there now.
       const fresh = await getDigestContext(env, actor, day);
-      const stated = wrongTotal(said, fresh.analyses.length);
+      // Two faults send it back: a number that is not the digest's, and the digest's number said as how many were saved (core#24).
+      const fix = builtinCorrection(said, fresh.analyses.length);
       ctx = fresh;
-      if (stated === null) break;
-      correction = `Your summary said ${stated} items, but this digest covers ${fresh.analyses.length}. Write the summary again: say ${fresh.analyses.length}, or give no number.`;
+      if (fix === null) break;
+      correction = fix;
       summary = undefined;
     }
     if (!first) {
