@@ -562,6 +562,11 @@ describe("core#24: the built-in assistant's summary does not give the digest's c
     ["今天存入的内容共3条。", 3],
     ["Three items in total were saved on 2026-11-28.", 3],
     ["今天共3条内容已存入。", 3],
+    // The ruling's named siblings, and one more of each language that changes the verb, the order or the number form: not the two strings only.
+    ["Today you saved three items in total.", 3],
+    ["今天存入的内容合计3条。", 3],
+    ["Your saves today came to a total of 3 items.", 3],
+    ["你今天收藏的内容总共三条。", 3],
   ] as const) {
     it(`asked again although its number is the snapshot's (${n}): ${first}`, async () => {
       const { ann } = await dayOf(n);
@@ -596,6 +601,14 @@ describe("core#24: the built-in assistant's summary does not give the digest's c
     ["This digest covers the items you saved today, a total of 3 items.", 3],
     ["这份每日摘要汇总了今天存入的内容，共3条。", 3],
     ["Of these, you saved a total of 3 items from videos.", 16],
+    // A saved word that is not the total's: in the next sentence, or the date of the items the digest has (or of one of them).
+    ["You saved tea links today. A total of 3 items are covered.", 3],
+    ["这份摘要共3条。这些是你今天存入的。", 3],
+    ["A total of 3 items, all saved on 2026-11-28, are in this digest.", 3],
+    ["这份摘要共3条，都是11月28日存入的。", 3],
+    ["This digest has a total of 3 items, including a tea guide you saved on 2026-11-27.", 3],
+    ["这份摘要共3条，其中有一条是11月27日存入的。", 3],
+    ["今天共3条记录。", 3],
   ] as const) {
     it(`one call, stored as written: ${summary} (snapshot ${n})`, async () => {
       const { ann } = await dayOf(n);

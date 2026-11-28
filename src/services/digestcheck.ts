@@ -116,15 +116,53 @@ const SAVED_IN_ZH = /存入|收集|保存/;
 const SAVED_END_ZH = /(?:存入|收集|保存)$/;
 
 /**
- * Said by the sentence the number stands in (core#24, QA's review of 174faf3), for a total the pattern found by its total word
- * alone ("total of", "in total", "共"; `total: true`) with the saving said elsewhere in that sentence, before or after: "You saved
- * a grand total of three items today", "今天存入的内容共3条", "Three items in total were saved", "今天共3条内容已存入". The same
- * family of words as above, no more; "added up" is arithmetic, not a saving. A sentence without them is a bare total, as before
- * ("A total of 3 items, none urgent."). A pattern that names an act of its own ("analysed 3 items you collected", "解读了3条")
- * is not read this way: it says what was done, and the rest of the sentence does not change that.
+ * Said beside the number, in the same sentence (core#24, QA's review of 174faf3), for a total the pattern found by its total word
+ * alone ("total of", "in total", "共"; `total: true`): "You saved a grand total of three items today", "今天存入的内容共3条",
+ * "Three items in total were saved", "今天共3条内容已存入". The same family of words as above, no more; "added up" is arithmetic,
+ * not a saving. A sentence without them is a bare total, as before ("A total of 3 items, none urgent."). A pattern that names an
+ * act of its own ("analysed 3 items you collected", "解读了3条") is not read this way: it says what was done.
+ *
+ * The saving has to be what the number counts (savedFramesTotal), not only a word that stands somewhere in the sentence: a total
+ * that is the digest's own, with the items' date said after it ("A total of 3 items, all saved on 2026-11-28", "这份摘要共3条，其中
+ * 有一条是11月27日存入的", "a total of 3 items, including a tea guide you saved on 2026-11-27") is a description of the items, and
+ * what is said in the next sentence is not about this number at all.
  */
-const SAVED_IN_SENTENCE_EN = /\b(?:sav(?:ed|es|ing)|collected|captured|added(?!\s+up))\b|\bcame\s+in\b/i;
-const SAVED_IN_SENTENCE_ZH = /存入|存了|存的|存下|收藏|收集|保存|记录/;
+const SAVED_WORD_EN = /\b(?:sav(?:ed|es|ing)|collected|captured|added(?!\s+up))\b|\bcame\s+in\b/gi;
+const SAVED_WORD_ZH = /存入|存了|存的|存下|收藏|收集|保存|记录/g;
+/** What may stand between the number and a saved word that follows it, for the number to be what was saved: the noun counted, "in total", a helping verb. No comma. */
+const SAVED_RIGHT_AFTER_EN = new RegExp(
+  `^\\s*(?:(?:new\\s+)?${EN_THING}\\s*)?(?:(?:in\\s+total|in\\s+all|altogether|overall)\\s+)?(?:(?:were|was|are|is|have|has|been|being|got|all|both|each|now|already|then)\\s+)*(?:saved|collected|captured|added(?!\\s+up)|came\\s+in)\\b`,
+  "i",
+);
+const SAVED_RIGHT_AFTER_ZH = /^\s*(?:内容|条目|链接|文章)?\s*(?:(?:都|均|全部)?\s*(?:(?:已经|已)\s*被?|被)\s*(?:存入|存了|收藏|收集|保存|记录)|(?:都|均|全部)?\s*(?:存入|存了|收藏|收集|保存))/;
+/** A break between clauses: what stands after it is said of something else, unless it is only the total itself, in apposition ("you saved articles and videos, a total of 3 items"). */
+const CLAUSE_BREAK = /[,，;；:：、—–()（）]/;
+const TOTAL_IN_APPOSITION = /[,，]\s*(?:(?:a|an|for|that\s+is|which\s+is)\s+)?$/i;
+/** One of the items, a part of them: a date or a saving said of that one is not the count's. */
+const PART_OF_THEM = /\b(?:one|part|some|most|many|few|several)\s+of\b|\bamong\b|之一|其中|当中/i;
+
+/** Where the last saved word of `text` ends; -1 when there is none. */
+function lastSavedEnd(text: string): number {
+  let end = -1;
+  for (const re of [SAVED_WORD_EN, SAVED_WORD_ZH]) for (const m of text.matchAll(re)) end = Math.max(end, m.index! + m[0].length);
+  return end;
+}
+
+/**
+ * Does the saving stand on the number: `before` is the sentence up to the words that found the number, `rest` what follows them.
+ * Before the number: the last saved word, with nothing between it and the number that starts another clause or names a part
+ * ("You saved a grand total of three items", "今天存入的内容共3条", "you saved articles and videos, a total of 3 items"). After it:
+ * the noun counted, "in total" and helping verbs only ("Three items in total were saved on 2026-11-28", "今天共3条内容已存入");
+ * after a comma it is a description of the items ("3 items in total, all saved today"), not the number's own.
+ */
+function savedFramesTotal(before: string, rest: string): boolean {
+  const end = lastSavedEnd(before);
+  if (end >= 0) {
+    const between = before.slice(end).replace(TOTAL_IN_APPOSITION, "");
+    if (!CLAUSE_BREAK.test(between) && !PART_OF_THEM.test(between)) return true;
+  }
+  return SAVED_RIGHT_AFTER_EN.test(rest) || SAVED_RIGHT_AFTER_ZH.test(rest);
+}
 /** The digest taking in what was saved, said before the number: "This digest covers the items you saved today, a total of 3." The verb of scope decides, as it does for "covers 3 items saved". */
 const SCOPE_BEFORE_EN = /\b(?:covers?|covered|covering|summari[sz](?:es|ed))\b/i;
 const SCOPE_BEFORE_ZH = /涵盖|包含|汇总/;
@@ -183,8 +221,7 @@ function claims(summary: string): Claim[] {
       if (SUBSET_BEFORE.test(before) || (ofTheDigest ? after.test(rest) && PARTITION_AFTER.test(rest) : after.test(rest))) continue;
       // A bare total word is about the whole day only in the first sentence or beside a whole-day word.
       if (tier === "bare" && sentenceIndex > 0 && !WHOLE_DAY_ZH.test(before)) continue;
-      // How it is framed: by the matched words, or by the sentence (a total word with the saving said beside it).
-      const sentenceText = summary.slice(sentence.start, sentence.end);
+      // How it is framed: by the matched words, or by the words beside them (a total word with the saving said of it).
       // Only a total word names no act of its own; "analysed 3 items you collected" is an analysis count whatever else is said.
       const reads = total === true && !/解读/.test(m[0]);
       const prev = found.get(at);
@@ -192,7 +229,7 @@ function claims(summary: string): Claim[] {
         at,
         n,
         ownSaved: (prev?.ownSaved ?? false) || (saved?.test(m[0]) ?? false),
-        sentenceSaved: (prev?.sentenceSaved ?? false) || (reads && (SAVED_IN_SENTENCE_EN.test(sentenceText) || SAVED_IN_SENTENCE_ZH.test(sentenceText))),
+        sentenceSaved: (prev?.sentenceSaved ?? false) || (reads && savedFramesTotal(before, rest)),
         ownCovers: (prev?.ownCovers ?? false) || (scope?.test(m[0]) ?? false),
         sentenceCovers: (prev?.sentenceCovers ?? false) || SCOPE_BEFORE_EN.test(before) || SCOPE_BEFORE_ZH.test(before),
       });
@@ -225,9 +262,11 @@ export function wrongTotal(summary: string, total: number): number | null {
  * states none. The snapshot gives how many this digest covers and cannot give that, so such a sentence is the wrong scope even
  * when its number is the snapshot's (core#24): an item saved after the digest was written makes it false. A number said as what
  * the digest covers ("This digest covers 3 items"), a subset, another quantity and prose without a number are not found here;
- * neither is a bare total ("共 3 条", "a total of 3 items") whose sentence names no saving, nor an analysis count. A total word
- * in a sentence that does name one ("You saved a grand total of three items today", "今天存入的内容共3条") is found, and a verb
+ * neither is a bare total ("共 3 条", "a total of 3 items") with no saving said of it, nor an analysis count. A total word whose
+ * own sentence says the saving of it ("You saved a grand total of three items today", "今天存入的内容共3条") is found, and a verb
  * of scope before it ("This digest covers the items you saved today, a total of 3 items") still makes it the digest's count.
+ * A saved word in another sentence, or one that gives the date of the items the digest has ("共 3 条，都是 11 月 28 日存入的")
+ * is not said of the number (savedFramesTotal).
  */
 export function wrongScope(summary: string): number | null {
   return claims(summary).find((c) => c.saved && !c.covers)?.n ?? null;

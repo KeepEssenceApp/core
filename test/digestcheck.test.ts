@@ -333,18 +333,25 @@ describe("core#24: a count framed as saved is the wrong scope, even when it equa
     }
   });
 
-  it("a total word with the saving said elsewhere in its sentence, before or after, en and zh", () => {
+  it("a total word with the saving said of it in its sentence, before or after, en and zh", () => {
     const framed: [string, number][] = [
+      // the two siblings the ruling named (7244020429), then the same fault in other words: other verbs, other order, digits and number words
+      ["Today you saved three items in total.", 3],
+      ["今天存入的内容合计3条。", 3],
       ["Your saves today came to a total of 3 items.", 3],
       ["The items you collected today came to a total of sixteen items.", 16],
       ["Three items in total were saved on 2026-11-28.", 3],
       ["16 things altogether were saved today.", 16],
-      ["There are 3 items in total, all saved today.", 3],
+      ["3 things altogether were captured today.", 3],
+      ["A total of three items saved on 2026-11-28.", 3],
       ["Today you captured a total of 3 links.", 3],
       ["Today you saved articles and videos, a total of 3 items.", 3],
       ["今天存的内容一共有3条。", 3],
       ["你今天收藏的内容总共16条。", 16],
+      ["你今天收藏的内容总共三条。", 3],
+      ["当天保存的内容一共3条。", 3],
       ["今天共3条内容已存入。", 3],
+      ["今天共3条内容都已经被保存。", 3],
       ["当天保存的内容合计十五条。", 15],
       ["今天记录的内容共3条，大多和茶有关。", 3],
     ];
@@ -377,6 +384,41 @@ describe("core#24: a count framed as saved is the wrong scope, even when it equa
       "Two items were analysed, both from the ones you collected.",
       "今天共解读了3条你收藏的内容。",
     ]) expect(`${text} => ${wrongScope(text)}`).toBe(`${text} => null`);
+  });
+
+  // QA's second brief on this PR: the saving has to be what the number counts. A saved word in the next sentence, or one that
+  // gives the date of the items the digest has (the total is the digest's own), is not the number's: 174faf3 let these through,
+  // f5c92ac (the sentence-wide reading) asked about the second group, and the third group is a noun, not a saving.
+  it("a saved word in a neighbouring sentence is not the total's: each sentence is read on its own", () => {
+    for (const text of [
+      "You saved tea links today. A total of 3 items are covered.",
+      "A total of 3 items are covered here. You saved them today.",
+      "This digest covers a total of 3 items. You saved them on 2026-11-28.",
+      "今天存入了茶的内容。这份摘要共3条。",
+      "这份摘要共3条。这些是你今天存入的。",
+    ]) expect(`${text} => ${wrongScope(text)}`).toBe(`${text} => null`);
+  });
+
+  it("a saved word that gives the date of the items the digest has, or of one of them, is a description, not the day's saves", () => {
+    for (const text of [
+      "A total of 3 items, all saved on 2026-11-28, are in this digest.",
+      "There are 3 items in total, all saved today.",
+      "This digest has a total of 3 items, including a tea guide you saved on 2026-11-27.",
+      "The tea guide saved on 2026-11-27 is one of a total of 3 items here.",
+      "The tea guide, saved on 2026-11-27, is part of a total of 3 items.",
+      "这份摘要共3条，都是11月28日存入的。",
+      "这份摘要共3条，其中有一条是11月27日存入的。",
+      "这份摘要共3条，最早的一条是11月27日存入的茶文章。",
+      "今天共3条内容，包括11月27日存入的一篇茶文章。",
+    ]) expect(`${text} => ${wrongScope(text)}`).toBe(`${text} => null`);
+    // The same date said of the count itself, with nothing between them but the noun and the helping verb, is the fault.
+    for (const text of ["Three items in total were saved on 2026-11-28.", "A total of three items saved on 2026-11-28.", "今天共3条内容已存入。"]) {
+      expect(`${text} => ${wrongScope(text)}`).toBe(`${text} => 3`);
+    }
+  });
+
+  it("a word that is a noun here, not a saving, does not frame the total: 记录 as in 3 records", () => {
+    for (const text of ["今天共3条记录。", "这份摘要共3条记录，都是茶。"]) expect(`${text} => ${wrongScope(text)}`).toBe(`${text} => null`);
   });
 
   it("a verb of scope rescues only a total the sentence frames as saved: a number whose own words say saved stays the wrong scope", () => {
