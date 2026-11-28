@@ -105,9 +105,9 @@ const WHOLE_DAY_ZH = /今天|今日|当天|本日|这份|摘要|每日|全部|�
 const NOT_A_COUNT_ZH = "(?!小时|钟头|月|星期|礼拜|分钟|秒|人|步|克|斤|公斤|毫升|升|元|块|度|岁|次|遍)";
 
 /**
- * Said by the matched words themselves (never by what is near them): the number is how many were SAVED, the owner's own act
- * (saved, collected, captured, added, came in; 存入, 存了, 保存, 收藏, 收集, 记录), as opposed to what a digest takes in
- * (covers, summarised, 汇总, 涵盖, 包含) or what is done to an item afterwards (analysed, 解读, 分析).
+ * Said by the matched words themselves: the number is how many were SAVED, the owner's own act (saved, collected, captured,
+ * added, came in; 存入, 存了, 保存, 收藏, 收集, 记录), as opposed to what a digest takes in (covers, summarised, 汇总, 涵盖, 包含)
+ * or what is done to an item afterwards (analysed, 解读, 分析). Only some patterns put the verb next to the number.
  */
 const SAVED_VERB_EN = /^(?:saved|collected|captured|added)\b/i;
 const SAVED_END_EN = /(?:saved|collected|captured|added|came\s+in)$/i;
@@ -115,18 +115,32 @@ const SAVED_VERB_ZH = /^(?:存入|存了|收藏|收集|保存|记录)/;
 const SAVED_IN_ZH = /存入|收集|保存/;
 const SAVED_END_ZH = /(?:存入|收集|保存)$/;
 
-/** Each pattern has the number in its first capture group. They find a number stated as the total, never one that is only near an item word. `saved` is tested on the matched words: does it frame the number as how many were saved. */
-const PATTERNS: { re: RegExp; tier: Tier; after: RegExp; scope?: RegExp; saved?: RegExp }[] = [
+/**
+ * Said by the sentence the number stands in (core#24, QA's review of 174faf3), for a total the pattern found by its total word
+ * alone ("total of", "in total", "共"; `total: true`) with the saving said elsewhere in that sentence, before or after: "You saved
+ * a grand total of three items today", "今天存入的内容共3条", "Three items in total were saved", "今天共3条内容已存入". The same
+ * family of words as above, no more; "added up" is arithmetic, not a saving. A sentence without them is a bare total, as before
+ * ("A total of 3 items, none urgent."). A pattern that names an act of its own ("analysed 3 items you collected", "解读了3条")
+ * is not read this way: it says what was done, and the rest of the sentence does not change that.
+ */
+const SAVED_IN_SENTENCE_EN = /\b(?:sav(?:ed|es|ing)|collected|captured|added(?!\s+up))\b|\bcame\s+in\b/i;
+const SAVED_IN_SENTENCE_ZH = /存入|存了|存的|存下|收藏|收集|保存|记录/;
+/** The digest taking in what was saved, said before the number: "This digest covers the items you saved today, a total of 3." The verb of scope decides, as it does for "covers 3 items saved". */
+const SCOPE_BEFORE_EN = /\b(?:covers?|covered|covering|summari[sz](?:es|ed))\b/i;
+const SCOPE_BEFORE_ZH = /涵盖|包含|汇总/;
+
+/** Each pattern has the number in its first capture group. They find a number stated as the total, never one that is only near an item word. `saved` is tested on the matched words: does the pattern itself frame the number as how many were saved (when it does not, the sentence is read: SAVED_IN_SENTENCE). */
+const PATTERNS: { re: RegExp; tier: Tier; after: RegExp; scope?: RegExp; saved?: RegExp; total?: true }[] = [
   // saved 15 items / saved a total of fifteen things / covers about 16 links
   { re: new RegExp(`\\b${EN_SAVE_VERB}\\s+(?:(?:a\\s+)?total\\s+of\\s+|about\\s+|around\\s+|roughly\\s+|only\\s+|just\\s+|exactly\\s+)?(${EN_NUM})\\s+(?:new\\s+|different\\s+|separate\\s+)?${EN_THING}\\b`, "dgi"), tier: "whole", after: TOPIC_AFTER_EN, scope: SCOPE_VERB_EN, saved: SAVED_VERB_EN },
   // 15 items were saved / 15 things have been collected
   { re: new RegExp(`\\b(${EN_NUM})\\s+(?:new\\s+)?${EN_THING}\\s+(?:were\\s+|was\\s+|have\\s+been\\s+|got\\s+)?(?:saved|collected|captured|added|analy[sz]ed|summari[sz]ed|came\\s+in)\\b`, "dgi"), tier: "whole", after: SOURCE_AFTER_EN, saved: SAVED_END_EN },
   // a total of 15 items / a total of 15 across the day: the thing counted is the items, or the whole day is said
-  { re: new RegExp(`\\btotal\\s+of\\s+(${EN_NUM})(?=\\s+(?:new\\s+)?${EN_THING}\\b|\\s+(?:across|over|during|within|for)\\s+(?:the|this|that|all)\\s+(?:day|digest|summary)\\b|\\s+(?:today|altogether|overall|in\\s+all|in\\s+total)\\b)`, "dgi"), tier: "whole", after: TOPIC_AFTER_EN },
+  { re: new RegExp(`\\btotal\\s+of\\s+(${EN_NUM})(?=\\s+(?:new\\s+)?${EN_THING}\\b|\\s+(?:across|over|during|within|for)\\s+(?:the|this|that|all)\\s+(?:day|digest|summary)\\b|\\s+(?:today|altogether|overall|in\\s+all|in\\s+total)\\b)`, "dgi"), tier: "whole", after: TOPIC_AFTER_EN, total: true },
   // 16 items in total / 15 things altogether
-  { re: new RegExp(`\\b(${EN_NUM})\\s+${EN_THING}\\s+(?:in\\s+total|in\\s+all|altogether|overall)\\b`, "dgi"), tier: "whole", after: TOPIC_AFTER_EN },
+  { re: new RegExp(`\\b(${EN_NUM})\\s+${EN_THING}\\s+(?:in\\s+total|in\\s+all|altogether|overall)\\b`, "dgi"), tier: "whole", after: TOPIC_AFTER_EN, total: true },
   // 共 15 条 / 一共有十五条 / 总共存入了 15 条 : the unit is the items' (not 小时, 克 ...), and the word is a bare one
-  { re: new RegExp(`(?:共计|合计|总计|一共|总共|共)\\s*(?:有|是|为|存入了?|收集了?|保存了?|解读了?)?\\s*(${ZH_NUM})\\s*${ZH_UNIT}${NOT_A_COUNT_ZH}`, "dg"), tier: "bare", after: TOPIC_AFTER_ZH, saved: SAVED_IN_ZH },
+  { re: new RegExp(`(?:共计|合计|总计|一共|总共|共)\\s*(?:有|是|为|存入了?|收集了?|保存了?|解读了?)?\\s*(${ZH_NUM})\\s*${ZH_UNIT}${NOT_A_COUNT_ZH}`, "dg"), tier: "bare", after: TOPIC_AFTER_ZH, saved: SAVED_IN_ZH, total: true },
   // 存入了 15 条 / 解读了约十五篇
   { re: new RegExp(`${ZH_SAVE_VERB}\\s*(?:共|总共|一共|大约|约|差不多)?\\s*(${ZH_NUM})\\s*${ZH_UNIT}${NOT_A_COUNT_ZH}`, "dg"), tier: "whole", after: TOPIC_AFTER_ZH, scope: SCOPE_VERB_ZH, saved: SAVED_VERB_ZH },
   // 15 条已存入 / 15 条内容被收集
@@ -144,12 +158,14 @@ function sentences(text: string): { start: number; end: number }[] {
  * covers 3 items saved on 2026-11-28": the digest's count, said of items that were saved); then the verb of scope decides.
  */
 type Claim = { at: number; n: number; saved: boolean; covers: boolean };
+/** What the patterns that found one number said of it, before they are put together as a Claim. */
+type Seen = { at: number; n: number; ownSaved: boolean; sentenceSaved: boolean; ownCovers: boolean; sentenceCovers: boolean };
 
 function claims(summary: string): Claim[] {
   const all = sentences(summary);
   // Keyed by where the number itself stands: two patterns that find the same number found one claim.
-  const found = new Map<number, Claim>();
-  for (const { re, tier, after, scope, saved } of PATTERNS) {
+  const found = new Map<number, Seen>();
+  for (const { re, tier, after, scope, saved, total } of PATTERNS) {
     for (const m of summary.matchAll(re)) {
       const n = toNumber(m[1]);
       const at = m.indices?.[1]?.[0];
@@ -167,16 +183,31 @@ function claims(summary: string): Claim[] {
       if (SUBSET_BEFORE.test(before) || (ofTheDigest ? after.test(rest) && PARTITION_AFTER.test(rest) : after.test(rest))) continue;
       // A bare total word is about the whole day only in the first sentence or beside a whole-day word.
       if (tier === "bare" && sentenceIndex > 0 && !WHOLE_DAY_ZH.test(before)) continue;
+      // How it is framed: by the matched words, or by the sentence (a total word with the saving said beside it).
+      const sentenceText = summary.slice(sentence.start, sentence.end);
+      // Only a total word names no act of its own; "analysed 3 items you collected" is an analysis count whatever else is said.
+      const reads = total === true && !/解读/.test(m[0]);
       const prev = found.get(at);
       found.set(at, {
         at,
         n,
-        saved: (prev?.saved ?? false) || (saved?.test(m[0]) ?? false),
-        covers: (prev?.covers ?? false) || (scope?.test(m[0]) ?? false),
+        ownSaved: (prev?.ownSaved ?? false) || (saved?.test(m[0]) ?? false),
+        sentenceSaved: (prev?.sentenceSaved ?? false) || (reads && (SAVED_IN_SENTENCE_EN.test(sentenceText) || SAVED_IN_SENTENCE_ZH.test(sentenceText))),
+        ownCovers: (prev?.ownCovers ?? false) || (scope?.test(m[0]) ?? false),
+        sentenceCovers: (prev?.sentenceCovers ?? false) || SCOPE_BEFORE_EN.test(before) || SCOPE_BEFORE_ZH.test(before),
       });
     }
   }
-  return [...found.values()].sort((a, b) => a.at - b.at);
+  return [...found.values()]
+    .sort((a, b) => a.at - b.at)
+    .map((s) => ({
+      at: s.at,
+      n: s.n,
+      saved: s.ownSaved || s.sentenceSaved,
+      // A verb of scope before the number rescues only a number that is framed as saved by its sentence; a number whose own
+      // words say "saved" ("This digest, covering tea, shows you saved 3 items") stays the wrong scope.
+      covers: s.ownCovers || (s.sentenceCovers && !s.ownSaved),
+    }));
 }
 
 /** The numbers the summary states as how many items were saved or covered, in the order they appear. */
@@ -194,7 +225,9 @@ export function wrongTotal(summary: string, total: number): number | null {
  * states none. The snapshot gives how many this digest covers and cannot give that, so such a sentence is the wrong scope even
  * when its number is the snapshot's (core#24): an item saved after the digest was written makes it false. A number said as what
  * the digest covers ("This digest covers 3 items"), a subset, another quantity and prose without a number are not found here;
- * neither is a bare total ("共 3 条", "a total of 3 items") or an analysis count, which name no saving.
+ * neither is a bare total ("共 3 条", "a total of 3 items") whose sentence names no saving, nor an analysis count. A total word
+ * in a sentence that does name one ("You saved a grand total of three items today", "今天存入的内容共3条") is found, and a verb
+ * of scope before it ("This digest covers the items you saved today, a total of 3 items") still makes it the digest's count.
  */
 export function wrongScope(summary: string): number | null {
   return claims(summary).find((c) => c.saved && !c.covers)?.n ?? null;

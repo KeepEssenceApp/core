@@ -521,6 +521,24 @@ describe("core#24: the built-in assistant's summary does not give the digest's c
     expect(rows.reduce((n, r) => n + r.input_tokens, 0)).toBe(240);
   });
 
+  for (const [first, second, lang] of [
+    ["You saved a grand total of three items today.", "Three items in total were saved today.", "en"],
+    ["今天存入的内容共3条。", "今天共3条内容已存入。", "zh"],
+  ] as const) {
+    it(`QA's sentence on 174faf3 in both answers (${lang}): two calls, never a third, the snapshot's sentence, two on record: ${first}`, async () => {
+      const { off, ann } = await dayOf(3, lang);
+      if (lang === "zh") expect((await call(off, "PATCH", "/v1/settings", { token: ann.token, body: { always_my_language: true } })).status).toBe(200);
+      const calls: any[] = [];
+      const env = makeEnv({ ...LLM, OUTBOUND: answering(calls, [first, second]) });
+      await runMinute(env);
+      expect(calls.filter(isDigest)).toHaveLength(2);
+      expect((await digestOf(env, ann.token)).summary).toBe(lang === "zh" ? "这份每日摘要汇总了 3 条解读。" : "This daily digest covers 3 analyses.");
+      expect(await usageOf(env, ann.token)).toMatchObject({ calls: 2 });
+      const rows = await recorded(env);
+      expect(rows.reduce((n, r) => n + r.calls, 0)).toBe(2);
+    });
+  }
+
   it("in Chinese: the day's saves in both answers, and the fallback is the Chinese sentence (a Chinese account with the switch on)", async () => {
     const { off, ann } = await dayOf(3, "zh");
     expect((await call(off, "PATCH", "/v1/settings", { token: ann.token, body: { always_my_language: true } })).status).toBe(200);
@@ -539,6 +557,11 @@ describe("core#24: the built-in assistant's summary does not give the digest's c
     ["今天存入了3条。", 3],
     ["今天共存了3条内容。", 3],
     ["You saved 16 items today. Steep the tea for a total of 5 minutes.", 16],
+    // QA's review of 174faf3 (PR comment 7243998497): the count is a total word, the saving is said elsewhere in the sentence. 174faf3 stored both as written.
+    ["You saved a grand total of three items today.", 3],
+    ["今天存入的内容共3条。", 3],
+    ["Three items in total were saved on 2026-11-28.", 3],
+    ["今天共3条内容已存入。", 3],
   ] as const) {
     it(`asked again although its number is the snapshot's (${n}): ${first}`, async () => {
       const { ann } = await dayOf(n);
@@ -566,6 +589,13 @@ describe("core#24: the built-in assistant's summary does not give the digest's c
     ["This digest covers 16 items. Of these, 3 items were saved from videos.", 16],
     ["This digest covers 16 items. Steep the tea for a total of 5 minutes.", 16],
     ["这份每日摘要汇总了16条。茶叶合计50克。", 16],
+    // A total with no saving in its sentence, or the digest taking in what was saved: still one call, as the controls of QA's review of 174faf3.
+    ["A total of 3 items, none urgent.", 3],
+    ["今天的内容共3条。", 3],
+    ["这份每日摘要共3条。", 3],
+    ["This digest covers the items you saved today, a total of 3 items.", 3],
+    ["这份每日摘要汇总了今天存入的内容，共3条。", 3],
+    ["Of these, you saved a total of 3 items from videos.", 16],
   ] as const) {
     it(`one call, stored as written: ${summary} (snapshot ${n})`, async () => {
       const { ann } = await dayOf(n);

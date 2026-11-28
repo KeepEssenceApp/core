@@ -322,6 +322,76 @@ describe("core#24: a count framed as saved is the wrong scope, even when it equa
     }
   });
 
+  // QA's review of 174faf3 (PR comment 7243998497): both sentences state the whole day's count, the number check finds it
+  // (a total word), and the saving is said outside the words that matched, so 174faf3 stored them as written.
+  it("QA's two sentences on 174faf3: the saving is in the sentence, not in the matched words, and the number check alone lets them through", () => {
+    for (const text of ["You saved a grand total of three items today.", "今天存入的内容共3条。"]) {
+      expect(`${text} => ${statedTotals(text)}`).toBe(`${text} => 3`);
+      expect(`${text} => ${wrongTotal(text, 3)}`).toBe(`${text} => null`);
+      expect(`${text} => ${wrongScope(text)}`).toBe(`${text} => 3`);
+      expect(builtinCorrection(text, 3)).toContain("3 items were saved");
+    }
+  });
+
+  it("a total word with the saving said elsewhere in its sentence, before or after, en and zh", () => {
+    const framed: [string, number][] = [
+      ["Your saves today came to a total of 3 items.", 3],
+      ["The items you collected today came to a total of sixteen items.", 16],
+      ["Three items in total were saved on 2026-11-28.", 3],
+      ["16 things altogether were saved today.", 16],
+      ["There are 3 items in total, all saved today.", 3],
+      ["Today you captured a total of 3 links.", 3],
+      ["Today you saved articles and videos, a total of 3 items.", 3],
+      ["今天存的内容一共有3条。", 3],
+      ["你今天收藏的内容总共16条。", 16],
+      ["今天共3条内容已存入。", 3],
+      ["当天保存的内容合计十五条。", 15],
+      ["今天记录的内容共3条，大多和茶有关。", 3],
+    ];
+    for (const [text, n] of framed) expect(`${text} => ${wrongScope(text)}`).toBe(`${text} => ${n}`);
+    // In a later sentence of the summary, with a whole-day word: the bare-total rule for the first sentence is as it was.
+    expect(wrongScope("喝茶的一天。今天存入的内容共3条。")).toBe(3);
+    expect(wrongScope("A day of tea. You saved a grand total of three items today.")).toBe(3);
+  });
+
+  it("the controls: a total with no saving in its sentence, a verb of scope, a subset, a topic or another quantity are not the day's saves", () => {
+    for (const text of [
+      // no saving in the sentence: a bare total, as before
+      "You will want to read a grand total of three items.",
+      "今天的内容共3条。",
+      "这份每日摘要共3条。",
+      "A total of 3 items, none urgent.",
+      "The items added up to a total of three items.",
+      // the digest takes in what was saved: the verb of scope decides, as it does for "covers 3 items saved"
+      "This digest covers the items you saved today, a total of 3 items.",
+      "这份每日摘要汇总了今天存入的内容，共3条。",
+      "The summary covered everything you collected, a total of three items.",
+      // a subset or a topic, with the saving said: a part, not the whole
+      "Of these, you saved a total of 3 items from videos.",
+      "今天存入的内容中，其中共3条讲茶。",
+      "今天存入的内容共3条讲茶的。",
+      // another quantity
+      "You saved tea for a grand total of 5 minutes.",
+      "今天存入的茶叶合计50克。",
+      // an analysis count names its own act, and the sentence does not change it
+      "Two items were analysed, both from the ones you collected.",
+      "今天共解读了3条你收藏的内容。",
+    ]) expect(`${text} => ${wrongScope(text)}`).toBe(`${text} => null`);
+  });
+
+  it("a verb of scope rescues only a total the sentence frames as saved: a number whose own words say saved stays the wrong scope", () => {
+    expect(wrongScope("This digest, covering tea, shows you saved 3 items today.")).toBe(3);
+    expect(wrongScope("This digest covers tea and shows you saved a total of 3 items today.")).toBe(3);
+    expect(wrongScope("今天存入的内容共3条，这份摘要汇总了它们。")).toBe(3); // said after the number: not the digest's count
+  });
+
+  it("the same wording with a number that is not the digest's is refused by the number check, as before 174faf3", () => {
+    for (const text of ["You saved a grand total of three items today.", "今天存入的内容共3条。"]) {
+      expect(`${text} => ${wrongTotal(text, 16)}`).toBe(`${text} => 3`);
+      expect(builtinCorrection(text, 16)).toMatch(/^Your summary said 3 items, but this digest covers 16\./);
+    }
+  });
+
   it("a wrong number is still the number check's: the same words with a number that is not the digest's are refused as before", () => {
     const wrong: [string, number][] = [
       ["This digest covers 15 items, which span tea and coffee.", 15],
