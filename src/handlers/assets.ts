@@ -44,7 +44,7 @@ export const requestUpload: Handler = async (cx) => {
       .bind(bytes, content_type, asset.status, now(), asset.id, user.id)
       .run();
   }
-  // Over quota: nothing is uploaded. Saving with this id still works; the answer then says the image was not stored.
+  // Over quota: nothing is uploaded. Saving with this id still works; the answer then says the image (or the file) was not stored.
   if (overQuota) return ok({ asset_id: asset.id, status: "over_quota" });
   const { url, expires } = await signedUploadUrl(cx.env, cx.origin, asset);
   return ok({ asset_id: asset.id, status: "upload", upload_url: url, expires_at: iso(expires) });

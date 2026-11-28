@@ -135,7 +135,10 @@ async function save(cx: Cx): Promise<Result> {
     const job = fetchItemContent(env, { id, user_id: user.id, url: b.url!, title, title_from: clientTitle ? "client" : "derived", body: text || null }).catch(() => {});
     if (cx.exec) cx.exec.waitUntil(job);
   }
-  return ok(saveResult(cx, "saved", id, imageStored === false ? "saved_image_skipped_quota" : "saved", imageStored), 201);
+  // Over quota the item is in and its bytes are not. The sentence names what was not stored by the item's kind: a picture is
+  // "the image", anything else (a PDF, a text file) is "the file". `image_stored` stays the one flag for both.
+  const skippedKey = b.kind === "image" ? "saved_image_skipped_quota" : "saved_file_skipped_quota";
+  return ok(saveResult(cx, "saved", id, imageStored === false ? skippedKey : "saved", imageStored), 201);
 }
 
 export const saveItem: Handler = async (cx) => {

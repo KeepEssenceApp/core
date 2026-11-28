@@ -69,7 +69,7 @@ export const CONTRACT: Contract = {
       ]
     },
     "save_messages": {
-      "description": "The one sentence a saving client shows. The core returns the key and the text.",
+      "description": "The one sentence a saving client shows. The core returns the key and the text. When the storage quota leaves no room for the bytes of an attachment, the item is still saved and the core picks the key by the kind of the item: `saved_image_skipped_quota` for an image, `saved_file_skipped_quota` for any other file (a PDF, a text file). `image_stored` is `false` for both.\n",
       "saved": {
         "zh": "已存入。",
         "en": "Saved."
@@ -81,6 +81,10 @@ export const CONTRACT: Contract = {
       "saved_image_skipped_quota": {
         "zh": "已存入。图片没存入：超出存储配额。",
         "en": "Saved. The image was not stored: storage quota exceeded."
+      },
+      "saved_file_skipped_quota": {
+        "zh": "已存入。文件没存入：超出存储配额。",
+        "en": "Saved. The file was not stored: storage quota exceeded."
       },
       "queued_offline": {
         "zh": "还没存入，排着队，联网后自动存入。",
