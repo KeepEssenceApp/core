@@ -153,3 +153,100 @@ describe("K7 attachments", () => {
     expect((await env.FILES.list()).objects).toHaveLength(0);
   });
 });
+
+// #87: over quota the sentence names what was not stored. A picture keeps its own sentence; any other file has one of its own.
+describe("K7 attachments: the storage quota sentence follows the kind of the item", () => {
+  const QUOTA = 1024 * 1024 * 1024;
+  const PDF = (extra = "synthetic") => new TextEncoder().encode(`%PDF-1.4\n% ${extra}\n%%EOF\n`);
+  const SENTENCES = {
+    saved: { zh: "已存入。", en: "Saved." },
+    image: { zh: "已存入。图片没存入：超出存储配额。", en: "Saved. The image was not stored: storage quota exceeded." },
+    file: { zh: "已存入。文件没存入：超出存储配额。", en: "Saved. The file was not stored: storage quota exceeded." },
+  };
+
+  async function saveAs(env: any, token: string, lang: "zh" | "en", body: Record<string, unknown>) {
+    return call(env, "POST", "/v1/items", { token, body, headers: { "accept-language": lang }, idem: idem() });
+  }
+
+  it("a PDF that fits is stored, counted, and answered with the plain saved sentence in both languages", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const bytes = PDF();
+    const { id, done } = await upload(env, ann.token, bytes, "application/pdf");
+    expect(done.status).toBe(204);
+    for (const lang of ["zh", "en"] as const) {
+      const saved = await saveAs(env, ann.token, lang, { kind: "file", asset_id: id, title: `Synthetic ${lang}.pdf` });
+      expect(saved.status).toBe(201);
+      expect(saved.json).toMatchObject({ status: "saved", message_key: "saved", image_stored: true, message: SENTENCES.saved[lang] });
+      expect((await call(env, "GET", `/v1/items/${saved.json.item_id}`, { token: ann.token })).json).toMatchObject({ asset_id: id });
+    }
+    expect((await env.FILES.list()).objects).toHaveLength(1);
+    expect((await db(env, "SELECT storage_bytes FROM users WHERE id = ?", ann.userId))[0].storage_bytes).toBe(bytes.byteLength);
+  });
+
+  it("a PDF over quota is saved without its bytes and says the file was not stored, in both languages", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    await env.DB.prepare("UPDATE users SET storage_bytes = ? WHERE id = ?").bind(QUOTA - 5, ann.userId).run();
+    const up = await ask(env, ann.token, PDF(), "application/pdf");
+    expect(up.json.status).toBe("over_quota");
+    expect(up.json.upload_url).toBeUndefined();
+    for (const lang of ["zh", "en"] as const) {
+      const saved = await saveAs(env, ann.token, lang, { kind: "file", asset_id: up.json.asset_id, title: `Synthetic ${lang}.pdf`, text: "Note kept with the file." });
+      expect(saved.status).toBe(201);
+      expect(saved.json).toEqual({ status: "saved", item_id: saved.json.item_id, message_key: "saved_file_skipped_quota", message: SENTENCES.file[lang], image_stored: false });
+      const item = (await call(env, "GET", `/v1/items/${saved.json.item_id}`, { token: ann.token })).json;
+      expect(item).toMatchObject({ kind: "file", asset_id: null, body: "Note kept with the file.", title: `Synthetic ${lang}.pdf` });
+    }
+    // Nothing was stored and nothing was counted.
+    expect((await env.FILES.list()).objects).toHaveLength(0);
+    expect((await db(env, "SELECT storage_bytes FROM users WHERE id = ?", ann.userId))[0].storage_bytes).toBe(QUOTA - 5);
+    expect((await db(env, "SELECT status, refs FROM assets WHERE id = ?", up.json.asset_id))[0]).toEqual({ status: "over_quota", refs: 0 });
+  });
+
+  it("a picture over quota keeps the image sentence, in both languages", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    await env.DB.prepare("UPDATE users SET storage_bytes = ? WHERE id = ?").bind(QUOTA - 5, ann.userId).run();
+    const up = await ask(env, ann.token, PNG());
+    expect(up.json.status).toBe("over_quota");
+    for (const lang of ["zh", "en"] as const) {
+      const saved = await saveAs(env, ann.token, lang, { kind: "image", asset_id: up.json.asset_id, title: `Synthetic ${lang}` });
+      expect(saved.status).toBe(201);
+      expect(saved.json).toEqual({ status: "saved", item_id: saved.json.item_id, message_key: "saved_image_skipped_quota", message: SENTENCES.image[lang], image_stored: false });
+    }
+    expect((await env.FILES.list()).objects).toHaveLength(0);
+    expect((await db(env, "SELECT storage_bytes FROM users WHERE id = ?", ann.userId))[0].storage_bytes).toBe(QUOTA - 5);
+  });
+
+  it("a text file over quota is a file too: the file sentence, and its text is not read", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    await env.DB.prepare("UPDATE users SET storage_bytes = ? WHERE id = ?").bind(QUOTA - 5, ann.userId).run();
+    const up = await ask(env, ann.token, new TextEncoder().encode("synthetic notes\n"), "text/markdown");
+    expect(up.json.status).toBe("over_quota");
+    const saved = await saveAs(env, ann.token, "en", { kind: "file", asset_id: up.json.asset_id, title: "notes.md" });
+    expect(saved.json).toMatchObject({ message_key: "saved_file_skipped_quota", message: SENTENCES.file.en, image_stored: false });
+    expect((await call(env, "GET", `/v1/items/${saved.json.item_id}`, { token: ann.token })).json).toMatchObject({ asset_id: null, body: null });
+  });
+
+  it("the quota arithmetic is unchanged: exactly the room left fits, one byte less does not", async () => {
+    const env = makeEnv();
+    const bytes = PDF();
+    const fits = await signIn(env, "fits@example.com");
+    await env.DB.prepare("UPDATE users SET storage_bytes = ? WHERE id = ?").bind(QUOTA - bytes.byteLength, fits.userId).run();
+    const exact = await upload(env, fits.token, bytes, "application/pdf");
+    expect(exact.done.status).toBe(204);
+    const stored = await saveAs(env, fits.token, "en", { kind: "file", asset_id: exact.id });
+    expect(stored.json).toMatchObject({ message_key: "saved", image_stored: true });
+    expect((await db(env, "SELECT storage_bytes FROM users WHERE id = ?", fits.userId))[0].storage_bytes).toBe(QUOTA);
+
+    const short = await signIn(env, "short@example.com");
+    await env.DB.prepare("UPDATE users SET storage_bytes = ? WHERE id = ?").bind(QUOTA - bytes.byteLength + 1, short.userId).run();
+    const up = await ask(env, short.token, bytes, "application/pdf");
+    expect(up.json.status).toBe("over_quota");
+    const skipped = await saveAs(env, short.token, "en", { kind: "file", asset_id: up.json.asset_id });
+    expect(skipped.json).toMatchObject({ message_key: "saved_file_skipped_quota", image_stored: false });
+    expect((await db(env, "SELECT storage_bytes FROM users WHERE id = ?", short.userId))[0].storage_bytes).toBe(QUOTA - bytes.byteLength + 1);
+  });
+});
