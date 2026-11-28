@@ -427,6 +427,81 @@ describe("core#24: a count framed as saved is the wrong scope, even when it equa
     expect(wrongScope("今天存入的内容共3条，这份摘要汇总了它们。")).toBe(3); // said after the number: not the digest's count
   });
 
+  // QA on f5c92ac (PR comment 7244123066, supplement 7244154854) and Project's ruling 7244142418: a verb of scope earlier in the
+  // sentence took in a save count of its own clause. The saving has to be part of the verb's object, with no break between them.
+  it("QA's two sentences on f5c92ac: a topic clause, then the day's saves in a clause of its own, is the wrong scope", () => {
+    for (const text of ["This digest covers tea, and you saved a grand total of three items today.", "本期摘要涵盖茶艺，你今天存入的内容共3条。"]) {
+      expect(`${text} => ${statedTotals(text)}`).toBe(`${text} => 3`);
+      expect(`${text} => ${wrongTotal(text, 3)}`).toBe(`${text} => null`);
+      expect(`${text} => ${wrongScope(text)}`).toBe(`${text} => 3`);
+      expect(builtinCorrection(text, 3)).toContain("3 items were saved");
+    }
+  });
+
+  it("the ruling's siblings, the supplement's two counts, other breaks, and a break after the number: all the day's saves", () => {
+    for (const text of [
+      // the ruling's own siblings: no comma in English, two topics in Chinese
+      "This digest covers tea and you saved a grand total of three items today.",
+      "本期摘要涵盖茶艺和咖啡，你今天存入的内容共3条。",
+      // QA's supplement: the digest's own count first, then the day's saves; both counts are found, the second is the fault
+      "This digest covers 3 items, and you saved a grand total of three items today.",
+      "这份摘要汇总了3条解读，今天存入的内容共3条。",
+      // other breaks between the verb's object and the saving
+      "This digest covers tea; you saved a grand total of three items today.",
+      "This digest covers tea - you saved a grand total of three items today.",
+      "This digest covers tea but you saved a grand total of three items today.",
+      "This digest covers tea while you saved a grand total of three items today.",
+      "This digest covers tea (you saved a grand total of three items today).",
+      "本期摘要涵盖茶艺而你今天存入的内容共3条。",
+      "本期摘要涵盖茶艺，并且你今天存入的内容共3条。",
+      "本期摘要涵盖茶艺；你今天存入的内容共3条。",
+      "本期摘要涵盖茶艺，同时今天存入的内容共3条。",
+      // the saving stands after the number: a break between the verb and the number still makes it a clause of its own
+      "This digest covers tea, and three items in total were saved today.",
+      "本期摘要涵盖茶艺，今天共3条内容已存入。",
+      // the same, with the saving's own total word
+      "This digest covers tea, and today you saved three items in total.",
+      "本期摘要涵盖茶艺，今天存入的内容合计3条。",
+    ]) expect(`${text} => ${wrongScope(text)}`).toBe(`${text} => 3`);
+  });
+
+  it("the ruling's positive controls and the digest taking in what was saved without a break: still the digest's count, in both languages", () => {
+    for (const text of [
+      "This digest covers the items you saved today, a total of 3 items.",
+      "本期摘要涵盖你今天存入的内容，共3条。",
+      "This digest covers everything you saved today, a grand total of three items.",
+      "This digest covers all the items you collected today, a total of 3 items.",
+      "这份每日摘要汇总了你今天收藏的内容，共3条。",
+      "本期摘要包含你今天存入的全部内容，总共3条。",
+      // two verbs of scope: the nearest one to the saving takes it in
+      "This digest summarises tea and covers the items you saved today, a total of 3 items.",
+      // the verb of scope stands between the saving and the number: it governs the number, only what lies after it is read
+      "This digest shows the items you saved today and covers a grand total of 3 items.",
+    ]) expect(`${text} => ${wrongScope(text)}`).toBe(`${text} => null`);
+  });
+
+  it("the nearest verb of scope decides, and a verb of scope in another sentence is no help", () => {
+    // the first verb is cut off by the comma, the second one takes the saving in
+    expect(wrongScope("This digest covers tea, and it covers the items you saved today, a total of 3 items.")).toBeNull();
+    // the verb of scope is in the sentence before: each sentence is read on its own
+    expect(wrongScope("This digest covers the items about tea. You saved a grand total of three items today.")).toBe(3);
+    expect(wrongScope("本期摘要涵盖茶艺。你今天存入的内容共3条。")).toBe(3);
+  });
+
+  it("tolerated, as the ruling asks (lean towards asking): a coordinated object is read as a break and costs one extra ask, never a wrong sentence stored", () => {
+    for (const text of [
+      "This digest covers the tea and coffee you saved today, a total of 3 items.",
+      "本期摘要涵盖你今天在手机和电脑上存入的内容，共3条。",
+    ]) expect(`${text} => ${wrongScope(text)}`).toBe(`${text} => 3`);
+  });
+
+  it("the same topic-clause sentences with a number that is not the digest's are refused by the number check first, as before", () => {
+    for (const text of ["This digest covers tea, and you saved a grand total of three items today.", "本期摘要涵盖茶艺，你今天存入的内容共3条。"]) {
+      expect(`${text} => ${wrongTotal(text, 16)}`).toBe(`${text} => 3`);
+      expect(builtinCorrection(text, 16)).toMatch(/^Your summary said 3 items, but this digest covers 16\./);
+    }
+  });
+
   it("the same wording with a number that is not the digest's is refused by the number check, as before 174faf3", () => {
     for (const text of ["You saved a grand total of three items today.", "今天存入的内容共3条。"]) {
       expect(`${text} => ${wrongTotal(text, 16)}`).toBe(`${text} => 3`);

@@ -122,7 +122,7 @@ const SAVED_END_ZH = /(?:存入|收集|保存)$/;
  * not a saving. A sentence without them is a bare total, as before ("A total of 3 items, none urgent."). A pattern that names an
  * act of its own ("analysed 3 items you collected", "解读了3条") is not read this way: it says what was done.
  *
- * The saving has to be what the number counts (savedFramesTotal), not only a word that stands somewhere in the sentence: a total
+ * The saving has to be what the number counts (savedFrame), not only a word that stands somewhere in the sentence: a total
  * that is the digest's own, with the items' date said after it ("A total of 3 items, all saved on 2026-11-28", "这份摘要共3条，其中
  * 有一条是11月27日存入的", "a total of 3 items, including a tea guide you saved on 2026-11-27") is a description of the items, and
  * what is said in the next sentence is not about this number at all.
@@ -141,11 +141,16 @@ const TOTAL_IN_APPOSITION = /[,，]\s*(?:(?:a|an|for|that\s+is|which\s+is)\s+)?$
 /** One of the items, a part of them: a date or a saving said of that one is not the count's. */
 const PART_OF_THEM = /\b(?:one|part|some|most|many|few|several)\s+of\b|\bamong\b|之一|其中|当中/i;
 
-/** Where the last saved word of `text` ends; -1 when there is none. */
-function lastSavedEnd(text: string): number {
-  let end = -1;
-  for (const re of [SAVED_WORD_EN, SAVED_WORD_ZH]) for (const m of text.matchAll(re)) end = Math.max(end, m.index! + m[0].length);
-  return end;
+/** The last saved word of `text`: where it starts and ends; null when there is none. */
+function lastSaved(text: string): { start: number; end: number } | null {
+  let last: { start: number; end: number } | null = null;
+  for (const re of [SAVED_WORD_EN, SAVED_WORD_ZH]) {
+    for (const m of text.matchAll(re)) {
+      const end = m.index! + m[0].length;
+      if (last === null || end > last.end) last = { start: m.index!, end };
+    }
+  }
+  return last;
 }
 
 /**
@@ -154,18 +159,47 @@ function lastSavedEnd(text: string): number {
  * ("You saved a grand total of three items", "今天存入的内容共3条", "you saved articles and videos, a total of 3 items"). After it:
  * the noun counted, "in total" and helping verbs only ("Three items in total were saved on 2026-11-28", "今天共3条内容已存入");
  * after a comma it is a description of the items ("3 items in total, all saved today"), not the number's own.
+ * Null when it does not; else `from`, where the saving's wording starts in `before` (`before.length` when it stands after the number).
  */
-function savedFramesTotal(before: string, rest: string): boolean {
-  const end = lastSavedEnd(before);
-  if (end >= 0) {
-    const between = before.slice(end).replace(TOTAL_IN_APPOSITION, "");
-    if (!CLAUSE_BREAK.test(between) && !PART_OF_THEM.test(between)) return true;
+function savedFrame(before: string, rest: string): { from: number } | null {
+  const last = lastSaved(before);
+  if (last !== null) {
+    const between = before.slice(last.end).replace(TOTAL_IN_APPOSITION, "");
+    if (!CLAUSE_BREAK.test(between) && !PART_OF_THEM.test(between)) return { from: last.start };
   }
-  return SAVED_RIGHT_AFTER_EN.test(rest) || SAVED_RIGHT_AFTER_ZH.test(rest);
+  return SAVED_RIGHT_AFTER_EN.test(rest) || SAVED_RIGHT_AFTER_ZH.test(rest) ? { from: before.length } : null;
 }
-/** The digest taking in what was saved, said before the number: "This digest covers the items you saved today, a total of 3." The verb of scope decides, as it does for "covers 3 items saved". */
-const SCOPE_BEFORE_EN = /\b(?:covers?|covered|covering|summari[sz](?:es|ed))\b/i;
-const SCOPE_BEFORE_ZH = /涵盖|包含|汇总/;
+
+/** A verb of scope, said before the number: the digest taking in what was saved ("This digest covers the items you saved today, a total of 3."). */
+const SCOPE_BEFORE_EN = /\b(?:covers?|covered|covering|summari[sz](?:es|ed))\b/gi;
+const SCOPE_BEFORE_ZH = /涵盖|包含|汇总/g;
+/**
+ * What ends a verb of scope's object (core#24, QA's review of f5c92ac, Project's ruling 7244142418): a clause break, or a word that
+ * starts another clause or another object ("covers tea, and you saved ...", "covers tea and you saved ...", "涵盖茶艺而你今天存入的..."). The
+ * ruling leaves the exact set to the code and says to lean towards asking: "covers the tea and coffee you saved today, a total of 3"
+ * is read as a break too, and costs one extra ask. The relative clause ("the items you saved", "你今天存入的内容") is not a break.
+ */
+const SCOPE_BREAK_EN = /\b(?:and|but|while|whereas|although|though|because|so|yet|then|also|plus)\b|\s-\s/i;
+const SCOPE_BREAK_ZH = /而|且|并|但|还|又|和|与|跟|以及|同时|另外|不过|然而|所以|因为/;
+
+/**
+ * Does a verb of scope take in the saving that frames the number: `from` is where the saving's wording starts in `before` (savedFrame).
+ * The saving has to be part of that verb's object, so nothing that ends the object (SCOPE_BREAK, CLAUSE_BREAK) may stand between
+ * the verb and the saving: "This digest covers the items you saved today, a total of 3 items" is the digest's count, and so is
+ * "本期摘要涵盖你今天存入的内容，共3条"; "This digest covers tea, and you saved a grand total of three items today" and "本期摘要涵盖茶艺，
+ * 你今天存入的内容共3条" are two clauses, the second of them the day's saves. A verb of scope that stands after the saving's wording
+ * and before the number ("... the items you saved today and covers a grand total of 3 items") governs the number itself, so only what
+ * is between it and the number is read. The nearest verb of scope decides; with none before the number there is nothing to rescue it.
+ */
+function scopeTakesSaving(before: string, from: number): boolean {
+  let verb: { start: number; end: number } | null = null;
+  for (const re of [SCOPE_BEFORE_EN, SCOPE_BEFORE_ZH]) {
+    for (const m of before.matchAll(re)) if (verb === null || m.index! > verb.start) verb = { start: m.index!, end: m.index! + m[0].length };
+  }
+  if (verb === null) return false;
+  const gap = verb.start < from ? before.slice(verb.end, from) : before.slice(verb.end).replace(TOTAL_IN_APPOSITION, "");
+  return !CLAUSE_BREAK.test(gap) && !SCOPE_BREAK_EN.test(gap) && !SCOPE_BREAK_ZH.test(gap);
+}
 
 /** Each pattern has the number in its first capture group. They find a number stated as the total, never one that is only near an item word. `saved` is tested on the matched words: does the pattern itself frame the number as how many were saved (when it does not, the sentence is read: SAVED_IN_SENTENCE). */
 const PATTERNS: { re: RegExp; tier: Tier; after: RegExp; scope?: RegExp; saved?: RegExp; total?: true }[] = [
@@ -223,15 +257,16 @@ function claims(summary: string): Claim[] {
       if (tier === "bare" && sentenceIndex > 0 && !WHOLE_DAY_ZH.test(before)) continue;
       // How it is framed: by the matched words, or by the words beside them (a total word with the saving said of it).
       // Only a total word names no act of its own; "analysed 3 items you collected" is an analysis count whatever else is said.
-      const reads = total === true && !/解读/.test(m[0]);
+      const frame = total === true && !/解读/.test(m[0]) ? savedFrame(before, rest) : null;
       const prev = found.get(at);
       found.set(at, {
         at,
         n,
         ownSaved: (prev?.ownSaved ?? false) || (saved?.test(m[0]) ?? false),
-        sentenceSaved: (prev?.sentenceSaved ?? false) || (reads && savedFramesTotal(before, rest)),
+        sentenceSaved: (prev?.sentenceSaved ?? false) || frame !== null,
         ownCovers: (prev?.ownCovers ?? false) || (scope?.test(m[0]) ?? false),
-        sentenceCovers: (prev?.sentenceCovers ?? false) || SCOPE_BEFORE_EN.test(before) || SCOPE_BEFORE_ZH.test(before),
+        // A verb of scope before the number takes in the saving only when the saving is part of its object, not a clause of its own.
+        sentenceCovers: (prev?.sentenceCovers ?? false) || (frame !== null && scopeTakesSaving(before, frame.from)),
       });
     }
   }
@@ -241,8 +276,9 @@ function claims(summary: string): Claim[] {
       at: s.at,
       n: s.n,
       saved: s.ownSaved || s.sentenceSaved,
-      // A verb of scope before the number rescues only a number that is framed as saved by its sentence; a number whose own
-      // words say "saved" ("This digest, covering tea, shows you saved 3 items") stays the wrong scope.
+      // A verb of scope before the number rescues only a number that is framed as saved by its sentence, and only when the saving
+      // is part of that verb's object (scopeTakesSaving); a number whose own words say "saved" ("This digest, covering tea, shows
+      // you saved 3 items") stays the wrong scope.
       covers: s.ownCovers || (s.sentenceCovers && !s.ownSaved),
     }));
 }
@@ -264,9 +300,11 @@ export function wrongTotal(summary: string, total: number): number | null {
  * the digest covers ("This digest covers 3 items"), a subset, another quantity and prose without a number are not found here;
  * neither is a bare total ("共 3 条", "a total of 3 items") with no saving said of it, nor an analysis count. A total word whose
  * own sentence says the saving of it ("You saved a grand total of three items today", "今天存入的内容共3条") is found, and a verb
- * of scope before it ("This digest covers the items you saved today, a total of 3 items") still makes it the digest's count.
- * A saved word in another sentence, or one that gives the date of the items the digest has ("共 3 条，都是 11 月 28 日存入的")
- * is not said of the number (savedFramesTotal).
+ * of scope before it makes it the digest's count only when the saving is part of that verb's object ("This digest covers the items
+ * you saved today, a total of 3 items", "本期摘要涵盖你今天存入的内容，共3条"); a clause of its own after the verb's object is still
+ * the day's saves ("This digest covers tea, and you saved a grand total of three items today", "本期摘要涵盖茶艺，你今天存入的内容共3条":
+ * scopeTakesSaving). A saved word in another sentence, or one that gives the date of the items the digest has ("共 3 条，都是 11 月
+ * 28 日存入的") is not said of the number (savedFrame).
  */
 export function wrongScope(summary: string): number | null {
   return claims(summary).find((c) => c.saved && !c.covers)?.n ?? null;

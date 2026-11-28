@@ -539,6 +539,33 @@ describe("core#24: the built-in assistant's summary does not give the digest's c
     });
   }
 
+  // QA on d8fbd1e (PR comment 7244244593): the topic clause in the second answer too stored it, one call after the first. Both answers carry it:
+  // two calls, never a third, the snapshot's own sentence, the first answer's question, two on record. Asserted in each language, not assumed.
+  for (const [first, second, lang] of [
+    ["You saved a grand total of three items today.", "This digest covers tea, and you saved a grand total of three items today.", "en"],
+    ["今天存入的内容共3条。", "这份摘要涵盖了茶，今天存入的内容共3条。", "zh"],
+    ["This digest covers tea, and you saved a grand total of three items today.", "This digest covers tea, and you saved a grand total of three items today.", "en"],
+    ["本期摘要涵盖茶艺，你今天存入的内容共3条。", "本期摘要涵盖茶艺，你今天存入的内容共3条。", "zh"],
+  ] as const) {
+    it(`a topic clause in the answers (${lang}): two calls, never a third, the snapshot's sentence, two on record: ${first} / ${second}`, async () => {
+      const { off, ann } = await dayOf(3, lang);
+      if (lang === "zh") expect((await call(off, "PATCH", "/v1/settings", { token: ann.token, body: { always_my_language: true } })).status).toBe(200);
+      const calls: any[] = [];
+      const env = makeEnv({ ...LLM, OUTBOUND: answering(calls, [first, second]) });
+      await runMinute(env);
+      expect(calls.filter(isDigest)).toHaveLength(2);
+      expect(await digestOf(env, ann.token)).toMatchObject({ summary: lang === "zh" ? "这份每日摘要汇总了 3 条解读。" : "This daily digest covers 3 analyses.", question: QUESTION });
+      for (let n = 0; n < 3; n++) {
+        advance(60_000);
+        await runMinute(env);
+      }
+      expect(calls.filter(isDigest)).toHaveLength(2);
+      expect(await usageOf(env, ann.token)).toMatchObject({ calls: 2 });
+      const rows = await recorded(env);
+      expect(rows.reduce((n, r) => n + r.calls, 0)).toBe(2);
+    });
+  }
+
   it("in Chinese: the day's saves in both answers, and the fallback is the Chinese sentence (a Chinese account with the switch on)", async () => {
     const { off, ann } = await dayOf(3, "zh");
     expect((await call(off, "PATCH", "/v1/settings", { token: ann.token, body: { always_my_language: true } })).status).toBe(200);
@@ -567,6 +594,14 @@ describe("core#24: the built-in assistant's summary does not give the digest's c
     ["今天存入的内容合计3条。", 3],
     ["Your saves today came to a total of 3 items.", 3],
     ["你今天收藏的内容总共三条。", 3],
+    // QA's review of f5c92ac (PR comment 7244123066): a topic in the first clause, the day's saves counted in the second. f5c92ac and d8fbd1e stored both as written.
+    ["This digest covers tea, and you saved a grand total of three items today.", 3],
+    ["本期摘要涵盖茶艺，你今天存入的内容共3条。", 3],
+    // Project's ruling 7244142418: one sibling of each (no comma; two topics), and QA's supplement: the digest's own count first, the day's saves after it.
+    ["This digest covers tea and you saved a grand total of three items today.", 3],
+    ["本期摘要涵盖茶艺和咖啡，你今天存入的内容共3条。", 3],
+    ["This digest covers 3 items, and you saved a grand total of three items today.", 3],
+    ["这份摘要汇总了3条解读，今天存入的内容共3条。", 3],
   ] as const) {
     it(`asked again although its number is the snapshot's (${n}): ${first}`, async () => {
       const { ann } = await dayOf(n);
@@ -600,6 +635,9 @@ describe("core#24: the built-in assistant's summary does not give the digest's c
     ["这份每日摘要共3条。", 3],
     ["This digest covers the items you saved today, a total of 3 items.", 3],
     ["这份每日摘要汇总了今天存入的内容，共3条。", 3],
+    // Project's ruling 7244142418: the saving is part of the verb's object (no break between them), so it stays the digest's count, in each language.
+    ["本期摘要涵盖你今天存入的内容，共3条。", 3],
+    ["This digest covers everything you saved today, a grand total of three items.", 3],
     ["Of these, you saved a total of 3 items from videos.", 16],
     // A saved word that is not the total's: in the next sentence, or the date of the items the digest has (or of one of them).
     ["You saved tea links today. A total of 3 items are covered.", 3],
