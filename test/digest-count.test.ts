@@ -34,7 +34,7 @@ describe("core#3: the built-in assistant's digest agrees with its snapshot", () 
     const env = makeEnv({
       ...LLM,
       OUTBOUND: builtinModel(calls, {
-        digest: (input) => ({ summary: calls.filter(isDigest).length === 1 ? "You saved 15 items today, mostly about tea." : `You saved ${input.total} items today, mostly about tea.`, worth: [], question: "What would you brew tomorrow?" }),
+        digest: (input) => ({ summary: calls.filter(isDigest).length === 1 ? "You saved 15 items today, mostly about tea." : `This digest covers ${input.total} items, mostly about tea.`, worth: [], question: "What would you brew tomorrow?" }),
       }),
     });
     await runMinute(env);
@@ -45,7 +45,7 @@ describe("core#3: the built-in assistant's digest agrees with its snapshot", () 
     expect(contentOf(asked[1])).toMatchObject({ total: 16 });
     expect(contentOf(asked[1]).correction).toMatch(/15.*16/);
     const d = await digestOf(env, ann.token);
-    expect(d.summary).toBe("You saved 16 items today, mostly about tea.");
+    expect(d.summary).toBe("This digest covers 16 items, mostly about tea.");
     // Header, lists and prose agree: sixteen distinct items.
     expect(d.counts.saved).toBe(16);
     expect(new Set(lines(d)).size).toBe(16);
@@ -82,7 +82,7 @@ describe("core#3: the built-in assistant's digest agrees with its snapshot", () 
     expect((await digestOf(env, ann.token)).summary).toBe("这份每日摘要汇总了 16 条解读。");
   });
 
-  for (const [name, summary] of [["is right the first time", "You saved 16 items today."], ["states no number", "A day of tea and brewing notes."]] as const) {
+  for (const [name, summary] of [["is right the first time", "This digest covers 16 items."], ["states no number", "A day of tea and brewing notes."]] as const) {
     it(`a summary that ${name} is one call and is stored as written`, async () => {
       const { ann } = await dayOf(16);
       const calls: any[] = [];
@@ -112,7 +112,7 @@ describe("core#3: the built-in assistant's digest agrees with its snapshot", () 
     expect(contentOf(asked[0]).total).toBe(16);
     expect(contentOf(asked[1]).total).toBe(17);
     const d = await digestOf(env, ann.token);
-    expect(d.summary).toBe("You saved 17 things today.");
+    expect(d.summary).toBe("This digest covers 17 things.");
     expect(d.counts.saved).toBe(17);
   });
 
@@ -198,10 +198,11 @@ describe("core#3: another assistant's digest is refused with the reason, and sto
 });
 
 describe("internal-qa #27: a summary that agrees with the digest is not refused for the other quantities in it", () => {
+  // The digest's own count, said as what the digest covers (core#24: the saved wording of the first version of these cases is asked about again).
   const FINE = [
-    ["en", "You saved 16 items today. Steep the tea for a total of 5 minutes."],
-    ["zh", "今天存入了16条。其中共3条讲茶。"],
-    ["zh", "今天存入了16条。茶叶合计50克。"],
+    ["en", "This digest covers 16 items. Steep the tea for a total of 5 minutes."],
+    ["zh", "这份每日摘要汇总了16条。其中共3条讲茶。"],
+    ["zh", "这份每日摘要汇总了16条。茶叶合计50克。"],
   ] as const;
 
   for (const [lang, summary] of FINE) {
@@ -271,13 +272,13 @@ describe("core#3 (QA's review of 6f28c34): the model is paid for two answers per
   it("an unusable first answer and a good one on the next run: written once, and the two answers are the two on record", async () => {
     const { ann } = await dayOf(16);
     const calls: any[] = [];
-    const env = makeEnv({ ...LLM, OUTBOUND: builtinModel(calls, { digest: () => (calls.filter(isDigest).length === 1 ? "not json" : { summary: "You saved 16 items today.", worth: [], question: "What would you brew tomorrow?" }) }) });
+    const env = makeEnv({ ...LLM, OUTBOUND: builtinModel(calls, { digest: () => (calls.filter(isDigest).length === 1 ? "not json" : { summary: "This digest covers 16 items.", worth: [], question: "What would you brew tomorrow?" }) }) });
     await runMinute(env);
     expect(await written(env)).toEqual([]);
     advance(60_000);
     await runMinute(env);
     expect(calls.filter(isDigest)).toHaveLength(2);
-    expect(await digestOf(env, ann.token)).toMatchObject({ summary: "You saved 16 items today.", question: "What would you brew tomorrow?" });
+    expect(await digestOf(env, ann.token)).toMatchObject({ summary: "This digest covers 16 items.", question: "What would you brew tomorrow?" });
     expect(total(await spent(env))).toBe(2);
     // One digest a day: nothing more is asked.
     advance(60_000);
@@ -302,7 +303,7 @@ describe("core#3 (QA's review of 6f28c34): the model is paid for two answers per
   it("a model that is down answers nothing, costs nothing, and does not use up the digest's two answers", async () => {
     const { ann } = await dayOf(16);
     const calls: any[] = [];
-    const good = builtinModel(calls, { digest: () => ({ summary: "You saved 16 items today.", worth: [], question: "What would you brew tomorrow?" }) });
+    const good = builtinModel(calls, { digest: () => ({ summary: "This digest covers 16 items.", worth: [], question: "What would you brew tomorrow?" }) });
     let down = 3;
     const env = makeEnv({
       ...LLM,
@@ -315,7 +316,7 @@ describe("core#3 (QA's review of 6f28c34): the model is paid for two answers per
       await runMinute(env);
       advance(60_000);
     }
-    expect(await digestOf(env, ann.token)).toMatchObject({ summary: "You saved 16 items today." });
+    expect(await digestOf(env, ann.token)).toMatchObject({ summary: "This digest covers 16 items." });
     expect(calls.filter(isDigest)).toHaveLength(1);
     expect(total(await spent(env))).toBe(1);
   });
@@ -363,14 +364,14 @@ describe("core#3 (QA's review of 6f28c34): the model is paid for two answers per
 
     it(`${what} first and a good answer on the next run: written once, and the two answers are the two on record`, async () => {
       const { ann } = await dayOf(16);
-      const model = odd([], [1], answer, { digest: () => ({ summary: "You saved 16 items today.", worth: [], question: "What would you brew tomorrow?" }) });
+      const model = odd([], [1], answer, { digest: () => ({ summary: "This digest covers 16 items.", worth: [], question: "What would you brew tomorrow?" }) });
       const env = makeEnv({ ...LLM, OUTBOUND: model.out });
       await runMinute(env);
       expect(await written(env)).toEqual([]);
       expect(total(await spent(env))).toBe(1);
       advance(60_000);
       await runMinute(env);
-      expect(await digestOf(env, ann.token)).toMatchObject({ summary: "You saved 16 items today.", question: "What would you brew tomorrow?" });
+      expect(await digestOf(env, ann.token)).toMatchObject({ summary: "This digest covers 16 items.", question: "What would you brew tomorrow?" });
       expect(model.asked()).toBe(2);
       const rows = await spent(env);
       expect(total(rows)).toBe(2);
@@ -448,4 +449,351 @@ describe("internal-qa #27 (QA's review of a3c855e): another assistant's summary 
       expect(r.status).toBe(200);
     });
   }
+});
+
+// core#24 / internal-qa #27 (Project's ruling 7243783544). The snapshot is how many items THIS digest covers; the summary may say
+// that, or no number, but not that it is how many were saved. The QA sentence from the deployed digest of 2026-11-28 is the first case.
+// The day, the items and every sentence are made up; the model is a stand-in.
+describe("core#24: the built-in assistant's summary does not give the digest's count as how many were saved", () => {
+  const QUESTION = "What would you brew tomorrow?";
+  const usageOf = async (env: any, token: string) => (await call(env, "GET", "/v1/usage", { token })).json.assistants.find((u: any) => u.name === "Built-in assistant");
+  const recorded = async (env: any) => (await db(env, "SELECT calls, input_tokens, output_tokens FROM usage_records WHERE kind = 'digest'")) as { calls: number; input_tokens: number; output_tokens: number }[];
+  /** A stand-in whose nth digest answer (1-based) is `answers[n - 1]`; the last one repeats. */
+  const answering = (calls: any[], answers: string[]) =>
+    builtinModel(calls, { digest: () => ({ summary: answers[Math.min(calls.filter(isDigest).length, answers.length) - 1], worth: [], question: QUESTION }) });
+
+  it("QA's observed sentence (snapshot 3), then the correction's answer: the second answer is written, and the two calls are on record", async () => {
+    const { ann } = await dayOf(3);
+    const calls: any[] = [];
+    const env = makeEnv({ ...LLM, OUTBOUND: answering(calls, ["Three items were saved on 2026-11-28.", "This digest covers 3 items."]) });
+    await runMinute(env);
+    const asked = calls.filter(isDigest);
+    expect(asked).toHaveLength(2);
+    expect(contentOf(asked[0])).toMatchObject({ total: 3 });
+    expect(contentOf(asked[0]).correction).toBeUndefined();
+    // The correction says what the number is and what to write: the digest's coverage, or no number.
+    const correction: string = contentOf(asked[1]).correction;
+    expect(correction).toContain("3 items were saved");
+    expect(correction).toMatch(/3 is how many this digest covers, not how many were saved that day/);
+    expect(correction).toMatch(/say that this digest covers 3 items, or give no number/);
+    expect(contentOf(asked[1])).toMatchObject({ total: 3 });
+    const d = await digestOf(env, ann.token);
+    expect(d.summary).toBe("This digest covers 3 items.");
+    expect(d.question).toBe(QUESTION);
+    expect(d.counts.saved).toBe(3);
+    expect(new Set(lines(d)).size).toBe(3);
+    // Two answers were paid for, and both are on record (core#18): the usage the user is shown, and the records.
+    expect(await usageOf(env, ann.token)).toMatchObject({ calls: 2 });
+    const rows = await recorded(env);
+    expect(rows.reduce((n, r) => n + r.calls, 0)).toBe(2);
+    expect(rows.reduce((n, r) => n + r.input_tokens, 0)).toBe(240);
+    expect(rows.reduce((n, r) => n + r.output_tokens, 0)).toBe(80);
+  });
+
+  it("a correction answer that gives no number is as good as one that says the digest covers it", async () => {
+    const { ann } = await dayOf(3);
+    const calls: any[] = [];
+    const env = makeEnv({ ...LLM, OUTBOUND: answering(calls, ["Three items were saved on 2026-11-28.", "A day of tea and brewing notes."]) });
+    await runMinute(env);
+    expect(calls.filter(isDigest)).toHaveLength(2);
+    expect((await digestOf(env, ann.token)).summary).toBe("A day of tea and brewing notes.");
+  });
+
+  it("saved wording in both answers: the summary is the snapshot's own sentence, the first answer's question is kept, there is no third call, and two are on record", async () => {
+    const { ann } = await dayOf(3);
+    const calls: any[] = [];
+    const env = makeEnv({ ...LLM, OUTBOUND: answering(calls, ["Three items were saved on 2026-11-28.", "You saved 3 items today."]) });
+    await runMinute(env);
+    expect(calls.filter(isDigest)).toHaveLength(2);
+    const d = await digestOf(env, ann.token);
+    expect(d.summary).toBe("This daily digest covers 3 analyses.");
+    expect(d.question).toBe(QUESTION);
+    expect(d.counts.saved).toBe(3);
+    // One digest a day, and the model is not asked a third time on the next Cron runs.
+    for (let n = 0; n < 3; n++) {
+      advance(60_000);
+      await runMinute(env);
+    }
+    expect(calls.filter(isDigest)).toHaveLength(2);
+    expect(await usageOf(env, ann.token)).toMatchObject({ calls: 2 });
+    const rows = await recorded(env);
+    expect(rows.reduce((n, r) => n + r.calls, 0)).toBe(2);
+    expect(rows.reduce((n, r) => n + r.input_tokens, 0)).toBe(240);
+  });
+
+  for (const [first, second, lang] of [
+    ["You saved a grand total of three items today.", "Three items in total were saved today.", "en"],
+    ["今天存入的内容共3条。", "今天共3条内容已存入。", "zh"],
+  ] as const) {
+    it(`QA's sentence on 174faf3 in both answers (${lang}): two calls, never a third, the snapshot's sentence, two on record: ${first}`, async () => {
+      const { off, ann } = await dayOf(3, lang);
+      if (lang === "zh") expect((await call(off, "PATCH", "/v1/settings", { token: ann.token, body: { always_my_language: true } })).status).toBe(200);
+      const calls: any[] = [];
+      const env = makeEnv({ ...LLM, OUTBOUND: answering(calls, [first, second]) });
+      await runMinute(env);
+      expect(calls.filter(isDigest)).toHaveLength(2);
+      expect((await digestOf(env, ann.token)).summary).toBe(lang === "zh" ? "这份每日摘要汇总了 3 条解读。" : "This daily digest covers 3 analyses.");
+      expect(await usageOf(env, ann.token)).toMatchObject({ calls: 2 });
+      const rows = await recorded(env);
+      expect(rows.reduce((n, r) => n + r.calls, 0)).toBe(2);
+    });
+  }
+
+  // QA on d8fbd1e (PR comment 7244244593): the topic clause in the second answer too stored it, one call after the first. Both answers carry it:
+  // two calls, never a third, the snapshot's own sentence, the first answer's question, two on record. Asserted in each language, not assumed.
+  for (const [first, second, lang] of [
+    ["You saved a grand total of three items today.", "This digest covers tea, and you saved a grand total of three items today.", "en"],
+    ["今天存入的内容共3条。", "这份摘要涵盖了茶，今天存入的内容共3条。", "zh"],
+    ["This digest covers tea, and you saved a grand total of three items today.", "This digest covers tea, and you saved a grand total of three items today.", "en"],
+    ["本期摘要涵盖茶艺，你今天存入的内容共3条。", "本期摘要涵盖茶艺，你今天存入的内容共3条。", "zh"],
+  ] as const) {
+    it(`a topic clause in the answers (${lang}): two calls, never a third, the snapshot's sentence, two on record: ${first} / ${second}`, async () => {
+      const { off, ann } = await dayOf(3, lang);
+      if (lang === "zh") expect((await call(off, "PATCH", "/v1/settings", { token: ann.token, body: { always_my_language: true } })).status).toBe(200);
+      const calls: any[] = [];
+      const env = makeEnv({ ...LLM, OUTBOUND: answering(calls, [first, second]) });
+      await runMinute(env);
+      expect(calls.filter(isDigest)).toHaveLength(2);
+      expect(await digestOf(env, ann.token)).toMatchObject({ summary: lang === "zh" ? "这份每日摘要汇总了 3 条解读。" : "This daily digest covers 3 analyses.", question: QUESTION });
+      for (let n = 0; n < 3; n++) {
+        advance(60_000);
+        await runMinute(env);
+      }
+      expect(calls.filter(isDigest)).toHaveLength(2);
+      expect(await usageOf(env, ann.token)).toMatchObject({ calls: 2 });
+      const rows = await recorded(env);
+      expect(rows.reduce((n, r) => n + r.calls, 0)).toBe(2);
+    });
+  }
+
+  it("in Chinese: the day's saves in both answers, and the fallback is the Chinese sentence (a Chinese account with the switch on)", async () => {
+    const { off, ann } = await dayOf(3, "zh");
+    expect((await call(off, "PATCH", "/v1/settings", { token: ann.token, body: { always_my_language: true } })).status).toBe(200);
+    const calls: any[] = [];
+    const env = makeEnv({ ...LLM, OUTBOUND: answering(calls, ["今天存入了3条。", "今天共存了3条内容。"]) });
+    await runMinute(env);
+    expect(calls.filter(isDigest)).toHaveLength(2);
+    expect((await digestOf(env, ann.token)).summary).toBe("这份每日摘要汇总了 3 条解读。");
+    expect(await usageOf(env, ann.token)).toMatchObject({ calls: 2 });
+  });
+
+  // The ruling's examples, each as the first answer (the number is the snapshot's every time), then the digest's own sentence.
+  for (const [first, n] of [
+    ["Three items were saved on 2026-11-28.", 3],
+    ["You saved 16 items today.", 16],
+    ["今天存入了3条。", 3],
+    ["今天共存了3条内容。", 3],
+    ["You saved 16 items today. Steep the tea for a total of 5 minutes.", 16],
+    // QA's review of 174faf3 (PR comment 7243998497): the count is a total word, the saving is said elsewhere in the sentence. 174faf3 stored both as written.
+    ["You saved a grand total of three items today.", 3],
+    ["今天存入的内容共3条。", 3],
+    ["Three items in total were saved on 2026-11-28.", 3],
+    ["今天共3条内容已存入。", 3],
+    // The ruling's named siblings, and one more of each language that changes the verb, the order or the number form: not the two strings only.
+    ["Today you saved three items in total.", 3],
+    ["今天存入的内容合计3条。", 3],
+    ["Your saves today came to a total of 3 items.", 3],
+    ["你今天收藏的内容总共三条。", 3],
+    // QA's review of f5c92ac (PR comment 7244123066): a topic in the first clause, the day's saves counted in the second. f5c92ac and d8fbd1e stored both as written.
+    ["This digest covers tea, and you saved a grand total of three items today.", 3],
+    ["本期摘要涵盖茶艺，你今天存入的内容共3条。", 3],
+    // Project's ruling 7244142418: one sibling of each (no comma; two topics), and QA's supplement: the digest's own count first, the day's saves after it.
+    ["This digest covers tea and you saved a grand total of three items today.", 3],
+    ["本期摘要涵盖茶艺和咖啡，你今天存入的内容共3条。", 3],
+    ["This digest covers 3 items, and you saved a grand total of three items today.", 3],
+    ["这份摘要汇总了3条解读，今天存入的内容共3条。", 3],
+  ] as const) {
+    it(`asked again although its number is the snapshot's (${n}): ${first}`, async () => {
+      const { ann } = await dayOf(n);
+      const calls: any[] = [];
+      const right = `This digest covers ${n} items.`;
+      const env = makeEnv({ ...LLM, OUTBOUND: answering(calls, [first, right]) });
+      await runMinute(env);
+      expect(calls.filter(isDigest)).toHaveLength(2);
+      expect(contentOf(calls.filter(isDigest)[1]).correction).toMatch(new RegExp(`${n} items were saved`));
+      expect((await digestOf(env, ann.token)).summary).toBe(right);
+    });
+  }
+
+  // What stays as it was: one call, stored as the model wrote it. Each carries the digest's number, so these also show that "covers" is not mistaken for "saved".
+  for (const [summary, n] of [
+    ["This digest covers 3 items.", 3],
+    ["这份每日摘要汇总了3条解读。", 3],
+    ["A day of tea and brewing notes.", 3],
+    ["This digest covers 3 items saved on 2026-11-28.", 3],
+    ["This daily digest covers 3 analyses.", 3],
+    ["这份每日摘要汇总了 3 条解读。", 3],
+    ["这份每日摘要汇总了16条。其中共3条讲茶。", 16],
+    ["This digest covers 16 items, 3 about tea and 13 about coffee.", 16],
+    ["This digest covers 3 items about tea and 13 about coffee.", 16],
+    ["This digest covers 16 items. Of these, 3 items were saved from videos.", 16],
+    ["This digest covers 16 items. Steep the tea for a total of 5 minutes.", 16],
+    ["这份每日摘要汇总了16条。茶叶合计50克。", 16],
+    // A total with no saving in its sentence, or the digest taking in what was saved: still one call, as the controls of QA's review of 174faf3.
+    ["A total of 3 items, none urgent.", 3],
+    ["今天的内容共3条。", 3],
+    ["这份每日摘要共3条。", 3],
+    ["This digest covers the items you saved today, a total of 3 items.", 3],
+    ["这份每日摘要汇总了今天存入的内容，共3条。", 3],
+    // Project's ruling 7244142418: the saving is part of the verb's object (no break between them), so it stays the digest's count, in each language.
+    ["本期摘要涵盖你今天存入的内容，共3条。", 3],
+    ["This digest covers everything you saved today, a grand total of three items.", 3],
+    ["Of these, you saved a total of 3 items from videos.", 16],
+    // A saved word that is not the total's: in the next sentence, or the date of the items the digest has (or of one of them).
+    ["You saved tea links today. A total of 3 items are covered.", 3],
+    ["这份摘要共3条。这些是你今天存入的。", 3],
+    ["A total of 3 items, all saved on 2026-11-28, are in this digest.", 3],
+    ["这份摘要共3条，都是11月28日存入的。", 3],
+    ["This digest has a total of 3 items, including a tea guide you saved on 2026-11-27.", 3],
+    ["这份摘要共3条，其中有一条是11月27日存入的。", 3],
+    ["今天共3条记录。", 3],
+  ] as const) {
+    it(`one call, stored as written: ${summary} (snapshot ${n})`, async () => {
+      const { ann } = await dayOf(n);
+      const calls: any[] = [];
+      const env = makeEnv({ ...LLM, OUTBOUND: answering(calls, [summary]) });
+      await runMinute(env);
+      expect(calls.filter(isDigest)).toHaveLength(1);
+      expect((await digestOf(env, ann.token)).summary).toBe(summary);
+      expect(await usageOf(env, ann.token)).toMatchObject({ calls: 1 });
+    });
+  }
+
+  // Project's ruling 7244142418 (QA's request on f5c92ac): a topic clause in front does not turn a later count of the day's saves into the digest's
+  // count. One named case per sentence of the ruling, each language asserted and not assumed, so none rests on a row in a shared table.
+  // The four negatives: asked once more (two calls, never a third on later ticks), the correction names the scope, the second answer is what is stored,
+  // and both calls are on record (the usage shown, and usage_records: 2 x 120/40). The two controls, whose saving is part of the verb's object:
+  // one call, stored as the model wrote it, one call on record. The Chinese cases run on a Chinese account and get a Chinese second answer.
+  const accountOf = async (lang: "en" | "zh") => {
+    const day = await dayOf(3, lang);
+    if (lang === "zh") expect((await call(day.off, "PATCH", "/v1/settings", { token: day.ann.token, body: { always_my_language: true } })).status).toBe(200);
+    return day;
+  };
+  const ticks = async (env: any) => {
+    for (let n = 0; n < 3; n++) {
+      advance(60_000);
+      await runMinute(env);
+    }
+  };
+
+  for (const [lang, first, second] of [
+    ["en", "This digest covers tea, and you saved a grand total of three items today.", "This digest covers 3 items."],
+    ["zh", "本期摘要涵盖茶艺，你今天存入的内容共3条。", "这份每日摘要汇总了3条解读。"],
+    ["en", "This digest covers tea and you saved a grand total of three items today.", "This digest covers 3 items."],
+    ["zh", "本期摘要涵盖茶艺和咖啡，你今天存入的内容共3条。", "这份每日摘要汇总了3条解读。"],
+  ] as const) {
+    it(`ruling 7244142418, negative (${lang}): two calls, two on record, the second answer is stored: ${first}`, async () => {
+      const { ann } = await accountOf(lang);
+      const calls: any[] = [];
+      const env = makeEnv({ ...LLM, OUTBOUND: answering(calls, [first, second]) });
+      await runMinute(env);
+      const asked = calls.filter(isDigest);
+      expect(asked).toHaveLength(2);
+      expect(contentOf(asked[0]).correction).toBeUndefined();
+      expect(contentOf(asked[1]).correction).toMatch(/3 is how many this digest covers, not how many were saved that day/);
+      const d = await digestOf(env, ann.token);
+      expect(d.summary).toBe(second);
+      expect(d.summary).not.toBe(first);
+      expect(d.question).toBe(QUESTION);
+      await ticks(env);
+      expect(calls.filter(isDigest)).toHaveLength(2);
+      expect(await usageOf(env, ann.token)).toMatchObject({ calls: 2 });
+      const rows = await recorded(env);
+      expect(rows.reduce((n, r) => n + r.calls, 0)).toBe(2);
+      expect(rows.reduce((n, r) => n + r.input_tokens, 0)).toBe(240);
+      expect(rows.reduce((n, r) => n + r.output_tokens, 0)).toBe(80);
+    });
+  }
+
+  for (const [lang, summary] of [
+    ["en", "This digest covers the items you saved today, a total of 3 items."],
+    ["zh", "本期摘要涵盖你今天存入的内容，共3条。"],
+  ] as const) {
+    it(`ruling 7244142418, control (${lang}): the saving is the verb's object, so one call, stored as written, one on record: ${summary}`, async () => {
+      const { ann } = await accountOf(lang);
+      const calls: any[] = [];
+      // A second answer is available and would be stored if the check asked again; it must never be asked for.
+      const env = makeEnv({ ...LLM, OUTBOUND: answering(calls, [summary, "A second answer that must not be asked for."]) });
+      await runMinute(env);
+      const asked = calls.filter(isDigest);
+      expect(asked).toHaveLength(1);
+      expect(contentOf(asked[0]).correction).toBeUndefined();
+      const d = await digestOf(env, ann.token);
+      expect(d.summary).toBe(summary);
+      expect(d.question).toBe(QUESTION);
+      await ticks(env);
+      expect(calls.filter(isDigest)).toHaveLength(1);
+      expect(await usageOf(env, ann.token)).toMatchObject({ calls: 1 });
+      const rows = await recorded(env);
+      expect(rows.reduce((n, r) => n + r.calls, 0)).toBe(1);
+      expect(rows.reduce((n, r) => n + r.input_tokens, 0)).toBe(120);
+      expect(rows.reduce((n, r) => n + r.output_tokens, 0)).toBe(40);
+    });
+  }
+
+  it("a wrong number is still refused as before, in the digest's own words too: asked once more, with both numbers", async () => {
+    const { ann } = await dayOf(16);
+    const calls: any[] = [];
+    const env = makeEnv({ ...LLM, OUTBOUND: answering(calls, ["This digest covers 15 items, which span tea and coffee.", "This digest covers 16 items, which span tea and coffee."]) });
+    await runMinute(env);
+    const asked = calls.filter(isDigest);
+    expect(asked).toHaveLength(2);
+    expect(contentOf(asked[1]).correction).toMatch(/15.*16/);
+    expect(contentOf(asked[1]).correction).toMatch(/not that 16 were saved/);
+    expect((await digestOf(env, ann.token)).summary).toBe("This digest covers 16 items, which span tea and coffee.");
+  });
+
+  it("the right number in the wrong scope after a wrong number: no third answer, the snapshot's sentence", async () => {
+    const { ann } = await dayOf(16);
+    const calls: any[] = [];
+    const env = makeEnv({ ...LLM, OUTBOUND: answering(calls, ["You saved 15 items today.", "You saved 16 items today."]) });
+    await runMinute(env);
+    expect(calls.filter(isDigest)).toHaveLength(2);
+    expect(await digestOf(env, ann.token)).toMatchObject({ summary: "This daily digest covers 16 analyses.", question: QUESTION });
+    expect(await usageOf(env, ann.token)).toMatchObject({ calls: 2 });
+  });
+
+  it("a first answer in the wrong scope and an unusable second one: the snapshot's sentence, the first answer's question, both answers on record", async () => {
+    const { ann } = await dayOf(3);
+    const calls: any[] = [];
+    const env = makeEnv({
+      ...LLM,
+      OUTBOUND: builtinModel(calls, { digest: () => (calls.filter(isDigest).length === 1 ? { summary: "Three items were saved on 2026-11-28.", worth: [], question: QUESTION } : "not json") }),
+    });
+    await runMinute(env);
+    expect(calls.filter(isDigest)).toHaveLength(2);
+    expect(await digestOf(env, ann.token)).toMatchObject({ summary: "This daily digest covers 3 analyses.", question: QUESTION });
+    expect(await usageOf(env, ann.token)).toMatchObject({ calls: 2 });
+  });
+
+  it("the prompt gives the count as what the digest covers and no longer asks for how many were saved", async () => {
+    const { ann } = await dayOf(3);
+    const calls: any[] = [];
+    const env = makeEnv({ ...LLM, OUTBOUND: answering(calls, ["This digest covers 3 items."]) });
+    await runMinute(env);
+    expect(ann.token).toBeTruthy();
+    const system: string = calls.filter(isDigest)[0].request.system;
+    expect(system).toContain(`The input's "total" is how many items this digest covers.`);
+    expect(system).toContain("It is not how many items were saved that day");
+    expect(system).toContain(`"This digest covers 3 items"`);
+    expect(system).toContain("never calls it how many were saved, today, on a date or that day");
+    expect(system).toContain("otherwise it gives no number");
+    expect(system).not.toContain("how many items were saved or covered");
+    expect(system).not.toContain("says exactly that number; when unsure");
+  });
+});
+
+describe("core#24: another assistant's digest is not refused for its wording: the contract only refuses a different number", () => {
+  it("the saved wording with the right number is accepted, and with a different number is refused, as before", async () => {
+    const { off, helper } = await dayOf(3, undefined, ["analysis", "digest"]);
+    const c = await claim(off, helper.access, "digest");
+    const day = c.work[0].ref;
+    const wrong = await submit(off, helper.access, c.claim_id, [{ kind: "digest", day, summary: "Four items were saved on 2026-11-28.", worth: [], question: "What next?" }]);
+    expect(`${wrong.status} ${wrong.json?.error?.code}`).toBe("400 invalid_result");
+    expect(await db(off, "SELECT COUNT(*) AS n FROM digests WHERE status = 'done'")).toEqual([{ n: 0 }]);
+    const right = await submit(off, helper.access, c.claim_id, [{ kind: "digest", day, summary: "Three items were saved on 2026-11-28.", worth: [], question: "What next?" }]);
+    expect(right.status).toBe(200);
+    expect(right.json.outcomes[0].accepted).toBe(true);
+    expect((await db(off, "SELECT summary FROM digests WHERE status = 'done'"))[0].summary).toBe("Three items were saved on 2026-11-28.");
+  });
 });
