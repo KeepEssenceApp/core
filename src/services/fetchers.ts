@@ -174,12 +174,20 @@ export async function runProvider(env: Env, id: ProviderId, s: FetchSettings, ur
 /** A short fixed list, so the counts never hold an address. */
 export function platformOf(url: string): string {
   let host = "";
+  let path = "";
   try {
-    host = new URL(url).hostname.toLowerCase();
+    const u = new URL(url);
+    host = u.hostname.toLowerCase();
+    path = u.pathname;
   } catch {
     return "other";
   }
   if (host === "mp.weixin.qq.com" || host.endsWith(".weixin.qq.com")) return "wechat";
+  // A Channels share link is on the bare domain: weixin.qq.com/sph/<id>. Only that path is WeChat; the rest of
+  // the bare domain stays "other". Counted as "other", the link kept the operator's order, the direct read went
+  // first and its shell of scripts (title "视频号") was the title that was kept, while the runner's title, the
+  // author's own sentence, was dropped whenever the caption was under the floor (internal-qa#104).
+  if (host === "weixin.qq.com" && path.startsWith("/sph/")) return "wechat";
   if (onDomain(host, XIAOHONGSHU)) return "xiaohongshu";
   return "other";
 }
