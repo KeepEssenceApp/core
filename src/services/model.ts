@@ -39,6 +39,8 @@ export interface ModelRequest {
   role: ModelRole;
   system: string;
   content: string | ContentBlock[];
+  /** The turns of a conversation that came before `content`, oldest first (a question, its answer, ...). Only the ask about an item has any. */
+  turns?: { role: "user" | "assistant"; content: string | ContentBlock[] }[];
   maxTokens: number;
   timeoutMs: number;
   /** Shared with the other requests for the same piece of work: the time limit is the least of `timeoutMs` and what is left of it. */
@@ -146,7 +148,7 @@ export async function askModel(env: Env, req: ModelRequest): Promise<ModelAnswer
         model,
         max_tokens: req.maxTokens,
         system: req.system,
-        messages: [{ role: "user", content: req.content }],
+        messages: [...(req.turns ?? []), { role: "user", content: req.content }],
         ...extra,
       }),
     });

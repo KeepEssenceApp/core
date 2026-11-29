@@ -35,7 +35,11 @@ export const CONTRACT: Contract = {
     "notify_wait_seconds": 120,
     "notify_max_wait_seconds": 600,
     "text_max_chars": 200000,
-    "feedback_per_user_per_day": 20
+    "feedback_per_user_per_day": 20,
+    "ask_per_user_per_day": 50,
+    "ask_question_max_chars": 2000,
+    "ask_history_max_messages": 20,
+    "ask_history_message_max_chars": 8000
   },
   "sharedRules": {
     "secret_like": {
@@ -1046,6 +1050,70 @@ export const CONTRACT: Contract = {
       "bodyType": null,
       "bodyRequired": false,
       "body": null
+    },
+    {
+      "operationId": "askAboutItem",
+      "method": "POST",
+      "path": "/v1/items/{id}/ask",
+      "auth": "device",
+      "tier": "read",
+      "tool": null,
+      "readOnly": false,
+      "idempotent": false,
+      "params": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "bodyType": "application/json",
+      "bodyRequired": true,
+      "body": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "question"
+        ],
+        "properties": {
+          "question": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000,
+            "description": "What the user asks now."
+          },
+          "history": {
+            "type": "array",
+            "maxItems": 20,
+            "description": "The earlier turns of this conversation, oldest first, as the client kept them: a question, its answer, the next question, and so on. It begins with a `user` turn, the roles alternate and it ends with an `assistant` turn. A longer conversation drops its oldest pairs.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "role",
+                "text"
+              ],
+              "properties": {
+                "role": {
+                  "type": "string",
+                  "enum": [
+                    "user",
+                    "assistant"
+                  ]
+                },
+                "text": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 8000
+                }
+              }
+            }
+          }
+        }
+      }
     },
     {
       "operationId": "listDigests",
