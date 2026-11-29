@@ -27,9 +27,17 @@ export interface Turn {
 /** The kind the questions are counted and their usage recorded under. */
 export const ASK_KIND = "ask";
 
-/** How many notes of the user the assistant is given at most, and up to how many are filled in by date when fewer bear on the question. */
+/** How many notes of the user the assistant is given at most, and how many of them may be notes kept from this very item. */
 const NOTES_MAX = 8;
-const NOTES_BY_DATE_UP_TO = 5;
+const NOTES_OF_ITEM_MAX = 3;
+/**
+ * The upper limit of the search by words: the notes that share words with the question or the item's title are looked
+ * for among this many of the user's newest notes that are not this item's, and no further back. A note older than
+ * that is found only when it was kept from this item. (The item's own notes have no such limit.)
+ */
+const NOTES_SEARCHED_BY_WORDS = 60;
+/** How far into a note's text the words are looked for. */
+const NOTE_MATCHED_CHARS = 6000;
 /** How much of a note is shown: one that belongs to this very item, and any other. */
 const NOTE_OF_ITEM_CHARS = 1500;
 const NOTE_CHARS = 800;
@@ -96,34 +104,44 @@ function excerptOf(body: string, terms: string[], max: number): string {
   return (start > 0 ? "…" : "") + truncate(body.slice(start), max) + (start + max < body.length ? "…" : "");
 }
 
+const NOTE_COLUMNS = "id, title, body, item_id, item_url, created_at";
+
 /**
- * The notes of this user that go with a question about this item: first the notes kept from this very item (or from
- * its address), then the ones that share the most words with the question and the item's title, then, while there are
- * fewer than five, the newest. Only this user's notes are ever read: the query is bound to their id.
+ * The notes of this user that go with a question about this item, eight at most:
+ * 1. the notes kept from this very item (or from its address), the newest three. They are asked for by themselves, so
+ *    they are found however many notes the user has kept since (project#4: taking the newest sixty notes first and
+ *    looking among those lost the item's own note behind sixty newer ones);
+ * 2. then the notes that share words with the question or the item's title, the most words first (a word of the
+ *    question counts twice). These are looked for among the newest NOTES_SEARCHED_BY_WORDS notes only.
+ * A note that is neither is not given: nothing is added to fill up, and with no such note the list is empty.
+ * Only this user's notes are ever read: both queries are bound to their id.
  */
 export async function notesFor(env: Env, user: UserRow, item: ItemRow, question: string) {
-  const rows = (
-    await env.DB.prepare("SELECT id, title, body, item_id, item_url, created_at FROM notes WHERE user_id = ? ORDER BY created_at DESC, id LIMIT 60")
-      .bind(user.id)
-      .all<NoteLine>()
-  ).results;
+  const url = item.url ?? "";
+  const [own, others] = await env.DB.batch<NoteLine>([
+    env.DB.prepare(
+      `SELECT ${NOTE_COLUMNS} FROM notes WHERE user_id = ? AND (item_id = ? OR (? <> '' AND item_url = ?))
+       ORDER BY created_at DESC, id LIMIT ${NOTES_OF_ITEM_MAX}`,
+    ).bind(user.id, item.id, url, url),
+    env.DB.prepare(
+      `SELECT ${NOTE_COLUMNS} FROM notes WHERE user_id = ? AND (item_id IS NULL OR item_id <> ?) AND (? = '' OR item_url IS NULL OR item_url <> ?)
+       ORDER BY created_at DESC, id LIMIT ${NOTES_SEARCHED_BY_WORDS}`,
+    ).bind(user.id, item.id, url, url),
+  ]);
   const asked = termsOf(question);
   const titled = termsOf(item.title);
-  const scored = rows.map((n) => {
-    const text = `${n.title}\n${n.body.slice(0, 6000)}`.toLowerCase();
-    const ofItem = n.item_id === item.id || (!!item.url && n.item_url === item.url);
+  const line = (n: NoteLine, ofItem: boolean) => {
+    const text = `${n.title}\n${n.body.slice(0, NOTE_MATCHED_CHARS)}`.toLowerCase();
     const hits = asked.filter((t) => text.includes(t));
-    const score = hits.length * 2 + titled.filter((t) => text.includes(t)).length;
-    return { n, ofItem, score, hits };
-  });
+    return { n, ofItem, hits, score: hits.length * 2 + titled.filter((t) => text.includes(t)).length };
+  };
   const picked = [
-    ...scored.filter((s) => s.ofItem).slice(0, 3),
-    ...scored.filter((s) => !s.ofItem && s.score > 0).sort((a, b) => b.score - a.score || b.n.created_at - a.n.created_at),
+    ...own.results.map((n) => line(n, true)),
+    ...others.results
+      .map((n) => line(n, false))
+      .filter((s) => s.score > 0)
+      .sort((a, b) => b.score - a.score || b.n.created_at - a.n.created_at),
   ].slice(0, NOTES_MAX);
-  for (const s of scored) {
-    if (picked.length >= NOTES_BY_DATE_UP_TO) break;
-    if (!picked.includes(s)) picked.push(s);
-  }
   return picked.map((s) => ({
     id: s.n.id,
     title: s.n.title,

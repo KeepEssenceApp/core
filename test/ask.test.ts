@@ -87,12 +87,15 @@ describe("K27 ask the built-in assistant about an item", () => {
     const r = await ask(env, ann.token, id, { question: "Does this apply to the office kettle I wrote about?" });
     expect(r.status).toBe(200);
     expect(r.json.read).toMatchObject({ rules: true, preference: false });
-    // The item's own note, then the one that shares words with the question; the unrelated one only fills up by date, after them.
-    expect(r.json.read.notes.map((n: any) => n.id)).toEqual([own, office, other]);
+    // The item's own note, then the one that shares words with the question. The one about something else is not given.
+    expect(r.json.read.notes.map((n: any) => n.id)).toEqual([own, office]);
+    expect(r.json.read.notes.map((n: any) => n.id)).not.toContain(other);
     const memory = contextOf(asks(calls)[0]).memory;
     expect(memory.rules).toBe("I only care about what I can do in a small office kitchen.");
     expect(memory.notes[0]).toMatchObject({ title: "Tea notes", from_this_item: true, excerpt: "Cooler water worked for the sencha." });
     expect(memory.notes[1]).toMatchObject({ title: "Office kettle", from_this_item: false, kept_on: "2026-11-24" });
+    expect(memory.notes).toHaveLength(2);
+    expect(JSON.stringify(memory)).not.toContain("Bicycle");
     // A note is named by its title and is never shown its id.
     expect(JSON.stringify(memory)).not.toContain(office);
   });
@@ -376,6 +379,133 @@ describe("K27 the two readers of project#4 (made-up data, a stand-in model: what
     expect((await ask(env, b.token, aItem, { question: "西田上次多少" })).status).toBe(404);
     expect((await ask(env, a.token, bItem, { question: "西田上次多少" })).status).toBe(404);
     expect(asks(calls)).toHaveLength(n);
+  });
+});
+
+describe("K27 which notes go with a question (project#4: QA's 59/60 comparison, Project's ruling)", () => {
+  const MARK = "THERMO-OLD-7";
+  const LAUNDRY = "Wash the towels at sixty and hang them out.";
+  /** Ann with one item about a thermometer; then what `before` keeps; then `n` newer notes about laundry, a second apart. */
+  async function annWithLaundry(env: any, n: number, before: (ann: Session, id: string) => Promise<void> = async () => {}) {
+    const ann = await signIn(env);
+    const id = await saveText(env, ann.token, "Put the probe in ice water. A good thermometer reads zero there.", "Calibrating a kitchen thermometer");
+    await runMinute(env);
+    await before(ann, id);
+    for (let i = 1; i <= n; i++) {
+      advance(1000);
+      await note(env, ann, `Laundry ${i}`, LAUNDRY);
+    }
+    return { ann, id };
+  }
+  /** What was sent to the model with the latest question: the notes in its context, and the whole request as text. */
+  const sentWith = (calls: any[]) => {
+    const c = asks(calls).at(-1);
+    return { notes: contextOf(c).memory.notes as any[], text: JSON.stringify(c.request) };
+  };
+
+  it.each([59, 60, 150])("the one note kept from this item is in the sources and in what the model is given after %i newer notes about something else, and none of those is sent", async (n) => {
+    const calls: any[] = [];
+    const env = makeEnv({ ...LLM, OUTBOUND: model(calls) });
+    let own = "";
+    const { ann, id } = await annWithLaundry(env, n, async (ann, id) => {
+      own = await note(env, ann, "Thermometer check", `My probe read 1.5 degrees in ice water. ${MARK}`, id);
+    });
+    expect(await db(env, "SELECT COUNT(*) AS n FROM notes WHERE user_id = ?", ann.userId)).toEqual([{ n: n + 1 }]);
+
+    const r = await ask(env, ann.token, id, { question: "Does this apply to the thermometer I checked?" });
+    expect(r.status).toBe(200);
+    // The sources the answer names: the item's own note, and nothing else.
+    expect(r.json.read.notes).toEqual([{ id: own, title: "Thermometer check" }]);
+    // What the model was sent: that note, marked as kept from this item, with its text; not one note about laundry.
+    const sent = sentWith(calls);
+    expect(sent.notes).toEqual([{ title: "Thermometer check", kept_on: "2026-11-24", from_this_item: true, excerpt: `My probe read 1.5 degrees in ice water. ${MARK}` }]);
+    expect(sent.text.split(MARK)).toHaveLength(2);
+    expect(sent.text).not.toContain("Laundry");
+    expect(sent.text).not.toContain("towels");
+  });
+
+  it("with only notes about something else, the model is given no note and the answer names none", async () => {
+    const calls: any[] = [];
+    const env = makeEnv({ ...LLM, OUTBOUND: model(calls) });
+    const { ann, id } = await annWithLaundry(env, 61);
+
+    const r = await ask(env, ann.token, id, { question: "Does this apply to the thermometer I checked?" });
+    expect(r.status).toBe(200);
+    expect(r.json.read).toEqual({ analysis: true, deep_read: false, rules: false, preference: false, notes: [] });
+    const c = asks(calls)[0];
+    expect(contextOf(c).memory).toEqual({ rules: "", preference: "", notes: [] });
+    expect(JSON.stringify(c.request)).not.toContain("Laundry");
+    expect(JSON.stringify(c.request)).not.toContain("towels");
+    // What it is told to do then: answer from the item alone, and make nothing up about the owner.
+    expect(c.request.system).toContain('When "memory" is empty or holds nothing on the point, answer from the item alone.');
+  });
+
+  // The limit of the search by words is the one written at NOTES_SEARCHED_BY_WORDS in src/ask.ts. The item's own note is not under it.
+  it.each([
+    [59, true],
+    [60, false],
+  ])("looks for a note that only shares words with the question among the newest 60 notes that are not this item's: behind %i newer ones, found = %s", async (newer, found) => {
+    const calls: any[] = [];
+    const env = makeEnv({ ...LLM, OUTBOUND: model(calls) });
+    let own = "";
+    let kettle = "";
+    const { ann, id } = await annWithLaundry(env, newer, async (ann, id) => {
+      own = await note(env, ann, "Thermometer check", `My probe read 1.5 degrees in ice water. ${MARK}`, id);
+      advance(1000);
+      kettle = await note(env, ann, "Office kettle", "The office kettle only boils: there is no way to set a temperature.");
+    });
+
+    const r = await ask(env, ann.token, id, { question: "Could I check it with the office kettle I wrote about?" });
+    expect(r.status).toBe(200);
+    expect(r.json.read.notes.map((x: any) => x.id)).toEqual(found ? [own, kettle] : [own]);
+    const sent = sentWith(calls);
+    expect(sent.notes.map((x: any) => x.title)).toEqual(found ? ["Thermometer check", "Office kettle"] : ["Thermometer check"]);
+    expect(sent.text.includes("only boils")).toBe(found);
+    expect(sent.text).not.toContain("Laundry");
+  });
+
+  it("gives at most three notes kept from this item, the newest first, and eight notes in all", async () => {
+    const calls: any[] = [];
+    const env = makeEnv({ ...LLM, OUTBOUND: model(calls) });
+    const own: string[] = [];
+    const probes: string[] = [];
+    const { ann, id } = await annWithLaundry(env, 20, async (ann, id) => {
+      for (let i = 1; i <= 4; i++) {
+        own.push(await note(env, ann, `Reading ${i}`, "Ice water, zero.", id));
+        advance(1000);
+      }
+      for (let i = 1; i <= 7; i++) {
+        probes.push(await note(env, ann, `Probe ${i}`, "The probe drifts when the battery is low."));
+        advance(1000);
+      }
+    });
+
+    const r = await ask(env, ann.token, id, { question: "Is the probe drifting?" });
+    expect(r.status).toBe(200);
+    // Three of the item's four notes (the newest three), then five of the seven that share a word with the question
+    // (the newest five: they share the same words). The twenty about laundry are not among them.
+    expect(r.json.read.notes.map((x: any) => x.id)).toEqual([own[3], own[2], own[1], ...probes.slice(-5).reverse()]);
+    expect(sentWith(calls).notes.map((x: any) => x.from_this_item)).toEqual([true, true, true, false, false, false, false, false]);
+  });
+
+  it("counts a note kept from the same address as kept from this item, behind 61 newer notes; an item with no address has no such note", async () => {
+    const calls: any[] = [];
+    const env = makeEnv({ ...LLM, OUTBOUND: model(calls) });
+    let same = "";
+    const { ann, id } = await annWithLaundry(env, 61, async (ann) => {
+      // A note kept earlier from another saving of the same page: it carries the address, not this item's id.
+      same = await note(env, ann, "First reading", "Nothing odd.");
+      await env.DB.prepare("UPDATE notes SET item_url = ? WHERE id = ?").bind("https://example.com/thermometer", same).run();
+    });
+    // The item has no address: the note with an address is not this item's, and it shares no word with the question.
+    let r = await ask(env, ann.token, id, { question: "Anything else?" });
+    expect(r.json.read.notes).toEqual([]);
+    expect(sentWith(calls).notes).toEqual([]);
+
+    await env.DB.prepare("UPDATE items SET url = ? WHERE id = ?").bind("https://example.com/thermometer", id).run();
+    r = await ask(env, ann.token, id, { question: "Anything else?" });
+    expect(r.json.read.notes).toEqual([{ id: same, title: "First reading" }]);
+    expect(sentWith(calls).notes).toEqual([{ title: "First reading", kept_on: "2026-11-24", from_this_item: true, excerpt: "Nothing odd." }]);
   });
 });
 
