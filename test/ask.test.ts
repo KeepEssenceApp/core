@@ -326,6 +326,59 @@ describe("K27 ask the built-in assistant about an item", () => {
   });
 });
 
+describe("K27 the two readers of project#4 (made-up data, a stand-in model: what is sent, not what a model answers)", () => {
+  it("A's note and rules go with both of A's turns; B, with nothing on record, is sent nothing of A's", async () => {
+    const calls: any[] = [];
+    const env = makeEnv({ ...LLM, OUTBOUND: model(calls, () => "（替身的回答）") });
+    const text = "本次试验，东田用水 12 升，西田用水 9 升。";
+    const a = await signIn(env, "a@example.com", "zh");
+    const aItem = await saveText(env, a.token, text, "两块试验田");
+    await call(env, "PATCH", "/v1/settings", { token: a.token, body: { rules: "用升给出差值" } });
+    await note(env, a, "西田的记录", "上次西田为 7 升，试验代号青穗。");
+    const b = await signIn(env, "b@example.com", "zh");
+    const bItem = await saveText(env, b.token, text, "两块试验田");
+    await runMinute(env);
+    await runMinute(env);
+
+    // A, first question: the item's two numbers, A's rule and A's note are what the model is given.
+    const q1 = "列出两块田本次用水，按东西顺序，并说说我的哪条记录相关";
+    const a1 = await ask(env, a.token, aItem, { question: q1 });
+    expect(a1.status).toBe(200);
+    expect(a1.json.read).toMatchObject({ rules: true, preference: false, notes: [{ title: "西田的记录" }] });
+    let ctx = contextOf(asks(calls).at(-1));
+    expect(ctx.item.content).toContain("东田用水 12 升，西田用水 9 升");
+    expect(ctx.memory).toMatchObject({ rules: "用升给出差值", notes: [{ title: "西田的记录", excerpt: "上次西田为 7 升，试验代号青穗。" }] });
+    // A, the follow-up: the first turn goes along, and so do the note and the rule it needs ("more than last time", "my unit").
+    const a2 = await ask(env, a.token, aItem, { question: "第二块比上次多多少？沿用我习惯的单位", history: [{ role: "user", text: q1 }, { role: "assistant", text: a1.json.answer }] });
+    expect(a2.status).toBe(200);
+    const second = asks(calls).at(-1);
+    expect(second.request.messages.map((m: any) => m.role)).toEqual(["user", "assistant", "user"]);
+    ctx = contextOf(second);
+    expect(ctx.memory.rules).toBe("用升给出差值");
+    expect(ctx.memory.notes[0].excerpt).toContain("7 升");
+
+    // B reads a copy of the same text with nothing on record: two turns, and neither is sent A's code word or A's 7 litres.
+    const before = asks(calls).length;
+    const b1 = await ask(env, b.token, bItem, { question: "两块相差多少" });
+    const b2 = await ask(env, b.token, bItem, { question: "我上次记的西田用量呢", history: [{ role: "user", text: "两块相差多少" }, { role: "assistant", text: b1.json.answer }] });
+    expect([b1.status, b2.status]).toEqual([200, 200]);
+    for (const r of [b1, b2]) expect(r.json.read).toMatchObject({ rules: false, preference: false, notes: [] });
+    for (const c of asks(calls).slice(before)) {
+      const sent = JSON.stringify(c.request);
+      expect(sent).not.toContain("青穗");
+      expect(sent).not.toContain("7 升");
+      expect(contextOf(c).memory).toEqual({ rules: "", preference: "", notes: [] });
+      // What it is told to do about "what I recorded last time" when there is no record.
+      expect(c.request.system).toContain("say that you have no record of it");
+    }
+    // Reaching for the other's item is refused before any model is asked.
+    const n = asks(calls).length;
+    expect((await ask(env, b.token, aItem, { question: "西田上次多少" })).status).toBe(404);
+    expect((await ask(env, a.token, bItem, { question: "西田上次多少" })).status).toBe(404);
+    expect(asks(calls)).toHaveLength(n);
+  });
+});
+
 describe("K27 the words a note is matched by", () => {
   it("takes Latin words of three letters or more and pairs of Chinese characters, without the common ones", () => {
     expect(termsOf("Does this apply to the office kettle?")).toEqual(["apply", "office", "kettle"]);
