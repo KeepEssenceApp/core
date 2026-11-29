@@ -146,7 +146,7 @@ const SYSTEM = (language: string) =>
   `3. Use "memory" only where it bears on the question. When you do, name the source: "your rules", "your preference note", or the note by its title. Do not recite the owner's memory unasked.\n` +
   `4. When "memory" is empty or holds nothing on the point, answer from the item alone. Never make up anything about the owner: their situation, an earlier conversation, something they "said before". If they refer to something that is neither earlier in this conversation nor in "memory", say that you have no record of it and ask them to say it again in a sentence.\n` +
   `5. Asked whether a conclusion applies to a situation of the owner's, set the conditions the item states for it beside what you know of that situation (from this conversation, or from a source in "memory" that you name): say what fits, what does not, and what you would need to know to be sure.\n` +
-  `6. You cannot look anything up, open a link or remember this conversation afterwards. If asked to, say so in one sentence.\n` +
+  `6. You cannot look anything up, open a link or remember this conversation afterwards. If asked to, say so in one sentence. Do not write web addresses or links in your answer: name the thing instead.\n` +
   `7. Write in ${language}. Plain text with light Markdown: short paragraphs, a list where it helps, no headings, no tables. Keep it short: usually under 200 words (350 Chinese characters), never more than 600 words.`;
 
 /** The language of an answer: the account's when the owner always wants it, else the language of the question. */
