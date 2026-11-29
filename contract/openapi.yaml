@@ -654,9 +654,11 @@ paths:
         One turn of a deep dive held inside the product: the user reads an item and asks about it. The
         assistant is given the item (its text, what was recognized from its video, its analysis and its
         deep-read report when there is one) and what this same user wrote or kept: their rules, their
-        preference note when there is one, and their notes that bear on the item or the question. It is
-        given nothing of any other user, and nothing more than the contract lets a deep-dive assistant
-        fetch. With no rules, no preference note and no notes it answers from the item alone.
+        preference note when there is one, and at most eight of their notes (the ones kept from this item
+        first, then the ones that share words with the question or the item's title, then the newest
+        until there are five). It is given nothing of any other user, and nothing more than the contract
+        lets a deep-dive assistant fetch. With no rules, no preference note and no notes it answers from
+        the item alone.
 
 
         The core keeps no conversation: the client sends the earlier turns in `history` and may drop the
