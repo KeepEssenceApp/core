@@ -29,6 +29,8 @@ import {
   type ItemJoined,
 } from "../services/items";
 import { likePattern } from "../services/work";
+import { askAboutItem as ask, canAsk, type Turn } from "../ask";
+import { writeItemDocument as write } from "../document";
 
 function saveResult(cx: Cx, status: "saved" | "duplicate", itemId: string, key: string, imageStored?: boolean) {
   return {
@@ -191,7 +193,8 @@ async function detail(cx: Cx, id: string) {
   ]);
   const item = row.results[0] as (ItemJoined & { body: string | null; recognized_text: string | null }) | undefined;
   if (!item) throw err("not_found");
-  const n = await names(cx);
+  const assistants = await listAssistants(cx.env, cx.user!.id, true);
+  const n = namesOf(assistants);
   // Who decided each value: the user, the sorting step, or nobody yet (the default stands).
   const setBy = (kind: string): "user" | "triage" | "default" => {
     const by = (tags.results as { kind: string; set_by: string }[]).find((t) => t.kind === kind)?.set_by;
@@ -211,8 +214,18 @@ async function detail(cx: Cx, id: string) {
       .map((t) => `${t.kind}:${t.kind === "assistant" ? (n.get(t.value) ?? t.value) : t.value}`),
     expiry_days: item.pinned ? null : item.expiry_days,
     expires_at: iso(endsAt(item)),
+    // Whether the built-in assistant can be asked about it now: something to read, a model, and the assistant itself.
+    can_ask: canAsk(cx.env, item, assistants.some((a) => a.built_in === "worker" && a.revoked_at === null), cx.origin),
   };
 }
+
+/** The user asks the built-in assistant about this item and waits for the answer. Nothing of the conversation is kept. */
+export const askAboutItem: Handler = async (cx) =>
+  ok(await ask(cx.env, cx.user!, cx.device!, cx.path.id, cx.body.question, (cx.body.history ?? []) as Turn[], cx.origin));
+
+/** The conversation about this item becomes one document to download. Nothing of the document is kept. */
+export const writeItemDocument: Handler = async (cx) =>
+  ok(await write(cx.env, cx.user!, cx.device!, cx.path.id, { turns: cx.body.turns as Turn[] | undefined, assistant: cx.body.assistant as string | undefined }, cx.origin));
 
 export const getItem: Handler = async (cx) => {
   const view = await detail(cx, cx.path.id);
