@@ -54,6 +54,16 @@
 
 **「涵盖」在句子前面，不等于后面整句的存入数都算收录数（QA 在 f5c92ac、d8fbd1e 上指出，Project 裁定 core#24 7244142418）。** `This digest covers tea, and you saved a grand total of three items today.`、`本期摘要涵盖茶艺，你今天存入的内容共3条。`：第一个分句说话题，第二个分句有自己的主语，数的是你今天存了多少。旧代码里 `sentenceCovers` 只要数字前面同一句里出现 `covers / 涵盖 / 汇总 / 包含` 就把存入数当成收录数，这两句一次调用、原样存下（`d8fbd1e` 还修了另一头的误问，这个没动）。同一句里有两个数也一样：`This digest covers 3 items, and you saved a grand total of three items today.` 前一个是收录数，后一个是存入数，两个数各算各的。现在 `scopeTakesSaving(before, from)`：存入词要在范围动词的**宾语里**才算收录，也就是范围动词词尾到存入词开头之间不能有从句标点（`, ， ; ； : ： 、 — – ( )`、前后带空格的连字符），也不能有另起一个分句或另一个宾语的连词（`and / but / while / whereas / although / though / because / so / yet / then / also / plus`，`而 / 且 / 并 / 但 / 还 / 又 / 和 / 与 / 跟 / 以及 / 同时 / 另外 / 不过 / 然而 / 所以 / 因为`）。`This digest covers the items you saved today, a total of 3 items.`、`本期摘要涵盖你今天存入的内容，共3条。`：范围动词后面直接是带存入词的宾语，仍是收录数，一次调用。存入词写在数字后面的（`今天共3条内容已存入`），看范围动词到数字之间有没有断开。范围动词夹在存入词和数字之间（`…the items you saved today and covers a grand total of 3 items`），它管的是这个数，只看它到数字之间。有几个范围动词就取离存入词最近的那个；别的句子里的范围动词不算（每句各读各的，分号也断句）。代价写在这里，Project 的裁定是「拿不准就问」：宾语里并列的东西（`covers the tea and coffee you saved today, a total of 3 items`、`涵盖你今天在手机和电脑上存入的内容`）也会被当成断开，多问一次，第二次还不对就用兜底句，不会存下错话。连词表是代码里定的（`SCOPE_BREAK_EN / SCOPE_BREAK_ZH`），不是规格，也没有新增认得的数字写法；`wrongTotal` 和外部助手那条路没动。验证载体：自动测试（假模型、编造的内容）；线上还没验，等 #27 的自然摘要。
 
+**页眉第二个数是读的时候现算的：「处理过」不能只看条目现在还在不在队列里（internal-qa #128）。** `getDigest` 每次读都拿快照里的 worth 行，对照条目现在的样子重新分两组，原来只认两样：条目上有标记，或者条目在深读队列里。可是存一条带 `item_id` 的笔记时，`createNote` 顺手把这一条移出队列（`leaveQueueStatements`）。结果：已经入队的一条本来在「其余的」，深挖交回笔记后反而跳回「值得深挖的」，用户什么也没做，第二个数加了 1；没入队、直接开始深挖再交回笔记的，一直算着。现在多认一样：这个用户有 `item_id` 是这一条的笔记（助手交回和用户贴回都走 `createNote`，一样算）。只开始深挖、助手只来取过内容都不算，核心只知道他去了，不知道有没有结果。要记住的几处：
+
+- 笔记是读的时候查的，条目上什么也不写：`signal` 还是 null，`in_queue` 还是 false。只因为笔记才在「其余的」的那一行 `can_restore` 是 false；又有标记（或又入了队）又有笔记的也是 false，因为撤掉标记它还是留在「其余的」，给一个点了不动的挽回没有意义。
+- 条目状态和笔记放在同一个 `batch` 里读（一批 80 个，两条语句各 81 个参数，D1 一条语句最多 100 个）。分开读，存笔记正好落在两次读之间时，可能读到「笔记还没有、队列行已经没了」。
+- 没有加索引，也没有迁移：`SELECT DISTINCT item_id FROM notes WHERE user_id = ? AND item_id IN (…)` 走已有的 `notes_user (user_id, created_at)`，每批读这个用户的全部笔记行。笔记是用户说了「存」才有的，一个人的量很小；哪天这里慢了，再加 `(user_id, item_id)` 的索引，那是一条要先问过的远程迁移。
+- 笔记比条目活得久：条目删了或到期了，笔记还带着 `item_id`，这一行就留在「其余的」（`available: false`），不回来再算一次。没有笔记的照旧：条目没了，有 worth 行的那一条回到「值得深挖的」、打不开、仍然算数，带着标记的也一样（这是原来就有的行为，这次没动）。
+- 现在没有删单条笔记的入口。以后如果有，删掉以后这一条会回到「值得深挖的」重新算，因为判断只看笔记表。
+
+验证载体：自动测试（`test/qa-128.test.ts`，假助手、编造的内容）；线上还没验。
+
 ## 读取页面
 
 **短链也是小红书，要在跳转之前就认出来。** `xhslink.cn` / `xhslink.com` 一开始没进「小红书」那份域名表（只有 `xhslink.com`），统计里记成 `other`，没有优先交给 runner，也没有先用手机身份。现在表只有一份，`pagerules.ts` 的 `XIAOHONGSHU`，用户代理顺序、短帖、核心的平台分类、runner 的平台分类都读它；新加一个域名只改这一处。
