@@ -16,7 +16,7 @@ import { LANG_NAME, scriptOf } from "./builtin";
 import { MINUTE, now } from "./clock";
 import { LIMITS, num, type Env } from "./env";
 import { err, type Lang } from "./errors";
-import { builtinActor } from "./services/accounts";
+import { answererOf, builtinActor } from "./services/accounts";
 import { rateLimit } from "./services/guard";
 import { displayTitle, fileOfItem, liveItem } from "./services/items";
 import { askModel, modelConfigured } from "./services/model";
@@ -44,11 +44,11 @@ export interface DocumentRequest {
  */
 const storedConversation: (env: Env, userId: string, itemId: string, assistantId?: string) => Promise<Conversation | null> = async () => null;
 
-/** The assistant of this user that answered, by its id. Another user's assistant is not found. */
+/** The assistant of this user that answers in the product (the built-in one, or one they made), by its id. Any other is not found. */
 async function assistantOf(env: Env, userId: string, id: string): Promise<{ id: string; name: string }> {
-  const row = await env.DB.prepare("SELECT id, name FROM assistants WHERE id = ? AND user_id = ?").bind(id, userId).first<{ id: string; name: string }>();
+  const row = await answererOf(env, userId, id);
   if (!row) throw err("not_found");
-  return row;
+  return { id: row.id, name: row.name };
 }
 
 /** The one conversation a request means. */

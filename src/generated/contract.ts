@@ -1150,13 +1150,13 @@ export const CONTRACT: Contract = {
         "properties": {
           "assistant": {
             "type": "string",
-            "description": "The assistant that answered in the conversation. Its name stands beside each answer in the file. Absent: with `turns`, the worker assistant the core runs; without, the assistant last asked about this item. An assistant that is not this user's answers `not_found`."
+            "description": "The assistant that answered in the conversation. Its name stands beside each answer in the file. Absent: with `turns`, the worker assistant the core runs; without, the assistant last asked about this item. An assistant that is not one of this user's that answer in the product (the worker assistant the core runs, or one the user made) answers `not_found`."
           },
           "turns": {
             "type": "array",
             "minItems": 2,
             "maxItems": 40,
-            "description": "The conversation the document is written from, oldest first, as the client holds it: a question, its answer, the next question, and so on. It begins with a `user` turn, the roles alternate and it ends with an `assistant` turn.",
+            "description": "The conversation the document is written from, oldest first, as the client holds it: a question, its answer, the next question, and so on. It begins with a `user` turn, the roles alternate and it ends with an `assistant` turn. A client with a longer conversation sends its latest `document_max_messages` messages and tells the user so; more than that is refused, not cut.",
             "items": {
               "type": "object",
               "additionalProperties": false,
