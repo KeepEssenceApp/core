@@ -62,7 +62,7 @@ export interface NewNote {
  * Stores a note. If it came out of an item, the note remembers the item's title, address and
  * digest day (so it stands on its own after the item is gone), and the item leaves the queue.
  */
-export async function createNote(env: Env, user: UserRow, input: NewNote): Promise<NoteRow> {
+export async function createNote(env: Env, user: UserRow, input: NewNote, keep?: { id: string; link: (note: NoteRow) => D1PreparedStatement }): Promise<NoteRow> {
   const t = now();
   const item = input.itemId ? await liveItem(env, user.id, input.itemId) : null;
   if (input.itemId && !item) throw err("not_found");
@@ -78,7 +78,7 @@ export async function createNote(env: Env, user: UserRow, input: NewNote): Promi
     }
   }
   const note: NoteRow = {
-    id: newId("note"),
+    id: keep?.id ?? newId("note"),
     user_id: user.id,
     title: input.title.trim(),
     body: input.body,
@@ -102,6 +102,7 @@ export async function createNote(env: Env, user: UserRow, input: NewNote): Promi
     ...assetIds.map((id) => refStatement(env, user.id, id, 1)),
   ];
   if (item) statements.push(...leaveQueueStatements(env, user.id, item.id));
+  if (keep) statements.push(keep.link(note));
   await env.DB.batch(statements);
   // The quick-find index is best effort: without it the lookup falls back to LIKE.
   try {

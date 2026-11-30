@@ -9,8 +9,9 @@ info:
     - Every path is under `/v1` except the authorization server (`/oauth/*`, `/.well-known/*`),
       the assistant endpoint (`/mcp`) and the public calendar image (`/c/*`).
     - Lists use a cursor: pass `cursor` from the previous page; `limit` defaults to 20, maximum 100.
-    - No call waits for a model, except `askAboutItem` and `writeItemDocument`: there the user has
-      asked for an answer, or for a document of the conversation, and waits for it.
+    - No call waits for a model, except `askAboutItem`, `sendItemThreadQuestion` and
+      `writeItemDocument`: there the user has asked for an answer, or for a document of the
+      conversation, and waits for it.
     - Saving and submitting require an `Idempotency-Key` header. The same key within 7 days
       returns the first response.
     - Errors are `{ "error": { "code", "message" } }`. `code` is one of `x-error-codes`.
@@ -86,7 +87,10 @@ x-limits:
   ask_question_max_chars: 2000
   ask_history_max_messages: 20
   ask_history_message_max_chars: 8000
+  thread_history_max_turns: 10
   document_max_messages: 40
+  made_assistants_max: 10
+  assistant_instructions_max_chars: 4000
 
 # One copy of the rules every client shares (served by GET /v1/meta).
 x-shared-rules:
@@ -652,15 +656,17 @@ paths:
       operationId: askAboutItem
       summary: Ask the worker assistant the core runs a question about one item, and wait for its answer.
       description: >-
-        One turn of a deep dive held inside the product: the user reads an item and asks about it. The
+        The stateless compatibility endpoint: the user reads an item and asks about it. The
         assistant is given the item (its text, what was recognized from its video, its analysis and its
         deep-read report when there is one) and what this same user wrote or kept: their rules, their
         preference note when there is one, and their notes that bear on the item or the question. It is
         given nothing of any other user, and nothing more than the contract lets a deep-dive assistant
-        fetch. With no rules, no preference note and no notes it answers from the item alone.
+        fetch. With no rules, no preference note and no notes it answers from the item alone. With
+        `assistant` the one who answers is an assistant the user made (`createAssistant`): the same reading
+        and the same model, with the user's instructions for it added.
 
 
-        The core keeps no conversation: the client sends the earlier turns in `history` and may drop the
+        This endpoint keeps no conversation: the client sends the earlier turns in `history` and may drop the
         oldest ones. Only the count of questions (`ask_per_user_per_day` a day per account) and the usage
         numbers are recorded. Nothing is saved as a note unless the user saves one (`pasteNote`).
 
@@ -685,6 +691,135 @@ paths:
         "409": { $ref: "#/components/responses/Error" }
         "429": { $ref: "#/components/responses/Error" }
         "500": { $ref: "#/components/responses/Error" }
+
+  /v1/items/{id}/thread:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [read]
+      operationId: getItemThread
+      summary: Read the conversation the user has had about one item with one assistant that answers in the product.
+      description: >-
+        A conversation belongs to one account, one item and one assistant: there is one at a time, it is kept
+        with the item (gone when the item is deleted or expires, when the assistant is removed, when the
+        account is deleted, or when the user starts a new one), and it is read the same from any of the
+        account's devices. What is kept is what the user asked and what the assistant answered, with who
+        answered and when: not what the model was given, and not a question that was stopped or got no answer
+        (the last such question stays only until the next one is asked, so that it can be asked again). A
+        conversation is not a note: it is in no daily digest, no calendar, no lookup and no export, and no
+        assistant can fetch it. Without `assistant` the answer is the conversation
+        with the assistant asked last about this item, or with the worker assistant when nobody was asked yet.
+      x-tier: read
+      parameters:
+        - { name: assistant, in: query, required: false, schema: { type: string }, description: "The id of the worker assistant, or of an assistant the user made (`createAssistant`)." }
+      responses:
+        "200":
+          description: The conversation, oldest turn first, and whether a question can be asked now.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ItemThread" }
+        "404": { $ref: "#/components/responses/Error" }
+    post:
+      tags: [read]
+      operationId: sendItemThreadQuestion
+      summary: Ask the next question of a conversation, and wait for its answer.
+      description: >-
+        The question is recorded first, then answered by the model the core has, as `askAboutItem` answers:
+        from the item (its text, what was recognized from its video, its analysis, its deep-read report when
+        there is one), from what this same user wrote or kept (their rules, their preference note when there
+        is one, their notes that bear on the item or the question), and from the last
+        `thread_history_max_turns` answered turns of this conversation. An assistant the user made is also
+        given the user's `instructions` for it. Nothing of another user is ever read.
+
+
+        The request is held until the answer is there or the wait is over, and returns the conversation as it
+        then is. The answer is recorded in the conversation as well: a client that left before the answer
+        came reads it with `getItemThread` (a turn stays `pending` while it is awaited, and becomes `failed`
+        when no answer came in time).
+
+
+        `turn_id` is made by the client and names the question: sending the same `turn_id` with the same
+        question again records nothing new and asks nobody again. `after` is the id of the last turn the
+        client has seen (null when it has seen none): when the conversation has moved on since, the answer
+        is 409 and nothing is recorded. One question at a time: while a turn is `pending` the next is 409.
+        Questions count against `ask_per_user_per_day` together with those of `askAboutItem`; one the model
+        did not answer does not count.
+      x-tier: read
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [turn_id, after, question]
+              properties:
+                turn_id: { $ref: "#/components/schemas/ThreadTurnId" }
+                after: { type: [string, "null"], maxLength: 64 }
+                question: { type: string, minLength: 1, maxLength: 2000 }
+                assistant: { type: string, description: "Whom to ask: the id of the worker assistant or of an assistant the user made. Absent: the worker assistant." }
+      responses:
+        "200":
+          description: The conversation, with the question and what came of it.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ItemThread" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [read]
+      operationId: clearItemThread
+      summary: Start a new conversation - the one the user had about this item with this assistant is deleted.
+      description: >-
+        Deleted for good, with a question that is still being answered (its answer is not recorded when it
+        comes). Notes the user kept from it stay, and so do the conversations with other assistants and about
+        other items, the day's count of questions and the usage numbers. Only the user does this.
+      x-tier: read
+      parameters:
+        - { name: assistant, in: query, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: The conversation, now without turns.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ItemThread" }
+        "404": { $ref: "#/components/responses/Error" }
+
+  /v1/items/{id}/thread/{turn_id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: turn_id, in: path, required: true, schema: { $ref: "#/components/schemas/ThreadTurnId" } }
+    post:
+      tags: [read]
+      operationId: updateItemThreadTurn
+      summary: Ask a failed or stopped last question again, stop waiting for an answer, or keep an answer as a note.
+      description: >-
+        `retry` asks the last question of its conversation again when it failed or was stopped, and waits as
+        `sendItemThreadQuestion` does. `stop` ends the wait for a `pending` turn: an answer that comes later
+        is not recorded. `keep` stores an answered turn as a note of the item, signed by the assistant that
+        answered, once (D12: only on the user's word). `attempt` is the attempt the client saw: an action
+        for an attempt that is no longer the current one changes nothing.
+      x-tier: read
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [action, attempt]
+              properties:
+                action: { type: string, enum: [retry, stop, keep] }
+                attempt: { type: integer, minimum: 1 }
+      responses:
+        "200":
+          description: The conversation as it is now.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ItemThread" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
 
   /v1/items/{id}/document:
     parameters:
@@ -1215,6 +1350,34 @@ paths:
                 properties:
                   assistants: { type: array, items: { $ref: "#/components/schemas/Assistant" } }
                   connect_url: { type: string, format: uri, description: The address to enter in an assistant. The same for everyone; not a credential. }
+    post:
+      tags: [settings]
+      operationId: createAssistant
+      summary: Make an assistant of the user's own that answers in the product, with the model the core has.
+      description: >-
+        Not a connection: nothing outside the core is involved, the assistant holds no credential and gets no
+        work to fetch. It has a name and the user's `instructions` (what the user asks of the model), has no
+        steps, and can only be asked about an item (`sendItemThreadQuestion`, or `askAboutItem` with
+        `assistant`). At most `made_assistants_max` an account.
+      x-tier: manage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, instructions]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 40 }
+                instructions: { type: string, minLength: 1, maxLength: 4000 }
+      responses:
+        "201":
+          description: Made
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Assistant" }
+        "409": { $ref: "#/components/responses/Error" }
 
   /v1/assistants/{id}:
     parameters:
@@ -1222,7 +1385,7 @@ paths:
     patch:
       tags: [settings]
       operationId: updateAssistant
-      summary: Rename an assistant or change which steps it may do.
+      summary: Rename an assistant, change which steps it may do, or change the instructions of one the user made.
       x-tier: manage
       requestBody:
         required: true
@@ -1233,6 +1396,7 @@ paths:
               properties:
                 name: { type: string, minLength: 1, maxLength: 40 }
                 steps: { type: array, items: { $ref: "#/components/schemas/Step" } }
+                instructions: { type: string, minLength: 1, maxLength: 4000, description: "Only for an assistant the user made; 409 for any other." }
       responses:
         "200":
           description: Updated
@@ -1243,7 +1407,7 @@ paths:
     delete:
       tags: [settings]
       operationId: revokeAssistant
-      summary: Disconnect an assistant. Its claims are released at once.
+      summary: Disconnect an assistant (its claims are released at once), or remove one the user made (the conversations with it are deleted; notes kept from them stay).
       x-tier: manage
       responses:
         "204": { description: Revoked }
@@ -1981,6 +2145,7 @@ components:
             expires_at: { type: [string, "null"], format: date-time, description: When the item will be deleted. Null when pinned. }
             retention_set_by: { type: string, enum: [user, triage, default], description: "Who decided how long the item is kept: the user, the sorting step, or nobody yet." }
             assistant_set_by: { type: string, enum: [user, triage, default], description: "Who decided which assistant analyses the item." }
+            can_chat: { type: boolean, description: "Whether the item has what a conversation needs (`getItemThread`): a usable analysis, or something to read. The thread itself says whether an assistant can answer now. Absent on an older core: there is no thread, only `askAboutItem` when `can_ask` is true." }
             can_ask: { type: boolean, description: "Whether `askAboutItem` can answer about this item now: it has something to read, and the core has a worker assistant with a model to ask. Absent on an older core: treat as false." }
 
     Ask:
@@ -1989,6 +2154,7 @@ components:
       required: [question]
       properties:
         question: { type: string, minLength: 1, maxLength: 2000, description: What the user asks now. }
+        assistant: { type: string, description: "Whom to ask: the id of the worker assistant, or of an assistant the user made (`createAssistant`), which is then given the user's `instructions` for it. Absent: the worker assistant. 404 when it is not one of the user's assistants that answer in the product." }
         history:
           type: array
           maxItems: 20
@@ -2032,20 +2198,65 @@ components:
                   title: { type: string }
         left_today: { type: integer, minimum: 0, description: How many more questions this account may ask today. }
 
+    ThreadTurnId:
+      type: string
+      minLength: 16
+      maxLength: 64
+      pattern: '^[A-Za-z0-9_-]+$'
+
+    ItemThread:
+      type: object
+      required: [title, site, url, assistant, unavailable, original_available, turns]
+      properties:
+        title: { type: string }
+        site: { type: [string, "null"] }
+        url: { type: [string, "null"] }
+        assistant:
+          type: object
+          description: Whom this conversation is with.
+          required: [id, name]
+          properties:
+            id: { type: string }
+            name: { type: string }
+        unavailable:
+          type: [string, "null"]
+          enum: [analysis, assistant, null]
+          description: "Why no question can be asked now: `analysis` - the item has neither a usable analysis nor anything to read yet; `assistant` - the core has no model to ask, or this assistant is gone. Null: a question can be asked."
+        original_available: { type: boolean, description: Whether the item's own text (or its file) can be read alongside the analysis. }
+        turns:
+          type: array
+          description: Oldest first.
+          items:
+            type: object
+            required: [id, question, attempt, status, answer, failure, note_id]
+            properties:
+              id: { $ref: "#/components/schemas/ThreadTurnId" }
+              question: { type: string }
+              attempt: { type: integer, minimum: 1 }
+              status: { type: string, enum: [pending, answered, failed, stopped] }
+              answer:
+                oneOf:
+                  - { $ref: "#/components/schemas/AskAnswer" }
+                  - { type: "null" }
+              failure: { type: [string, "null"], description: "One sentence in the user's language on why there is no answer, for a `failed` turn." }
+              note_id: { type: [string, "null"], description: The note this answer was kept as. }
+
     DocumentRequest:
       type: object
       additionalProperties: false
       description: >-
         Which conversation the document is written from. With `turns`, the one the client holds and sends
         here; the core writes none of it down. Without `turns`, the one the core keeps for this item and
-        this assistant; a core that keeps none, or has none for them, answers `conflict`.
+        this assistant (`getItemThread`): its answered turns. A core that keeps none, or has none answered
+        for them, answers `conflict`.
       properties:
         assistant:
           type: string
           description: >-
             The assistant that answered in the conversation. Its name stands beside each answer in the file.
             Absent: with `turns`, the worker assistant the core runs; without, the assistant last asked about
-            this item. An assistant that is not this user's answers `not_found`.
+            this item. An assistant that is not one of this user's that answer in the product (the worker
+            assistant the core runs, or one the user made) answers `not_found`.
         turns:
           type: array
           minItems: 2
@@ -2236,6 +2447,7 @@ components:
         connected_at: { type: [string, "null"], format: date-time }
         last_seen_at: { type: [string, "null"], format: date-time }
         runs_at: { type: [string, "null"], description: Where the content is sent. }
+        instructions: { type: [string, "null"], description: "What the user asks of an assistant they made in the product (`createAssistant`): given to the model with every question. Null or absent for every other assistant - that is how a made assistant is told apart." }
 
     Settings:
       type: object

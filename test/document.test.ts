@@ -9,13 +9,14 @@ import FIXTURE_ZH from "./fixtures/document-zh.md?raw";
 
 const DOCUMENT_SYSTEM = "You are the owner's built-in assistant in a reading app. The owner read one saved item and asked about it. Now write the document";
 
-const ASK_SYSTEM = "The owner is reading one saved item and asks you about it";
+/** Both kinds of answerer say this in their first sentence (so does the document's writer, which is looked for first). */
+const ASK_SYSTEM = "in a reading app.";
 
 /** The stand-in model: the built-in jobs as everywhere else, a fixed answer to a question, and `write` for a document. */
 function model(calls: any[], write: (request: any) => unknown = () => BODY_EN): Outbound {
   const jobs = builtinModel(calls);
   const written = modelStub(write, calls);
-  const asked = modelStub(() => "An answer.", calls);
+  const asked = modelStub((req) => `Answer ${Math.ceil(req.messages.length / 2)}.`, calls);
   return (url, init) => {
     const body = String(init?.body);
     return body.includes(DOCUMENT_SYSTEM) ? written(url, init) : body.includes(ASK_SYSTEM) ? asked(url, init) : jobs(url, init);
@@ -25,6 +26,9 @@ const written = (calls: any[]) => calls.filter((c) => c.request.system.startsWit
 const inputOf = (c: any) => JSON.parse(c.request.messages[0].content);
 const write = (env: any, token: string | null, id: string, body: unknown) => call(env, "POST", `/v1/items/${id}/document`, { token, body });
 const turn = (role: string, text = "x") => ({ role, text });
+const tid = (n: number) => `turn-0000-0000-${String(n).padStart(4, "0")}`;
+const send = (env: any, token: string, id: string, body: Record<string, unknown>) => call(env, "POST", `/v1/items/${id}/thread`, { token, body });
+const make = (env: any, token: string, name: string, instructions: string) => call(env, "POST", "/v1/assistants", { token, body: { name, instructions } });
 
 const BODY_EN = "## Conclusions\n\nUse cooler water.\n\n## Points\n\n- Two minutes.\n\n## What it rests on\n\n- \"cooler water\"\n\n## Still open\n\nNothing was left open.";
 const TEA = "Green tea likes cooler water. Steep it for two minutes. UNSENTWORD stands only in the item's own text.";
@@ -202,36 +206,89 @@ describe("K28 a document from a conversation about an item", () => {
     expect((await write(env, ann.token, id, { turns: Array.from({ length: 40 }, (_, i) => turn(i % 2 ? "assistant" : "user", `t${i}`)) })).status).toBe(200);
   });
 
-  it("names the assistant the request says answered, when it is this user's; and has no kept conversation to read", async () => {
+  it("names the assistant the request says answered beside each answer, when it is one of this user's that answer in the product", async () => {
     const calls: any[] = [];
     const env = makeEnv({ ...LLM, OUTBOUND: model(calls) });
     const { ann, helper } = await withHelper(env);
     const id = await saveText(env, ann.token, TEA, "Brewing green tea");
     await runMinute(env);
-    // An assistant of Ann's answered: its name stands beside the answers; the document is still written by the built-in one.
-    const r = await write(env, ann.token, id, { turns: TURNS_EN, assistant: helper.assistantId });
+    const made = (await make(env, ann.token, "Skeptic", "Doubt every claim. MADEINSTRUCTIONS")).json.id as string;
+    // An assistant Ann made answered: its name stands beside the answers; the document is still written by the built-in one,
+    // and what Ann told her assistant is not part of what the writer is given.
+    const r = await write(env, ann.token, id, { turns: TURNS_EN, assistant: made });
     expect(r.status).toBe(200);
-    const name = (await db(env, "SELECT name FROM assistants WHERE id = ?", helper.assistantId))[0].name as string;
-    expect(name).not.toBe("Built-in assistant");
-    expect(r.json.markdown).toContain(`**${name} answered:**`);
+    expect(r.json.markdown).toContain("**Skeptic answered:**");
     expect(r.json.markdown).not.toContain("**Built-in assistant answered:**");
     expect(r.json.markdown).toContain("- Written by: Built-in assistant, 2026-11-24");
     expect(r.json.assistant.name).toBe("Built-in assistant");
+    expect(JSON.stringify(written(calls)[0].request)).not.toContain("MADEINSTRUCTIONS");
+    expect(r.json.markdown).not.toContain("MADEINSTRUCTIONS");
 
-    // Bob's assistant, named by Ann: not found, with turns or without, and the model is not asked.
+    // Not an assistant that answers in the product: one Ann connected, one of Bob's, one that does not exist. With turns or without.
     const bob = await signIn(env, "bob@example.com");
-    const bobsWorker = (await db(env, "SELECT id FROM assistants WHERE user_id = ? LIMIT 1", bob.userId))[0].id as string;
+    const bobsWorker = (await db(env, "SELECT id FROM assistants WHERE user_id = ? AND built_in = 'worker'", bob.userId))[0].id as string;
     const before = written(calls).length;
-    expect((await write(env, ann.token, id, { turns: TURNS_EN, assistant: bobsWorker })).status).toBe(404);
-    expect((await write(env, ann.token, id, { assistant: bobsWorker })).status).toBe(404);
-
-    // Without turns the core would read the conversation it keeps. This core keeps none: it says so, and asks no model.
-    for (const body of [{}, { assistant: helper.assistantId }]) {
-      const none = await write(env, ann.token, id, body);
-      expect(none.status).toBe(409);
-      expect(none.json.error.message).toBe("There are no questions and answers about this item to write from yet.");
+    for (const assistant of [helper.assistantId, bobsWorker, "ast_nobody"]) {
+      expect((await write(env, ann.token, id, { turns: TURNS_EN, assistant })).status, assistant).toBe(404);
+      expect((await write(env, ann.token, id, { assistant })).status, assistant).toBe(404);
     }
     expect(written(calls).length).toBe(before);
+  });
+
+  it("without turns, reads the conversation the core keeps for the item and the assistant: its answered turns, and no other conversation", async () => {
+    const calls: any[] = [];
+    const env = makeEnv({ ...LLM, OUTBOUND: model(calls) });
+    const { ann, id } = await annWithItem(env);
+    const other = await saveText(env, ann.token, "OTHERITEM is about coffee, a different thing.", "Brewing coffee");
+    await runMinute(env);
+    const worker = (await db(env, "SELECT id FROM assistants WHERE user_id = ? AND built_in = 'worker'", ann.userId))[0].id as string;
+    const made = (await make(env, ann.token, "Skeptic", "Doubt every claim.")).json.id as string;
+
+    // Nothing asked yet: there is no conversation to write from, and no model is asked.
+    const none = await write(env, ann.token, id, {});
+    expect(none.status).toBe(409);
+    expect(none.json.error.message).toBe("There are no questions and answers about this item to write from yet.");
+    expect(written(calls)).toHaveLength(0);
+
+    // Two rounds with the built-in assistant, one with the made one, and one about another item.
+    expect((await send(env, ann.token, id, { turn_id: tid(1), after: null, question: "WORKERFIRST which passage?" })).status).toBe(200);
+    expect((await send(env, ann.token, id, { turn_id: tid(2), after: tid(1), question: "WORKERSECOND and tea bags?" })).status).toBe(200);
+    expect((await send(env, ann.token, other, { turn_id: tid(3), after: null, question: "OTHERQUESTION about coffee?" })).status).toBe(200);
+    expect((await send(env, ann.token, id, { turn_id: tid(4), after: null, question: "MADEFIRST are you sure?", assistant: made })).status).toBe(200);
+
+    // Named: the built-in assistant's conversation about this item, both rounds in order, and nothing else.
+    const builtIn = await write(env, ann.token, id, { assistant: worker });
+    expect(builtIn.status).toBe(200);
+    expect([...builtIn.json.markdown.matchAll(/^> (.*)$/gm)].map((m) => m[1])).toEqual(["WORKERFIRST which passage?", "WORKERSECOND and tea bags?"]);
+    expect(builtIn.json.markdown).toContain("**Built-in assistant answered:**\n\nAnswer 1.");
+    expect(builtIn.json.markdown).toContain("**Built-in assistant answered:**\n\nAnswer 2.");
+    expect(builtIn.json.markdown).toContain("from the 2 questions and answers below");
+    for (const word of ["MADEFIRST", "OTHERQUESTION", "OTHERITEM", "Skeptic"]) expect(builtIn.json.markdown, word).not.toContain(word);
+    const sent = inputOf(written(calls).at(-1));
+    expect(sent.conversation.map((t: any) => t.who)).toEqual(["owner", "assistant", "owner", "assistant"]);
+    expect(JSON.stringify(written(calls).at(-1).request)).not.toMatch(/MADEFIRST|OTHERQUESTION|OTHERITEM/);
+
+    // Not named: the assistant asked last about this item, here the made one. Its name is beside the answer.
+    const last = await write(env, ann.token, id, {});
+    expect(last.status).toBe(200);
+    expect([...last.json.markdown.matchAll(/^> (.*)$/gm)].map((m) => m[1])).toEqual(["MADEFIRST are you sure?"]);
+    expect(last.json.markdown).toContain("**Skeptic answered:**");
+    expect(last.json.markdown).toContain("- Written by: Built-in assistant");
+    expect(last.json.markdown).not.toMatch(/WORKERFIRST|OTHERQUESTION/);
+
+    // Writing documents changed nothing of the conversations.
+    expect((await db(env, "SELECT COUNT(*) AS n FROM item_thread_turns WHERE status = 'answered'"))[0].n).toBe(4);
+    // A question that did not get its answer is not part of the file: only answered rounds are.
+    await db(env, "UPDATE item_thread_turns SET status = 'failed', answer = NULL WHERE user_id = ? AND id = ?", ann.userId, tid(2));
+    const again = await write(env, ann.token, id, { assistant: worker });
+    expect(again.status).toBe(200);
+    expect(again.json.markdown).not.toContain("WORKERSECOND");
+    expect(again.json.markdown).toContain("from the 1 question and its answer below");
+
+    // Bob reads none of it.
+    const bob = await signIn(env, "bob@example.com");
+    expect((await write(env, bob.token, id, {})).status).toBe(404);
+    expect((await write(env, bob.token, id, { assistant: worker })).status).toBe(404);
   });
 
   it("shows the model a long conversation in even shares, and still puts every turn into the file whole", async () => {

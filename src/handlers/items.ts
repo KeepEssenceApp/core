@@ -4,8 +4,9 @@ import { LIMITS, num, type Env } from "../env";
 import { err } from "../errors";
 import { NO_CONTENT, ok, type Cx, type Handler, type ItemRow, type Result } from "../types";
 import { decodeCursor, encodeCursor, firstSentence, iso, newId, parseJson, sha256Hex, truncate } from "../util";
-import { listAssistants } from "../services/accounts";
+import { answererOf, listAssistants, madeOf } from "../services/accounts";
 import { assetText, deleteIfUnreferenced, isTextType, refStatement, type AssetRow } from "../services/assets";
+import { keepHandledLines } from "../services/digests";
 import { cancelJob } from "../services/fetchers";
 import { idempotent, rateLimit } from "../services/guard";
 import { withoutSiteTag } from "../services/pagerules";
@@ -28,7 +29,7 @@ import {
   type ItemJoined,
 } from "../services/items";
 import { likePattern } from "../services/work";
-import { askAboutItem as ask, canAsk, type Turn } from "../ask";
+import { askAboutItem as ask, canAsk, readable, type Turn } from "../ask";
 import { writeItemDocument as write } from "../document";
 
 function saveResult(cx: Cx, status: "saved" | "duplicate", itemId: string, key: string, imageStored?: boolean) {
@@ -199,8 +200,9 @@ async function detail(cx: Cx, id: string) {
     const by = (tags.results as { kind: string; set_by: string }[]).find((t) => t.kind === kind)?.set_by;
     return by === "user" ? "user" : by === "triage" ? "triage" : "default";
   };
+  const view = itemView(item, n, cx.lang, cx.user!.timezone);
   return {
-    ...itemView(item, n, cx.lang, cx.user!.timezone),
+    ...view,
     retention_set_by: item.pinned ? "user" : setBy("expiry"),
     assistant_set_by: setBy("assistant"),
     body: item.body,
@@ -214,13 +216,19 @@ async function detail(cx: Cx, id: string) {
     expiry_days: item.pinned ? null : item.expiry_days,
     expires_at: iso(endsAt(item)),
     // Whether the built-in assistant can be asked about it now: something to read, a model, and the assistant itself.
+    // Whether a conversation can be held about it (getItemThread): a usable analysis, or something to read.
+    can_chat: (!!view.analysis && !view.analysis.unavailable && !!view.analysis.summary.trim()) || readable(item, cx.origin),
     can_ask: canAsk(cx.env, item, assistants.some((a) => a.built_in === "worker" && a.revoked_at === null), cx.origin),
   };
 }
 
 /** The user asks the built-in assistant about this item and waits for the answer. Nothing of the conversation is kept. */
-export const askAboutItem: Handler = async (cx) =>
-  ok(await ask(cx.env, cx.user!, cx.device!, cx.path.id, cx.body.question, (cx.body.history ?? []) as Turn[], cx.origin));
+export const askAboutItem: Handler = async (cx) => {
+  // Whom to ask: the built-in assistant, or an assistant the user made (named by its id).
+  const assistant = cx.body.assistant ? await answererOf(cx.env, cx.user!.id, cx.body.assistant) : null;
+  if (cx.body.assistant && !assistant) throw err("not_found");
+  return ok(await ask(cx.env, cx.user!, cx.device!, cx.path.id, cx.body.question, (cx.body.history ?? []) as Turn[], cx.origin, { made: assistant ? madeOf(assistant) : undefined }));
+};
 
 /** The conversation about this item becomes one document to download. Nothing of the document is kept. */
 export const writeItemDocument: Handler = async (cx) =>
@@ -312,13 +320,15 @@ export const updateItem: Handler = async (cx) => {
   return ok(await detail(cx, item.id));
 };
 
-/** Statements that remove an item and everything that hangs on it. */
+/** Statements that remove an item and everything that hangs on it. Its digest line first keeps what the user had done with it. */
 export function purgeItemStatements(env: Env, userId: string, itemId: string): D1PreparedStatement[] {
   return [
+    keepHandledLines(env, "i.id = ?1 AND i.user_id = ?2", itemId, userId),
     env.DB.prepare("DELETE FROM analyses WHERE user_id = ? AND item_id = ?").bind(userId, itemId),
     env.DB.prepare("DELETE FROM item_tags WHERE user_id = ? AND item_id = ?").bind(userId, itemId),
     env.DB.prepare("DELETE FROM deep_read_queue WHERE user_id = ? AND item_id = ?").bind(userId, itemId),
     env.DB.prepare("DELETE FROM deep_dive_requests WHERE user_id = ? AND item_id = ?").bind(userId, itemId),
+    env.DB.prepare("DELETE FROM item_thread_turns WHERE user_id = ? AND item_id = ?").bind(userId, itemId),
     env.DB.prepare("DELETE FROM submissions WHERE user_id = ? AND ref = ? AND kind <> 'digest'").bind(userId, itemId),
     env.DB.prepare("DELETE FROM items WHERE user_id = ? AND id = ?").bind(userId, itemId),
   ];
@@ -342,9 +352,11 @@ export const deleteItem: Handler = async (cx) => {
   } else {
     // The copy is kept out of sight and cleaned up later by archive_retention_days.
     await cx.env.DB.batch([
+      keepHandledLines(cx.env, "i.id = ?1 AND i.user_id = ?2", item.id, cx.user!.id),
       cx.env.DB.prepare("UPDATE items SET archived_at = ?, queue_holds = 0, claim_id = NULL, claim_expires_at = NULL WHERE id = ? AND user_id = ?").bind(now(), item.id, cx.user!.id),
       cx.env.DB.prepare("DELETE FROM deep_read_queue WHERE user_id = ? AND item_id = ?").bind(cx.user!.id, item.id),
       cx.env.DB.prepare("DELETE FROM deep_dive_requests WHERE user_id = ? AND item_id = ?").bind(cx.user!.id, item.id),
+      cx.env.DB.prepare("DELETE FROM item_thread_turns WHERE user_id = ? AND item_id = ?").bind(cx.user!.id, item.id),
     ]);
   }
   return NO_CONTENT;

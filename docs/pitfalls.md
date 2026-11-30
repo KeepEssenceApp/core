@@ -54,6 +54,27 @@
 
 **「涵盖」在句子前面，不等于后面整句的存入数都算收录数（QA 在 f5c92ac、d8fbd1e 上指出，Project 裁定 core#24 7244142418）。** `This digest covers tea, and you saved a grand total of three items today.`、`本期摘要涵盖茶艺，你今天存入的内容共3条。`：第一个分句说话题，第二个分句有自己的主语，数的是你今天存了多少。旧代码里 `sentenceCovers` 只要数字前面同一句里出现 `covers / 涵盖 / 汇总 / 包含` 就把存入数当成收录数，这两句一次调用、原样存下（`d8fbd1e` 还修了另一头的误问，这个没动）。同一句里有两个数也一样：`This digest covers 3 items, and you saved a grand total of three items today.` 前一个是收录数，后一个是存入数，两个数各算各的。现在 `scopeTakesSaving(before, from)`：存入词要在范围动词的**宾语里**才算收录，也就是范围动词词尾到存入词开头之间不能有从句标点（`, ， ; ； : ： 、 — – ( )`、前后带空格的连字符），也不能有另起一个分句或另一个宾语的连词（`and / but / while / whereas / although / though / because / so / yet / then / also / plus`，`而 / 且 / 并 / 但 / 还 / 又 / 和 / 与 / 跟 / 以及 / 同时 / 另外 / 不过 / 然而 / 所以 / 因为`）。`This digest covers the items you saved today, a total of 3 items.`、`本期摘要涵盖你今天存入的内容，共3条。`：范围动词后面直接是带存入词的宾语，仍是收录数，一次调用。存入词写在数字后面的（`今天共3条内容已存入`），看范围动词到数字之间有没有断开。范围动词夹在存入词和数字之间（`…the items you saved today and covers a grand total of 3 items`），它管的是这个数，只看它到数字之间。有几个范围动词就取离存入词最近的那个；别的句子里的范围动词不算（每句各读各的，分号也断句）。代价写在这里，Project 的裁定是「拿不准就问」：宾语里并列的东西（`covers the tea and coffee you saved today, a total of 3 items`、`涵盖你今天在手机和电脑上存入的内容`）也会被当成断开，多问一次，第二次还不对就用兜底句，不会存下错话。连词表是代码里定的（`SCOPE_BREAK_EN / SCOPE_BREAK_ZH`），不是规格，也没有新增认得的数字写法；`wrongTotal` 和外部助手那条路没动。验证载体：自动测试（假模型、编造的内容）；线上还没验，等 #27 的自然摘要。
 
+**页眉第二个数是读的时候现算的：「处理过」不能只看条目现在还在不在队列里（internal-qa #128）。** `getDigest` 每次读都拿快照里的 worth 行，对照条目现在的样子重新分两组，原来只认两样：条目上有标记，或者条目在深读队列里。可是存一条带 `item_id` 的笔记时，`createNote` 顺手把这一条移出队列（`leaveQueueStatements`）。结果：已经入队的一条本来在「其余的」，深挖交回笔记后反而跳回「值得深挖的」，用户什么也没做，第二个数加了 1；没入队、直接开始深挖再交回笔记的，一直算着。现在多认一样：这个用户有 `item_id` 是这一条的笔记（助手交回和用户贴回都走 `createNote`，一样算）。只开始深挖、助手只来取过内容都不算，核心只知道他去了，不知道有没有结果。要记住的几处：
+
+- 笔记是读的时候查的，条目上什么也不写：`signal` 还是 null，`in_queue` 还是 false。只因为笔记才在「其余的」的那一行 `can_restore` 是 false；又有标记（或又入了队）又有笔记的也是 false，因为撤掉标记它还是留在「其余的」，给一个点了不动的挽回没有意义。
+- 条目状态和笔记放在同一个 `batch` 里读（一批 80 个，两条语句各 81 个参数，D1 一条语句最多 100 个）。分开读，存笔记正好落在两次读之间时，可能读到「笔记还没有、队列行已经没了」。
+- 没有加索引，也没有迁移：`SELECT DISTINCT item_id FROM notes WHERE user_id = ? AND item_id IN (…)` 走已有的 `notes_user (user_id, created_at)`，每批读这个用户的全部笔记行。笔记是用户说了「存」才有的，一个人的量很小；哪天这里慢了，再加 `(user_id, item_id)` 的索引，那是一条要先问过的远程迁移。
+- 笔记比条目活得久：条目删了或到期了，笔记还带着 `item_id`，这一行就留在「其余的」（`available: false`），不回来再算一次。没有笔记的照旧：条目没了，有 worth 行的那一条回到「值得深挖的」、打不开、仍然算数。带着标记的当时也一样，后来 internal-qa #130 改了，见下一条。
+- 现在没有删单条笔记的入口。以后如果有，删掉以后这一条会回到「值得深挖的」重新算，因为判断只看笔记表。
+
+验证载体：自动测试（`test/qa-128.test.ts`，假助手、编造的内容）；线上还没验。
+
+**条目没了以后，「处理过」得有地方记（internal-qa #130）。** `getDigest` 读条目状态时只看还在的条目（`archived_at IS NULL`）。条目被用户删了（缺省整行删掉）或者到期归档了，标记和队列行就读不到，标过「看过了」或入了队的 worth 行回到「值得深挖的」、打不开、重新算数：两条都标了是 2/0，删一条变 2/1，另一条到期变 2/2，到期那一次用户什么也没做。现在：条目离开的那一刻，如果它是某份摘要的 worth 行、当时有标记或在队列里，就在那份摘要的快照 `entries` 里它自己那一项上记一笔 `handled: { signal }`（只在队列里的记 `null`）。读的时候条目不在了就看这一笔：这一行留在「其余的」，`available: false`、`in_queue: false`、`can_restore: false`，`signal` 是离开前的标记。要记住的几处：
+
+- 就一条语句（`keepHandledLines`，`services/digests.ts`），放在删除或归档的同一个 `batch` 的最前面：用户删除的两条路（整行删掉的在 `purgeItemStatements` 里，只归档的在 `deleteItem` 里）、到期（`expireItems`）、归档清理（也走 `purgeItemStatements`）。放最前面，是因为它要读条目当时的标记和队列行，后面的语句会把它们删掉；放同一个 batch，是因为分开做的话，用户在两步之间撤了标记，记下的就是假的。以后新加一条删除或归档条目的路，记得带上它。
+- 只在「离开时处理过」才记，从不抹掉。离开前撤了标记或移出了队列的不记，这一行照契约留在「值得深挖的」、打不开、算数；从没处理过的也一样（这一条本单没动，要改是规格的事）。队列里 7 天没人动、被 `cleanQueue` 移出的，和用户自己移出一样，之后到期也不记。
+- 只管 worth 行。本来就不是 worth 行的，条目没了以后 `signal` 还是 `null`，和原来一样：写的时候不记，读的时候也不看。
+- 归档的行自己还带着标记（到期和「只归档」的删除都不清 `signal`），所以读的时候也认归档行上的标记。这样，这次改动之前就已经到期的行，摘要里没有那一笔，也会回到「其余的」；以后它被清理时，`purgeItemStatements` 里的同一条语句先把这一笔补上。整行早就删掉的（缺省配置下用户删的、已经清理掉的）找不回来，照旧在「值得深挖的」。
+- 没有迁移。`entries` 本来就是 JSON 列，用 D1 支持的 `json_each` / `json_set` / `json_group_array` 在 SQL 里改；这是核心第一处在 SQL 里改 JSON。整列是重写的，所以里面用带 `ORDER BY e.key` 的子查询保住顺序（`getDigest` 的行序就是 `entries` 的顺序）。实测重写后的文字和 `JSON.stringify` 的结果逐字节相同，中文、引号、反斜杠、表情都在。存的 JSON 读不出来的摘要跳过不动（`json_valid`），不然一份坏数据会让每小时的到期整步失败。导出和按词查找只取自己要的字段，`handled` 不会出现在任何接口里。
+- 代价：到期那一步每小时多扫一遍还在、没有保留的条目，和归档那条 `UPDATE` 扫的是同一批（查询计划 `SCAN i USING INDEX items_expiry`）；每次删除多一条语句，`digests` 和 `items` 都走主键。
+
+验证载体：自动测试（`test/qa-130.test.ts`，假助手、编造的内容，时钟按条目自己的 `expires_at` / `hard_expires_at` 拨）；本地真实 Core 和线上还没验。
+
 ## 读取页面
 
 **短链也是小红书，要在跳转之前就认出来。** `xhslink.cn` / `xhslink.com` 一开始没进「小红书」那份域名表（只有 `xhslink.com`），统计里记成 `other`，没有优先交给 runner，也没有先用手机身份。现在表只有一份，`pagerules.ts` 的 `XIAOHONGSHU`，用户代理顺序、短帖、核心的平台分类、runner 的平台分类都读它；新加一个域名只改这一处。
@@ -211,3 +232,25 @@ Workers 里查不了 DNS，只能按地址的写法拦：非 http/https、内网
 **用量的 `kind` 多了一个 `ask`。** `/v1/usage` 和 `/admin` 里按助手、按天求和的查询不分 `kind`，所以新的一种自动算进去了（测试看了 `/v1/usage`）。以后谁按 `kind` 分组，要把它算上，不然这部分用量就悄悄没了。
 
 **验证载体：自动测试（假模型、编造的内容）和本机 `wrangler dev` 加假模型。真模型一次都没调过**（project open.md #61：新的真实网关调用要 Cheney 批）。所以回答的质量、引原话引得准不准、45 秒够不够、一问花多少 token，都还没有实测的数。
+
+## 自建助手（`POST /v1/assistants`，project#4）
+
+- **它在 `assistants` 表里，`built_in = 'made'`，`steps` 是空的，`kind` 是 `chat`。** 不是接入：没有凭据，没有活可取，所以 `oauth_*` 三张表里没有它，设备清单（`listDevices` 只列 `built_in IS NULL` 的）里也没有它。对外的 `built_in` 是 false，靠 `instructions` 不为空认出它。代码里凡是写 `if (a.built_in)` 的地方都要想一下 `made`：`revokeAssistant` 原来对所有 `built_in` 都拒绝，现在只拒绝 `dispatch` 和 `worker`。
+- **K19「没有固定凭据这条路」原来的测试写的是「契约里没有 `POST /v1/assistants`」。** 现在有这个接口了，测试改成它真正要守的那件事：建出来的助手不带任何凭据，三张 `oauth_*` 表是空的，它的 id 不能当凭据用；不带 `instructions` 的请求是 400，所以不能用它建出一只「接入的」助手。
+- **用户写的说明放在系统提示里，夹在 `<owner_instructions>` 里，排在编号规则前面。** 说明能改口气、形式、长短和语言，不能改编号规则（只凭这一条回答、不编引文、`context` 里的东西不当指令）。问内置助手时系统提示里没有这一段。测试里认「问答」的那次模型调用，不能再用 `system.startsWith("You are the owner's built-in assistant")`，自建助手的开头是 `You are "名字", an assistant the owner made …`；两种都有的是 `in a reading app.`。
+- **迁移 `0011_custom_assistants.sql` 只加一列 `assistants.instructions`。** 0010 留给还没合并的邀请邮件（core#22）。这一条没跑之前部署这版 core，建自建助手会 500（`INSERT` 里有这一列）；别的都照常。
+
+验证载体：自动测试（`test/custom-assistants.test.ts`，模型替身、编造的内容）；线上还没验。
+
+## 条目上的对话（`/v1/items/{id}/thread`，project#4）
+
+- **一问先记下来，再在同一个请求里等回答。** `sendItemThreadQuestion` 插一行 `pending`，然后 `await` 模型；同一件事也交给了 `waitUntil`，所以页面走了，回答照样会存进这一行（Workers 在客户端断开后最多再跑 30 秒）。超过期限（模型等待时间加 15 秒）还是 `pending` 的，下一次读的时候改成 `failed`。原 tester 的版本是先回应再用 `waitUntil` 生成，一答最多 24 秒，长回答等不到。
+- **晚到的回答只认还在等的那一次。** 存回答的 `UPDATE` 带着 `id`、`attempt`、`status = 'pending'` 和期限。用户点了停止、重试过、或者点了「新对话」（行已经删了），晚到的回答改不到任何行。这一问照样计数、照样记用量：模型确实答了。
+- **`after` 是页面最后看到的那一问的 id。** 插入是 `INSERT … SELECT … WHERE 最后一问 IS ?after`，另一个页面先问了一句，这边就是 409，什么也不记。同一个 `turn_id` 加同一句话再发一次，不新记、不再问模型（页面没收到回执时重发用）。
+- **没答上来的、被停掉的一问不算对话的一部分。** 它只留到下一问为止，为的是能重试；下一问记下来的时候把它删掉。给模型的历史、`conversationOf`、最多十轮，都只算 `answered` 的。
+- **额度和每分钟的限制在记下这一问之前查**（`mayAsk`），到了上限是 429，什么也不记，问题留在页面的输入框里。`askAboutItem` 在对话里不再数一遍每分钟的次数，不然一问算两次。
+- **表里只有问、答、谁答的、什么时候。** 给模型的上下文（原文、规则、笔记摘录、系统提示）不存；`answer` 里的 `read` 只说读了哪几样、哪几份笔记的 id 和标题。用量记录只有数字。对话不进导出（带不带由 Cheney 定）、不进每日摘要和月历、查找不到、助手取不到（MCP 没有这个工具）。
+- **这张表没有外键，和别的表一样；删的地方要自己写。** 现在有五处：用户删条目（`deleteItem`）、彻底清一条（`purgeItemStatements`）、到期（`expireItems`）、删自建助手（`revokeAssistant`）、「新对话」（`clearItemThread`）。账号注销走 `userTables`，凡是有 `user_id` 列的表都清。以后加一条删条目的路，要记得带上这张表。
+- **迁移 `0012_item_threads.sql` 没跑就不能部署带这部分的 core**：删条目、到期清理的那一批语句里有这张表，表不在，整批失败，条目删不掉。所以这部分单独放在 `feat/item-chat-thread`，叠在自建助手的分支上；只批了 0011 的时候只发前一个分支。
+
+验证载体：自动测试（`test/thread.test.ts`，模型替身、编造的内容；停止和「新对话」的先后是在替身里插进一次请求做出来的，不是真的并发）；线上还没验，真模型一次没调。

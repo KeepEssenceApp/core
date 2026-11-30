@@ -7,6 +7,7 @@ import { analyseForUser, digestForUser, dispatchForUser, modelConfigured } from 
 import { LIMITS, num, type Env } from "./env";
 import { purgeItemStatements } from "./handlers/items";
 import { cleanAssets, deleteIfUnreferenced, refStatement } from "./services/assets";
+import { keepHandledLines } from "./services/digests";
 import { loadFetchSettings } from "./services/fetchers";
 import { fetchItemContent, WAITING_STATES } from "./services/items";
 import { leaveQueueStatements } from "./services/notes";
@@ -150,18 +151,21 @@ export async function runMinute(env: Env): Promise<void> {
   await step("record", () => recordRun(env, CRON_KEYS.minute));
 }
 
-/** Expiry: an item past its term is archived. Pinned items never are; queued items wait, but not past their hard limit. */
+/** The items whose term has ended at ?1. Pinned items never expire; queued items wait, but not past their hard limit. */
+const expiring = (i = "") => `${i}archived_at IS NULL AND ${i}pinned = 0 AND ((${i}expires_at <= ?1 AND ${i}queue_holds = 0) OR ${i}hard_expires_at <= ?1)`;
+
+/** Expiry: an item past its term is archived. */
 export async function expireItems(env: Env): Promise<number> {
   const t = now();
   const res = await env.DB.batch([
-    env.DB.prepare(
-      `UPDATE items SET archived_at = ?1, claim_id = NULL, claim_expires_at = NULL, queue_holds = 0
-       WHERE archived_at IS NULL AND pinned = 0 AND ((expires_at <= ?1 AND queue_holds = 0) OR hard_expires_at <= ?1)`,
-    ).bind(t),
+    keepHandledLines(env, expiring("i."), t),
+    env.DB.prepare(`UPDATE items SET archived_at = ?1, claim_id = NULL, claim_expires_at = NULL, queue_holds = 0 WHERE ${expiring()}`).bind(t),
     env.DB.prepare("DELETE FROM deep_read_queue WHERE item_id IN (SELECT id FROM items WHERE archived_at IS NOT NULL)"),
     env.DB.prepare("DELETE FROM deep_dive_requests WHERE item_id IN (SELECT id FROM items WHERE archived_at IS NOT NULL)"),
+    // A conversation about an item is part of the item: it goes when the item's term ends.
+    env.DB.prepare("DELETE FROM item_thread_turns WHERE item_id IN (SELECT id FROM items WHERE archived_at IS NOT NULL)"),
   ]);
-  return res[0].meta.changes ?? 0;
+  return res[1].meta.changes ?? 0;
 }
 
 /** archive_retention_days: empty keeps archived items; N removes them N days after they were archived. */
