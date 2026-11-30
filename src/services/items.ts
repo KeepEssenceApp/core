@@ -183,6 +183,16 @@ function pageTitle(page: { title: string; site: string }, item: { url: string | 
 }
 
 /**
+ * The title of an item whose page was read and whose client sent none: the page's own title; for a page that
+ * gave none, its formal title in the body (`heading`, core#33), held to the same rules as a page title; then
+ * the first sentence of the text; then the title the item already has.
+ */
+function readTitle(page: { title: string; heading?: string; site: string; text: string }, item: { url: string | null; title: string }): string {
+  const fromBody = page.heading ? pageTitle({ title: page.heading, site: page.site }, item) : "";
+  return pageTitle(page, item) || fromBody || firstSentence(page.text) || item.title;
+}
+
+/**
  * Fetches the page of a link item and stores what was found. On failure the item is marked
  * "content could not be fetched". Called after the save was answered, and again by cron for
  * items whose first attempt never finished.
@@ -222,7 +232,7 @@ export async function fetchItemContent(env: Env, item: Pick<ItemRow, "id" | "use
     return;
   }
   const keepTitle = item.title_from === "client" && item.title;
-  const title = keepTitle ? item.title : pageTitle(page, item) || firstSentence(page.text) || item.title;
+  const title = keepTitle ? item.title : readTitle(page, item);
   const body = item.body ? item.body : page.text;
   await env.DB.prepare(
     `UPDATE items SET fetch_state = 'done', title = ?, title_from = ?, site = COALESCE(NULLIF(?, ''), site), body = ?, opening = ?,
@@ -239,9 +249,9 @@ export async function fetchItemContent(env: Env, item: Pick<ItemRow, "id" | "use
  * no assistant takes the item until the words are there or `video_wait_minutes` have passed. It is
  * not "content could not be fetched" while it waits, whatever the caption is.
  */
-async function waitForVideo(env: Env, item: Pick<ItemRow, "id" | "user_id" | "url" | "title" | "title_from" | "body">, page: { title: string; site: string; text: string }, job: string): Promise<void> {
+async function waitForVideo(env: Env, item: Pick<ItemRow, "id" | "user_id" | "url" | "title" | "title_from" | "body">, page: { title: string; heading?: string; site: string; text: string }, job: string): Promise<void> {
   const keepTitle = item.title_from === "client" && item.title;
-  const title = keepTitle ? item.title : pageTitle(page, item) || firstSentence(page.text) || item.title;
+  const title = keepTitle ? item.title : readTitle(page, item);
   const body = item.body ? item.body : page.text;
   const res = await env.DB.prepare(
     `UPDATE items SET fetch_state = 'video_wait', title = ?, title_from = ?, site = COALESCE(NULLIF(?, ''), site), body = ?, opening = ?,

@@ -91,6 +91,16 @@
 
 **标题的「像错误页」要整句匹配。** 旧正则 `error\b` 开头匹配，「Error handling in Rust」会被丢；`\W` 在 JS 里不认中文，「我的登录页设计」会被当成登录页。现在只在整个标题就是那个词、或者词后面跟分隔符（`登录 - 知乎`）时才算，字母和数字用 `\p{L}\p{N}` 判。
 
+**页面自己不报标题时，正文第一句可能是页眉（core#33、internal-qa #134）。** RFC 编辑站的 HTML 页（`rfc-editor.org/rfc/rfcNNNN.html`）从第一个字节起就是一个 `<pre>`，没有 `<html>`、`<head>`、`<title>`，也没有 og:title；正式标题在第 7 行的 `<span class="h1">` 里，前面是工作组、编号和作者行。`fetchPage` 只读 og:title 和 `<title>`，两样都空时条目退到「正文第一句」，而正文开头是页眉，在作者缩写 `D.` 后面断句：条目、文稿第一行、下载的文件名都成了 `Network Working Group D.`。现在直接读取时顺手记下正文里的正式标题（`Page.heading`）：第一个有字的 `<h1>`，没有就取第一个 class 是 `h1` 的元素。只有 og:title 和 `<title>` 都空时才交给条目，排在「正文第一句」之前，并且和页面标题走同一套规矩（`pageTitle`：不能是地址、错误页或登录页的字样、站名；只是条目已有标题的一小段时不替换）。要记住的几处：
+
+- 顺序没变，只多了一步：客户端送来的标题 → og:title → `<title>` →（新）正文里的正式标题 → 正文第一句 → 条目已有的标题。`<title>` 有字但不能用（只是站名、`404 Not Found`、`Untitled`）的页面照旧退到正文第一句，不看标题元素：Project 的裁定是「两者都为空才补」。
+- `<h1>` 排在 class `h1` 前面，不管谁在页面里靠前；同一种里取第一个有字的。菜单、页脚、侧栏、表单、脚本里的字本来就不读（`skip`），所以那里的标题元素等于没字，标题元素里夹着的这些部分也不算进标题。class 要整个词是 `h1`（`h10`、`h1-wide` 不算）。class `title` 没有收：菜单、卡片、站名也用它，也没有见过需要它的页面。
+- **给 class 选择器挂 `onEndTag` 要包 try。** `.h1` 可以落在没有结束标签的元素上（`<img class="h1">`、`<br class="h1">`、`<input class="h1">`），这时 `el.onEndTag` 直接抛错，整次读取跟着失败，条目变成「内容没取到」。按标签名挂的（`p`、`h1`、`script`）碰不到这种元素。`test/qa-134.test.ts` 有一条专门测，去掉 try 就挂。
+- 只有直接读取给 `heading`。读取服务（jina、firecrawl、runner）回来的页面没有标题时照旧用正文第一句；`text/plain`（比如同一份 RFC 的 `.txt`）也照旧，没有标记可读。只是个外壳的页面（字太少）不交标题元素，条目保留原来的标题。
+- **只管新存的**：已经存成 `Network Working Group D.` 的条目不改（改线上数据要另外请示）。
+
+验证载体：自动测试（`test/qa-134.test.ts`，页面是照公开 RFC 页的结构编的，名字和句子是替身）。另外在本机把公开的 RFC 2606 原页（9,569 字节）原样过了一遍同一条存入路径：修复前 `Network Working Group D.`，修复后 `Reserved Top Level DNS Names`；这一条没有进仓库。本地真实 Core 和线上还没验。
+
 ## 解读的语言
 
 **小红书的页面标题末尾带站名，要去掉。** 页面标题是「一个家最好的状态 - rednote」，站名不是笔记的名字（`withoutSiteTag`，`pagerules.ts`）。只对小红书的地址（`XIAOHONGSHU`，含 `xhslink` 短链）、只去结尾的「空格 + 横线（或竖线）+ rednote」，一次；别的站的标题照旧（一篇博客可以就叫「Why I left - rednote」），「登录 - rednote - share, connect, love」不是以它结尾，仍交给 `usableTitle` 当登录页挡掉，「rednote 的使用心得 - 小红书」不动。读到的页面标题（`pageTitle`）和浏览器随存入送来的标题（`clientTitle`）都过这一道，所以扩展送来的 `document.title` 也干净；客户端送来的仍是「客户端的」标题，页面不会再换掉它。**只管新存的**：已经存下的条目标题不改（改线上数据要另外请示）。

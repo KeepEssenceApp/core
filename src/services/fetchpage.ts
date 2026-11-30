@@ -13,6 +13,12 @@ export { isPublicUrl };
 
 export interface Page {
   title: string;
+  /**
+   * The page's formal title when it is in the body and nowhere in the head (core#33): the first <h1> with words in
+   * it, or failing that the first element of class "h1". Only the direct read gives it, and only for a page with
+   * neither an og:title nor a <title>: a page that names itself is never second-guessed by its headings.
+   */
+  heading?: string;
   site: string;
   text: string;
   /** Set by the direct read: what it made of the page. Without it (a reader service) only the length of the text counts. */
@@ -31,9 +37,13 @@ const MAX_REDIRECTS = 3;
 const MAX_BYTES = 2 * 1024 * 1024;
 /** How much of the start of the markup is kept to look for wall words in (bytes). */
 const HEAD_BYTES = 60000;
+/** How much of a heading is read (characters): more than any title is kept at. */
+const HEADING_CHARS = 400;
 
 interface Extracted {
   title: string;
+  /** The first <h1> with words in it, else the first element of class "h1", wherever the page's titles stand. */
+  heading: string;
   site: string;
   text: string;
   description: string;
@@ -76,6 +86,38 @@ async function extract(response: Response, maxChars: number, abort: AbortControl
       if (skip === 0 && total < maxChars) current += chunk.text;
     },
   };
+  // The formal title in the body (core#33). One reader for <h1> and one for class "h1" (how an RFC page marks its
+  // title: a <span> inside a <pre>). Each keeps the first of its kind that has words in it; words in a part of the
+  // page that is skipped (menus, footers, forms, scripts) are not read, so a heading there has none. Which of the
+  // two readers is used is decided at the end.
+  const headingReader = () => {
+    let words = "";
+    let open = false;
+    let held = "";
+    return {
+      words: () => words,
+      element(el: Element) {
+        if (open || words) return;
+        try {
+          el.onEndTag(() => {
+            open = false;
+            words = held.replace(/\s+/g, " ").trim();
+          });
+        } catch {
+          // An element with no end tag (<img class="h1">, <br class="h1">) holds no words, and asking for its end
+          // throws: left unanswered, that would end the whole read.
+          return;
+        }
+        open = true;
+        held = "";
+      },
+      text(chunk: Text) {
+        if (open && skip === 0 && held.length < HEADING_CHARS) held += chunk.text;
+      },
+    };
+  };
+  const h1 = headingReader();
+  const classH1 = headingReader();
   // The start of the markup is kept as it passes, for looking for wall words in.
   const headChunks: Uint8Array[] = [];
   let headBytes = 0;
@@ -111,6 +153,8 @@ async function extract(response: Response, maxChars: number, abort: AbortControl
     })
     .on("script, style, noscript, nav, footer, aside, form, svg, template, iframe", skipper)
     .on("p, h1, h2, h3, h4, li, blockquote, pre, td, figcaption", block)
+    .on("h1", h1)
+    .on(".h1", classH1)
     .transform(tapped);
   // Drain the body so the handlers run; stop early once enough was read.
   const reader = rewritten.body!.getReader();
@@ -135,6 +179,7 @@ async function extract(response: Response, maxChars: number, abort: AbortControl
       .replace(/&nbsp;/g, " ");
   return {
     title: decode((ogTitle || title).replace(/\s+/g, " ").trim()),
+    heading: decode(h1.words() || classH1.words()).replace(/\s+/g, " ").trim(),
     site: decode(site.trim()),
     text: truncate(decode(parts.join("\n")), maxChars),
     description: decode(description.replace(/\s+/g, " ").trim()),
@@ -206,7 +251,9 @@ async function attempt(env: Env, raw: string, ua: string, maxChars: number, dead
       const verdict = assessPage({ url, text: got.text, description: got.description });
       // A short post: its description is the post.
       const text = verdict.caption ? truncate(got.description, maxChars) : got.text;
-      return { kind: "page", page: { title: got.title, site: got.site, text, verdict } };
+      // The heading stands in only for a page that gave no title at all (core#33).
+      const heading = !got.title && got.heading ? { heading: got.heading } : {};
+      return { kind: "page", page: { title: got.title, ...heading, site: got.site, text, verdict } };
     }
     return { kind: "none" }; // too many redirects
   } finally {
