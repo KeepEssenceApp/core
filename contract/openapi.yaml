@@ -659,7 +659,9 @@ paths:
         deep-read report when there is one) and what this same user wrote or kept: their rules, their
         preference note when there is one, and their notes that bear on the item or the question. It is
         given nothing of any other user, and nothing more than the contract lets a deep-dive assistant
-        fetch. With no rules, no preference note and no notes it answers from the item alone.
+        fetch. With no rules, no preference note and no notes it answers from the item alone. With
+        `assistant` the one who answers is an assistant the user made (`createAssistant`): the same reading
+        and the same model, with the user's instructions for it added.
 
 
         This endpoint keeps no conversation: the client sends the earlier turns in `history` and may drop the
