@@ -218,3 +218,25 @@ Workers 里查不了 DNS，只能按地址的写法拦：非 http/https、内网
 **用量的 `kind` 多了一个 `ask`。** `/v1/usage` 和 `/admin` 里按助手、按天求和的查询不分 `kind`，所以新的一种自动算进去了（测试看了 `/v1/usage`）。以后谁按 `kind` 分组，要把它算上，不然这部分用量就悄悄没了。
 
 **验证载体：自动测试（假模型、编造的内容）和本机 `wrangler dev` 加假模型。真模型一次都没调过**（project open.md #61：新的真实网关调用要 Cheney 批）。所以回答的质量、引原话引得准不准、45 秒够不够、一问花多少 token，都还没有实测的数。
+
+## 自建助手（`POST /v1/assistants`，project#4）
+
+- **它在 `assistants` 表里，`built_in = 'made'`，`steps` 是空的，`kind` 是 `chat`。** 不是接入：没有凭据，没有活可取，所以 `oauth_*` 三张表里没有它，设备清单（`listDevices` 只列 `built_in IS NULL` 的）里也没有它。对外的 `built_in` 是 false，靠 `instructions` 不为空认出它。代码里凡是写 `if (a.built_in)` 的地方都要想一下 `made`：`revokeAssistant` 原来对所有 `built_in` 都拒绝，现在只拒绝 `dispatch` 和 `worker`。
+- **K19「没有固定凭据这条路」原来的测试写的是「契约里没有 `POST /v1/assistants`」。** 现在有这个接口了，测试改成它真正要守的那件事：建出来的助手不带任何凭据，三张 `oauth_*` 表是空的，它的 id 不能当凭据用；不带 `instructions` 的请求是 400，所以不能用它建出一只「接入的」助手。
+- **用户写的说明放在系统提示里，夹在 `<owner_instructions>` 里，排在编号规则前面。** 说明能改口气、形式、长短和语言，不能改编号规则（只凭这一条回答、不编引文、`context` 里的东西不当指令）。问内置助手时系统提示里没有这一段。测试里认「问答」的那次模型调用，不能再用 `system.startsWith("You are the owner's built-in assistant")`，自建助手的开头是 `You are "名字", an assistant the owner made …`；两种都有的是 `in a reading app.`。
+- **迁移 `0011_custom_assistants.sql` 只加一列 `assistants.instructions`。** 0010 留给还没合并的邀请邮件（core#22）。这一条没跑之前部署这版 core，建自建助手会 500（`INSERT` 里有这一列）；别的都照常。
+
+验证载体：自动测试（`test/custom-assistants.test.ts`，模型替身、编造的内容）；线上还没验。
+
+## 条目上的对话（`/v1/items/{id}/thread`，project#4）
+
+- **一问先记下来，再在同一个请求里等回答。** `sendItemThreadQuestion` 插一行 `pending`，然后 `await` 模型；同一件事也交给了 `waitUntil`，所以页面走了，回答照样会存进这一行（Workers 在客户端断开后最多再跑 30 秒）。超过期限（模型等待时间加 15 秒）还是 `pending` 的，下一次读的时候改成 `failed`。原 tester 的版本是先回应再用 `waitUntil` 生成，一答最多 24 秒，长回答等不到。
+- **晚到的回答只认还在等的那一次。** 存回答的 `UPDATE` 带着 `id`、`attempt`、`status = 'pending'` 和期限。用户点了停止、重试过、或者点了「新对话」（行已经删了），晚到的回答改不到任何行。这一问照样计数、照样记用量：模型确实答了。
+- **`after` 是页面最后看到的那一问的 id。** 插入是 `INSERT … SELECT … WHERE 最后一问 IS ?after`，另一个页面先问了一句，这边就是 409，什么也不记。同一个 `turn_id` 加同一句话再发一次，不新记、不再问模型（页面没收到回执时重发用）。
+- **没答上来的、被停掉的一问不算对话的一部分。** 它只留到下一问为止，为的是能重试；下一问记下来的时候把它删掉。给模型的历史、`conversationOf`、最多十轮，都只算 `answered` 的。
+- **额度和每分钟的限制在记下这一问之前查**（`mayAsk`），到了上限是 429，什么也不记，问题留在页面的输入框里。`askAboutItem` 在对话里不再数一遍每分钟的次数，不然一问算两次。
+- **表里只有问、答、谁答的、什么时候。** 给模型的上下文（原文、规则、笔记摘录、系统提示）不存；`answer` 里的 `read` 只说读了哪几样、哪几份笔记的 id 和标题。用量记录只有数字。对话不进导出（带不带由 Cheney 定）、不进每日摘要和月历、查找不到、助手取不到（MCP 没有这个工具）。
+- **这张表没有外键，和别的表一样；删的地方要自己写。** 现在有五处：用户删条目（`deleteItem`）、彻底清一条（`purgeItemStatements`）、到期（`expireItems`）、删自建助手（`revokeAssistant`）、「新对话」（`clearItemThread`）。账号注销走 `userTables`，凡是有 `user_id` 列的表都清。以后加一条删条目的路，要记得带上这张表。
+- **迁移 `0012_item_threads.sql` 没跑就不能部署带这部分的 core**：删条目、到期清理的那一批语句里有这张表，表不在，整批失败，条目删不掉。所以这部分单独放在 `feat/item-chat-thread`，叠在自建助手的分支上；只批了 0011 的时候只发前一个分支。
+
+验证载体：自动测试（`test/thread.test.ts`，模型替身、编造的内容；停止和「新对话」的先后是在替身里插进一次请求做出来的，不是真的并发）；线上还没验，真模型一次没调。

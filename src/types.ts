@@ -47,7 +47,10 @@ export interface AssistantRow {
   name: string;
   kind: "scheduled" | "chat";
   steps: string;
-  built_in: "dispatch" | "worker" | null;
+  /** `made`: an assistant the user made in the product. It answers there with the core's model, holds no credential and has no steps. */
+  built_in: "dispatch" | "worker" | "made" | null;
+  /** What the user asks of an assistant they made. Null for every other assistant. */
+  instructions?: string | null;
   client_id: string | null;
   runs_at: string | null;
   connected_at: number | null;
@@ -62,7 +65,7 @@ export interface AssistantActor {
   name: string;
   kind: "scheduled" | "chat";
   steps: Step[];
-  builtIn: "dispatch" | "worker" | null;
+  builtIn: AssistantRow["built_in"];
 }
 
 export interface ItemRow {

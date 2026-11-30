@@ -75,6 +75,7 @@ export const HANDLERS: Record<string, Handler> = {
   deleteAccount: account.deleteOwnAccount,
   sendFeedback: feedback.sendFeedback,
   listAssistants: settings.listAssistantsHandler,
+  createAssistant: settings.createAssistant,
   updateAssistant: settings.updateAssistant,
   revokeAssistant: settings.revokeAssistantHandler,
   getAuthorizationRequest: oauth.getAuthorizationRequest,

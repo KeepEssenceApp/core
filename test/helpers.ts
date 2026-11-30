@@ -357,8 +357,9 @@ export async function fillEmptyTables(env: any, tables: string[], userId: string
   for (const table of tables) {
     if ((await db(env, `SELECT COUNT(*) AS n FROM "${table}" WHERE user_id = ?`, userId))[0].n > 0) continue;
     if (table === "item_thread_turns") {
-      await db(env, `INSERT INTO item_thread_turns (user_id, item_id, id, question, status, deadline)
-        SELECT user_id, id, 'fill-thread-turn', 'A synthetic question', 'stopped', 1 FROM items WHERE user_id = ? LIMIT 1`, userId);
+      // The status is one of four words, so the row cannot be built from the column types alone.
+      await db(env, `INSERT INTO item_thread_turns (user_id, item_id, assistant_id, id, question, status, deadline, created_at)
+        SELECT user_id, id, 'fill-assistant', 'fill-thread-turn', 'A synthetic question', 'stopped', 1, 1 FROM items WHERE user_id = ? LIMIT 1`, userId);
       filled.push(table);
       continue;
     }
