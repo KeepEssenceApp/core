@@ -302,17 +302,20 @@ describe("K30 a document from a conversation about an item", () => {
     const calls: any[] = [];
     const env = makeEnv({ ...LLM, ASK_RATE_PER_MINUTE: "100", OUTBOUND: model(calls) });
     const { ann, id } = await annWithItem(env);
-    for (let n = 1; n <= 22; n++) {
+    for (let n = 1; n <= 21; n++) {
       expect((await send(env, ann.token, id, { turn_id: tid(n), after: n === 1 ? null : tid(n - 1), question: `ROUND${String(n).padStart(2, "0")} asked` })).status, `round ${n}`).toBe(200);
     }
     const r = await write(env, ann.token, id, {});
     expect(r.status).toBe(200);
     const asked = [...r.json.markdown.matchAll(/^> (ROUND\d\d) asked$/gm)].map((m) => m[1]);
     expect(asked).toHaveLength(20);
-    expect(asked[0]).toBe("ROUND03");
-    expect(asked.at(-1)).toBe("ROUND22");
+    // Twenty-one rounds are kept: the earliest one is left out, the other twenty are there in order.
+    expect(asked[0]).toBe("ROUND02");
+    expect(asked.at(-1)).toBe("ROUND21");
+    expect(r.json.markdown).not.toContain("ROUND01");
+    expect(JSON.stringify(written(calls)[0].request)).not.toContain("ROUND01");
     expect(r.json.markdown).toContain("from the 20 questions and answers below");
-    expect(r.json.markdown).toContain("### Question 1\n\n> ROUND03 asked");
+    expect(r.json.markdown).toContain("### Question 1\n\n> ROUND02 asked");
     expect(inputOf(written(calls)[0]).conversation).toHaveLength(40);
     // The same rounds sent as turns give the same file, word for word: the two ways agree.
     const kept = (await db(env, "SELECT question, answer FROM item_thread_turns WHERE user_id = ? AND item_id = ? AND status = 'answered' ORDER BY seq", ann.userId, id)).slice(-20);
@@ -320,6 +323,8 @@ describe("K30 a document from a conversation about an item", () => {
     const sent = await write(env, ann.token, id, { turns });
     expect(sent.status).toBe(200);
     expect(sent.json.markdown).toBe(r.json.markdown);
+    // Nothing of the kept conversation was cut away: all twenty-one rounds are still there.
+    expect((await db(env, "SELECT COUNT(*) AS n FROM item_thread_turns WHERE user_id = ? AND item_id = ? AND status = 'answered'", ann.userId, id))[0].n).toBe(21);
     // More than the contract takes is refused, not cut: only a page cuts what it sends.
     expect((await write(env, ann.token, id, { turns: [turn("user", "one more"), turn("assistant", "answer"), ...turns] })).status).toBe(400);
   });
