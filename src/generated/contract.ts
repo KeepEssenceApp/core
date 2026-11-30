@@ -39,7 +39,8 @@ export const CONTRACT: Contract = {
     "ask_per_user_per_day": 50,
     "ask_question_max_chars": 2000,
     "ask_history_max_messages": 20,
-    "ask_history_message_max_chars": 8000
+    "ask_history_message_max_chars": 8000,
+    "document_max_messages": 40
   },
   "sharedRules": {
     "secret_like": {
@@ -1089,6 +1090,65 @@ export const CONTRACT: Contract = {
             "type": "array",
             "maxItems": 20,
             "description": "The earlier turns of this conversation, oldest first, as the client kept them: a question, its answer, the next question, and so on. It begins with a `user` turn, the roles alternate and it ends with an `assistant` turn. A longer conversation drops its oldest pairs.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "role",
+                "text"
+              ],
+              "properties": {
+                "role": {
+                  "type": "string",
+                  "enum": [
+                    "user",
+                    "assistant"
+                  ]
+                },
+                "text": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 8000
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "operationId": "writeItemDocument",
+      "method": "POST",
+      "path": "/v1/items/{id}/document",
+      "auth": "device",
+      "tier": "read",
+      "tool": null,
+      "readOnly": false,
+      "idempotent": false,
+      "params": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "bodyType": "application/json",
+      "bodyRequired": true,
+      "body": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "turns"
+        ],
+        "properties": {
+          "turns": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 40,
+            "description": "The conversation the document is written from, oldest first, as the client holds it: a question, its answer, the next question, and so on. It begins with a `user` turn, the roles alternate and it ends with an `assistant` turn.",
             "items": {
               "type": "object",
               "additionalProperties": false,

@@ -29,6 +29,7 @@ import {
 } from "../services/items";
 import { likePattern } from "../services/work";
 import { askAboutItem as ask, canAsk, type Turn } from "../ask";
+import { writeItemDocument as write } from "../document";
 
 function saveResult(cx: Cx, status: "saved" | "duplicate", itemId: string, key: string, imageStored?: boolean) {
   return {
@@ -220,6 +221,12 @@ async function detail(cx: Cx, id: string) {
 /** The user asks the built-in assistant about this item and waits for the answer. Nothing of the conversation is kept. */
 export const askAboutItem: Handler = async (cx) =>
   ok(await ask(cx.env, cx.user!, cx.device!, cx.path.id, cx.body.question, (cx.body.history ?? []) as Turn[], cx.origin));
+
+/**
+ * The conversation about this item becomes one document to download. Nothing of it is kept. The turns are the ones
+ * the client holds; a core that keeps conversations reads the stored one here instead.
+ */
+export const writeItemDocument: Handler = async (cx) => ok(await write(cx.env, cx.user!, cx.device!, cx.path.id, cx.body.turns as Turn[], cx.origin));
 
 export const getItem: Handler = async (cx) => {
   const view = await detail(cx, cx.path.id);

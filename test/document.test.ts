@@ -1,0 +1,332 @@
+// K28: the conversation about one item becomes one document to download (writeItemDocument). The model is a stand-in;
+// every text is made up. test/fixtures/document-zh.md is the file a user would get, kept here so that it can be opened.
+import { describe, expect, it } from "vitest";
+import { advance, DAY } from "../src/clock";
+import { runMinute } from "../src/cron";
+import { assemble, bodyOf, documentLang } from "../src/document";
+import { builtinModel, call, connectDevice, db, idem, LLM, makeEnv, modelStub, saveText, signIn, signInMine, type Outbound } from "./helpers";
+import FIXTURE_ZH from "./fixtures/document-zh.md?raw";
+
+const DOCUMENT_SYSTEM = "You are the owner's built-in assistant in a reading app. The owner read one saved item and asked about it. Now write the document";
+
+const ASK_SYSTEM = "The owner is reading one saved item and asks you about it";
+
+/** The stand-in model: the built-in jobs as everywhere else, a fixed answer to a question, and `write` for a document. */
+function model(calls: any[], write: (request: any) => unknown = () => BODY_EN): Outbound {
+  const jobs = builtinModel(calls);
+  const written = modelStub(write, calls);
+  const asked = modelStub(() => "An answer.", calls);
+  return (url, init) => {
+    const body = String(init?.body);
+    return body.includes(DOCUMENT_SYSTEM) ? written(url, init) : body.includes(ASK_SYSTEM) ? asked(url, init) : jobs(url, init);
+  };
+}
+const written = (calls: any[]) => calls.filter((c) => c.request.system.startsWith(DOCUMENT_SYSTEM));
+const inputOf = (c: any) => JSON.parse(c.request.messages[0].content);
+const write = (env: any, token: string | null, id: string, body: unknown) => call(env, "POST", `/v1/items/${id}/document`, { token, body });
+const turn = (role: string, text = "x") => ({ role, text });
+
+const BODY_EN = "## Conclusions\n\nUse cooler water.\n\n## Points\n\n- Two minutes.\n\n## What it rests on\n\n- \"cooler water\"\n\n## Still open\n\nNothing was left open.";
+const TEA = "Green tea likes cooler water. Steep it for two minutes. UNSENTWORD stands only in the item's own text.";
+const TURNS_EN = [
+  turn("user", "Which passage is the two-minute advice based on?"),
+  turn("assistant", 'The text says: "Steep it for two minutes."'),
+  turn("user", "Does it hold for tea bags?"),
+  turn("assistant", "The text does not say."),
+];
+
+async function annWithItem(env: any, text = TEA, title = "Brewing green tea") {
+  const ann = await signIn(env);
+  const id = await saveText(env, ann.token, text, title);
+  await runMinute(env);
+  return { ann, id };
+}
+
+// The tester's made-up material of 2026-11-30 (project#4): a stream gauge record.
+const STREAM = "溪流自动监测记录\n蓝石站 09:00 水位 3.4 米，代号「银鹭九」。上游白桥站同一时刻 2.1 米。记录由自动站每小时写一次，人工没有复核。";
+const TURNS_ZH = [
+  turn("user", "蓝石站九点的水位是多少？依据是哪一句？"),
+  turn("assistant", "蓝石站九点的水位是 3.4 米。依据是原文这一句：“蓝石站 09:00 水位 3.4 米，代号「银鹭九」。”"),
+  turn("user", "这个读数有人复核过吗？\n# 这一行是问题里的字，不是文件的标题"),
+  turn("assistant", "没有。原文写着“人工没有复核”，所以 3.4 米是自动站自己记的数。\n\n- 白桥站同一时刻是 2.1 米。"),
+];
+const BODY_ZH = [
+  "## 结论",
+  "",
+  "蓝石站 09:00 的水位是 3.4 米，代号「银鹭九」。这个读数由自动站记下，没有人工复核。",
+  "",
+  "## 要点",
+  "",
+  "- 蓝石站 09:00 水位 3.4 米。",
+  "- 上游白桥站同一时刻 2.1 米。",
+  "- 记录每小时由自动站写一次。",
+  "",
+  "## 依据",
+  "",
+  "- “蓝石站 09:00 水位 3.4 米，代号「银鹭九」。”",
+  "- “人工没有复核”",
+  "",
+  "## 还没弄清的",
+  "",
+  "问答里没有说十点以后的读数。",
+].join("\n");
+
+describe("K28 a document from a conversation about an item", () => {
+  it("is one whole file: the item's title, source and dates, the model's text, then the questions and answers word for word", async () => {
+    const calls: any[] = [];
+    const env = makeEnv({ ...LLM, OUTBOUND: model(calls, () => BODY_ZH) });
+    const ann = await signIn(env, "ann@example.com", "zh");
+    const id = await saveText(env, ann.token, STREAM, "溪流自动监测记录");
+    await runMinute(env);
+    // The item as a saved page: the file names its address. (The page itself is not fetched in a test.)
+    await db(env, "UPDATE items SET kind = 'link', url = ? WHERE id = ?", "https://stream.example.org/bluestone/2026-11-23", id);
+
+    const r = await write(env, ann.token, id, { turns: TURNS_ZH });
+    expect(r.status).toBe(200);
+    expect(r.json).toEqual({ title: "溪流自动监测记录", markdown: expect.any(String), assistant: { id: expect.any(String), name: expect.any(String) }, left_today: 49 });
+    expect(r.json.markdown).toBe(FIXTURE_ZH);
+    // It stands by itself: no image, no link to another file, one title, and the question's own "#" starts no heading.
+    expect(r.json.markdown).not.toMatch(/!\[|\]\((?!https:)/);
+    expect(r.json.markdown.match(/^# /gm)).toHaveLength(1);
+    expect(r.json.markdown).toContain("> # 这一行是问题里的字，不是文件的标题");
+    for (const t of TURNS_ZH) for (const line of t.text.split("\n")) expect(r.json.markdown).toContain(line);
+  });
+
+  it("asks the worker's model once, with the item's title, its analysis and the conversation, and not the item's text again", async () => {
+    const calls: any[] = [];
+    const env = makeEnv({ ...LLM, OUTBOUND: model(calls) });
+    const { ann, id } = await annWithItem(env);
+    const r = await write(env, ann.token, id, { turns: TURNS_EN });
+    expect(r.status).toBe(200);
+    expect(written(calls)).toHaveLength(1);
+    const [c] = written(calls);
+    expect(c.request.model).toBe("claude-sonnet-5-5");
+    expect(c.request.messages).toHaveLength(1);
+    expect(inputOf(c)).toEqual({
+      item: { kind: "text", title: "Brewing green tea" },
+      analysis: { summary: "About: Brewing green tea", key_fact: "Text, short", points: ["First point.", "Second point."], verdict: "worth_deep_dive" },
+      conversation: [
+        { who: "owner", text: TURNS_EN[0].text },
+        { who: "assistant", text: TURNS_EN[1].text },
+        { who: "owner", text: TURNS_EN[2].text },
+        { who: "assistant", text: TURNS_EN[3].text },
+      ],
+    });
+    expect(JSON.stringify(c.request)).not.toContain("UNSENTWORD");
+    expect(c.request.system).toContain("Add no fact, number, name or quotation of your own");
+    expect(c.request.system).toContain('"Conclusions", "Points", "What it rests on", "Still open"');
+    // An English conversation of an English account: the core's own words are English, and a text item has no source line.
+    expect(r.json.markdown).toContain("# Brewing green tea\n\n- Saved: 2026-11-24\n- Written by: Built-in assistant, 2026-11-24, from the 2 questions and answers below\n");
+    expect(r.json.markdown).toContain("## Questions and answers\n\n### Question 1\n\n> Which passage is the two-minute advice based on?\n\n**Built-in assistant answered:**\n\nThe text says:");
+    expect(r.json.markdown).not.toContain("Source");
+  });
+
+  it("counts as one question of the day, records its usage by itself, and keeps nothing of the document", async () => {
+    const calls: any[] = [];
+    const env = makeEnv({ ...LLM, OUTBOUND: model(calls, () => "## Conclusions\n\nPEARBODY in the model's text.") });
+    const { ann, id } = await annWithItem(env);
+    const before = (await db(env, "SELECT COUNT(*) AS n FROM notes"))[0].n;
+    const r = await write(env, ann.token, id, { turns: [turn("user", "PEARQUESTION?"), turn("assistant", "PEARANSWER.")] });
+    expect(r.status).toBe(200);
+    expect(await db(env, "SELECT kind, model, input_tokens, output_tokens, calls, items, self_reported, claim_id FROM usage_records WHERE user_id = ? AND kind IN ('ask', 'document')", ann.userId)).toEqual([
+      { kind: "document", model: "claude-sonnet-5-5", input_tokens: 120, output_tokens: 40, calls: 1, items: 0, self_reported: 0, claim_id: null },
+    ]);
+    expect(await db(env, "SELECT kind, n FROM daily_caps WHERE user_id = ? AND kind IN ('ask', 'document')", ann.userId)).toEqual([{ kind: "ask", n: 1 }]);
+    // A question after it has one fewer left: the two share the day's count.
+    const asked = await call(env, "POST", `/v1/items/${id}/ask`, { token: ann.token, body: { question: "What is this about?" } });
+    expect(asked.json.left_today).toBe(48);
+    // Not a note, and in no table (rule D6).
+    expect((await db(env, "SELECT COUNT(*) AS n FROM notes"))[0].n).toBe(before);
+    const tables = (await db(env, "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' AND name NOT LIKE 'd1_%'")).map((t) => t.name as string);
+    expect(tables.length).toBeGreaterThan(20);
+    for (const table of tables) {
+      const dump = JSON.stringify(await db(env, `SELECT * FROM "${table}"`));
+      for (const word of ["PEARBODY", "PEARQUESTION", "PEARANSWER"]) expect(dump, `${table} holds ${word}`).not.toContain(word);
+    }
+  });
+
+  it("never writes from another user's item, and sends the model nothing of another user", async () => {
+    const calls: any[] = [];
+    const env = makeEnv({ ...LLM, OUTBOUND: model(calls) });
+    const { ann, id } = await annWithItem(env);
+    const bob = await signIn(env, "bob@example.com");
+    const bobs = await saveText(env, bob.token, "ZEBRAQUARTZ is in Bob's item about green tea.", "ZEBRAQUARTZ title");
+    await call(env, "PATCH", "/v1/settings", { token: bob.token, body: { rules: "ZEBRAQUARTZ rules about green tea" } });
+    await call(env, "POST", "/v1/notes", { token: bob.token, body: { title: "ZEBRAQUARTZ note", body: "ZEBRAQUARTZ green tea two minutes" }, idem: idem() });
+    await runMinute(env);
+    await runMinute(env);
+    const before = calls.length;
+
+    // Bob's item, with Ann's credential: not found, and the model is not asked.
+    expect((await write(env, ann.token, bobs, { turns: TURNS_EN })).status).toBe(404);
+    expect(calls.length).toBe(before);
+    // Ann's own document: nothing of Bob's is in the request or in the file.
+    const r = await write(env, ann.token, id, { turns: TURNS_EN });
+    expect(r.status).toBe(200);
+    expect(JSON.stringify(written(calls)[0].request)).not.toContain("ZEBRAQUARTZ");
+    expect(r.json.markdown).not.toContain("ZEBRAQUARTZ");
+  });
+
+  it("refuses turns that are not a whole conversation", async () => {
+    const calls: any[] = [];
+    const env = makeEnv({ ...LLM, OUTBOUND: model(calls) });
+    const { ann, id } = await annWithItem(env);
+    const bad = [
+      {},
+      { turns: [] },
+      { turns: [turn("user")] },
+      { turns: [turn("assistant"), turn("user")] },
+      { turns: [turn("user"), turn("user")] },
+      { turns: [turn("user"), turn("assistant"), turn("user")] },
+      { turns: [turn("user"), turn("system")] },
+      { turns: [turn("user"), turn("assistant", "   ")] },
+      { turns: [turn("user"), turn("assistant", "a".repeat(8001))] },
+      { turns: Array.from({ length: 42 }, (_, i) => turn(i % 2 ? "assistant" : "user")) },
+      { turns: [turn("user"), turn("assistant")], title: "mine" },
+    ];
+    for (const body of bad) expect((await write(env, ann.token, id, body)).status, JSON.stringify(body).slice(0, 80)).toBe(400);
+    expect(written(calls)).toHaveLength(0);
+    // Forty turns, the most the contract takes, are written from.
+    expect((await write(env, ann.token, id, { turns: Array.from({ length: 40 }, (_, i) => turn(i % 2 ? "assistant" : "user", `t${i}`)) })).status).toBe(200);
+  });
+
+  it("shows the model a long conversation in even shares, and still puts every turn into the file whole", async () => {
+    const calls: any[] = [];
+    const env = makeEnv({ ...LLM, OUTBOUND: model(calls) });
+    const { ann, id } = await annWithItem(env);
+    const long = "b".repeat(7990) + "ENDOFTURN";
+    const turns = Array.from({ length: 20 }, (_, i) => turn(i % 2 ? "assistant" : "user", i === 1 ? long : `t${i}`));
+    const r = await write(env, ann.token, id, { turns });
+    expect(r.status).toBe(200);
+    const sent = inputOf(written(calls)[0]).conversation;
+    expect(sent[1]).toEqual({ who: "assistant", text: "b".repeat(2000), cut: true });
+    expect(sent[2]).toEqual({ who: "owner", text: "t2" });
+    expect(r.json.markdown).toContain(long);
+  });
+
+  it("needs a device that may read", async () => {
+    const calls: any[] = [];
+    const env = makeEnv({ ...LLM, OUTBOUND: model(calls) });
+    const { ann, id } = await annWithItem(env);
+    const saver = await connectDevice(env, ann, "save");
+    expect((await write(env, saver.token, id, { turns: TURNS_EN })).status).toBe(403);
+    expect((await write(env, null, id, { turns: TURNS_EN })).status).toBe(401);
+    const reader = await connectDevice(env, ann, "read");
+    expect((await write(env, reader.token, id, { turns: TURNS_EN })).status).toBe(200);
+    expect(written(calls)).toHaveLength(1);
+  });
+
+  it("stops at the day's limit of questions, says when to come back, and starts again the next day", async () => {
+    const calls: any[] = [];
+    const env = makeEnv({ ...LLM, ASK_PER_USER_PER_DAY: "2", OUTBOUND: model(calls) });
+    const { ann, id } = await annWithItem(env);
+    expect((await call(env, "POST", `/v1/items/${id}/ask`, { token: ann.token, body: { question: "One?" } })).json.left_today).toBe(1);
+    expect((await write(env, ann.token, id, { turns: TURNS_EN })).json.left_today).toBe(0);
+    const over = await write(env, ann.token, id, { turns: TURNS_EN });
+    expect(over.status).toBe(429);
+    expect(Number(over.headers.get("Retry-After"))).toBeGreaterThan(0);
+    expect(written(calls)).toHaveLength(1);
+    advance(DAY);
+    expect((await write(env, ann.token, id, { turns: TURNS_EN })).status).toBe(200);
+  });
+
+  it("says one sentence when the model writes nothing, and does not count it", async () => {
+    const calls: any[] = [];
+    let mode: "down" | "empty" | "fence" = "down";
+    const stub = model(calls, () => (mode === "empty" ? "   " : "```markdown\n```"));
+    const env = makeEnv({
+      ...LLM,
+      OUTBOUND: (url, init) => (mode === "down" && String(init?.body).includes(DOCUMENT_SYSTEM) ? Promise.resolve(new Response("upstream", { status: 502 })) : stub(url, init)),
+    });
+    const ann = await signIn(env, "ann@example.com", "zh");
+    const id = await saveText(env, ann.token, STREAM, "溪流自动监测记录");
+    await runMinute(env);
+    const down = await write(env, ann.token, id, { turns: TURNS_ZH });
+    expect(down.status).toBe(500);
+    expect(down.json.error.message).toBe("The built-in assistant did not write it this time. Try again.");
+    const zh = await call(env, "POST", `/v1/items/${id}/document`, { token: ann.token, body: { turns: TURNS_ZH }, headers: { "accept-language": "zh" } });
+    expect(zh.json.error.message).toBe("内置助手这次没写出来，再试一次。");
+    // Nothing came back, so nothing was spent and nothing is on record.
+    expect(await db(env, "SELECT COUNT(*) AS n FROM usage_records WHERE kind = 'document'")).toEqual([{ n: 0 }]);
+    // An empty text, or an empty fence: the model answered, so what it cost is on record; the day's count does not move.
+    for (const m of ["empty", "fence"] as const) {
+      mode = m;
+      expect((await write(env, ann.token, id, { turns: TURNS_ZH })).status, m).toBe(500);
+    }
+    expect(await db(env, "SELECT COUNT(*) AS n FROM daily_caps WHERE kind = 'ask'")).toEqual([{ n: 0 }]);
+  });
+
+  it("cannot be written without a model, or for an item with nothing to read", async () => {
+    const calls: any[] = [];
+    const env = makeEnv({ OUTBOUND: model(calls) });
+    const ann = await signIn(env);
+    const id = await saveText(env, ann.token, TEA, "Brewing green tea");
+    const none = await write(env, ann.token, id, { turns: TURNS_EN });
+    expect(none.status).toBe(409);
+    expect(none.json.error.message).toBe("There is no built-in assistant to write it right now.");
+
+    const env2 = makeEnv({ ...LLM, OUTBOUND: model(calls) });
+    await db(env2, "UPDATE items SET content_unavailable = 1 WHERE id = ?", id);
+    const unread = await write(env2, ann.token, id, { turns: TURNS_EN });
+    expect(unread.status).toBe(409);
+    expect(unread.json.error.message).toBe("This item has nothing to read, so there is nothing to write from.");
+    expect(written(calls)).toHaveLength(0);
+  });
+
+  it("writes the core's own words in the language of the questions, or the account's when the owner always wants it", async () => {
+    const calls: any[] = [];
+    const env = makeEnv({ ...LLM, OUTBOUND: model(calls) });
+    const { ann, id } = await annWithItem(env);
+    // An English account that asked in Chinese.
+    const zh = await write(env, ann.token, id, { turns: [turn("user", "这段话的依据是哪一句原文？"), turn("assistant", "The text says so.")] });
+    expect(zh.json.markdown).toContain("- 存入：2026-11-24");
+    expect(zh.json.markdown).toContain("## 问答原文");
+    expect(written(calls)[0].request.system).toContain("Write in 简体中文");
+    expect(written(calls)[0].request.system).toContain('"结论", "要点", "依据", "还没弄清的"');
+
+    const calls2: any[] = [];
+    const env2 = makeEnv({ ...LLM, OUTBOUND: model(calls2) });
+    const mine = await signInMine(env2, "cat@example.com", "en");
+    const id2 = await saveText(env2, mine.token, TEA, "Brewing green tea");
+    await runMinute(env2);
+    const en = await write(env2, mine.token, id2, { turns: [turn("user", "这段话的依据是哪一句原文？"), turn("assistant", "原文是这么写的。")] });
+    expect(en.json.markdown).toContain("## Questions and answers");
+    expect(written(calls2)[0].request.system).toContain("Write in English");
+  });
+});
+
+describe("the parts of the file, without a model or a database", () => {
+  it("takes the model's text without a fence around it, without a title of its own, and without a second copy of the core's last section", () => {
+    expect(bodyOf("```markdown\n# A title\n\n## Conclusions\n\nText.\n```", "Questions and answers")).toBe("## Conclusions\n\nText.");
+    expect(bodyOf("# A title\n## Conclusions\nText.\n## Questions and answers\nMade up.", "Questions and answers")).toBe("## Conclusions\nText.\n### Questions and answers\nMade up.");
+    // A first-level heading further down would be a second title: it goes one level down.
+    expect(bodyOf("## 结论\n\n字。\n\n# 另一个标题", "问答原文")).toBe("## 结论\n\n字。\n\n## 另一个标题");
+    expect(bodyOf("   ", "x")).toBe("");
+    expect(bodyOf("a".repeat(30_000), "x")).toHaveLength(20_000);
+  });
+
+  it("keeps a title on one line, and a question inside its quotation", () => {
+    const md = assemble({
+      lang: "en",
+      title: "A title\n## broken over two lines",
+      url: null,
+      savedOn: "2026-11-24",
+      writtenOn: "2026-11-25",
+      assistant: "Built-in assistant",
+      body: "## Conclusions\n\nText.",
+      turns: [turn("user", "First line\n\n## not a heading") as any, turn("assistant", "An answer.") as any],
+    });
+    expect(md.split("\n")[0]).toBe("# A title ## broken over two lines");
+    expect(md).toContain("> First line\n>\n> ## not a heading\n");
+    expect(md).toContain("from the 1 question and its answer below");
+    expect(md.endsWith("An answer.\n")).toBe(true);
+  });
+
+  it("tells the language by the questions, not by the answers", () => {
+    const u = (lang: "zh" | "en", mine = 0) => ({ lang, always_my_language: mine });
+    expect(documentLang(u("en"), [turn("user", "这个结论的依据是什么？") as any, turn("assistant", "English answer here.") as any])).toBe("zh");
+    expect(documentLang(u("zh"), [turn("user", "What does this rest on?") as any, turn("assistant", "中文的回答。") as any])).toBe("en");
+    expect(documentLang(u("zh"), [turn("user", "ok?") as any, turn("assistant", "English answer here.") as any])).toBe("zh");
+    expect(documentLang(u("en", 1), [turn("user", "这个结论的依据是什么？") as any, turn("assistant", "回答。") as any])).toBe("en");
+  });
+});
