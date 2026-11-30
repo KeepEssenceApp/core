@@ -38,6 +38,14 @@ describe("project#4 assistants the user makes, that answer in the product", () =
     for (const table of ["oauth_access", "oauth_refresh", "oauth_codes"]) expect(await db(env, `SELECT COUNT(*) AS n FROM ${table}`)).toEqual([{ n: 0 }]);
     expect((await call(env, "GET", "/v1/devices", { token: ann.token })).json.devices.map((d: any) => d.name)).not.toContain("Skeptic");
 
+    // It does not come for work: the status line does not list it, and an assistant asking for the rules is not told of it.
+    expect((await call(env, "GET", "/v1/status", { token: ann.token })).json.assistants.map((a: any) => a.name)).toEqual(["Built-in assistant"]);
+    const helper = await connectAssistant(env, ann, { name: "Helper", kind: "scheduled", steps: ["analysis"] });
+    const rules = await call(env, "GET", "/v1/assistant/rules?kind=analysis", { token: helper.access });
+    expect(rules.status).toBe(200);
+    expect(rules.json.assistants.map((a: any) => a.name).sort()).toEqual(["Built-in assistant", "Helper"]);
+    expect((await call(env, "DELETE", `/v1/assistants/${helper.assistantId}`, { token: ann.token })).status).toBe(204);
+
     // Only a manage device makes, changes or removes one; a read device sees them.
     const reader = await connectDevice(env, ann, "read");
     expect((await make(env, reader.token, "Other", "x")).status).toBe(403);
