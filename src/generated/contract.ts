@@ -39,7 +39,9 @@ export const CONTRACT: Contract = {
     "ask_per_user_per_day": 50,
     "ask_question_max_chars": 2000,
     "ask_history_max_messages": 20,
-    "ask_history_message_max_chars": 8000
+    "ask_history_message_max_chars": 8000,
+    "made_assistants_max": 10,
+    "assistant_instructions_max_chars": 4000
   },
   "sharedRules": {
     "secret_like": {
@@ -1085,6 +1087,10 @@ export const CONTRACT: Contract = {
             "maxLength": 2000,
             "description": "What the user asks now."
           },
+          "assistant": {
+            "type": "string",
+            "description": "Whom to ask: the id of the worker assistant, or of an assistant the user made (`createAssistant`), which is then given the user's `instructions` for it. Absent: the worker assistant. 404 when it is not one of the user's assistants that answer in the product."
+          },
           "history": {
             "type": "array",
             "maxItems": 20,
@@ -1809,6 +1815,39 @@ export const CONTRACT: Contract = {
       "body": null
     },
     {
+      "operationId": "createAssistant",
+      "method": "POST",
+      "path": "/v1/assistants",
+      "auth": "device",
+      "tier": "manage",
+      "tool": null,
+      "readOnly": false,
+      "idempotent": false,
+      "params": [],
+      "bodyType": "application/json",
+      "bodyRequired": true,
+      "body": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "instructions"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 40
+          },
+          "instructions": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4000
+          }
+        }
+      }
+    },
+    {
       "operationId": "updateAssistant",
       "method": "PATCH",
       "path": "/v1/assistants/{id}",
@@ -1849,6 +1888,12 @@ export const CONTRACT: Contract = {
                 "deep_dive"
               ]
             }
+          },
+          "instructions": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4000,
+            "description": "Only for an assistant the user made; 409 for any other."
           }
         }
       }

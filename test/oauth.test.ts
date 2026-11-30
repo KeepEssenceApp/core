@@ -264,9 +264,16 @@ describe("K19 connecting an assistant", () => {
   it("K19 oauth: there is no fixed-credential path", async () => {
     const env = makeEnv();
     const ann = await signIn(env);
-    // The contract has no operation that creates an assistant or hands out a credential outside the flow.
-    expect(CONTRACT.operations.some((o) => o.method === "POST" && o.path === "/v1/assistants")).toBe(false);
-    expect((await call(env, "POST", "/v1/assistants", { token: ann.token, body: { name: "Keyed" } })).status).toBe(405);
+    // No operation hands out a credential outside the flow. The one operation that makes an assistant (createAssistant,
+    // project#4) makes one that answers in the product: it needs the user's instructions, connects nothing and returns no credential.
+    expect(CONTRACT.operations.filter((o) => o.method === "POST" && o.path.startsWith("/v1/assistants")).map((o) => o.operationId)).toEqual(["createAssistant"]);
+    expect((await call(env, "POST", "/v1/assistants", { token: ann.token, body: { name: "Keyed" } })).status).toBe(400);
+    const made = await call(env, "POST", "/v1/assistants", { token: ann.token, body: { name: "Keyed", instructions: "Be brief." } });
+    expect(made.status).toBe(201);
+    expect(Object.keys(made.json).sort()).toEqual(["built_in", "connected_at", "id", "instructions", "kind", "last_seen_at", "name", "runs_at", "steps"]);
+    for (const table of ["oauth_access", "oauth_refresh", "oauth_codes"]) expect(await db(env, `SELECT COUNT(*) AS n FROM ${table}`)).toEqual([{ n: 0 }]);
+    // Its id is not a credential either.
+    expect((await call(env, "GET", "/v1/assistant/work", { token: made.json.id })).status).toBe(401);
     // A device credential, the admin secret or an invented value do not work as an assistant credential.
     for (const token of [ann.token, "test-admin-secret", "sk-fixed-key", ""]) {
       expect((await call(env, "GET", "/v1/assistant/work", { token })).status).toBe(401);

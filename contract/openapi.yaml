@@ -86,6 +86,8 @@ x-limits:
   ask_question_max_chars: 2000
   ask_history_max_messages: 20
   ask_history_message_max_chars: 8000
+  made_assistants_max: 10
+  assistant_instructions_max_chars: 4000
 
 # One copy of the rules every client shares (served by GET /v1/meta).
 x-shared-rules:
@@ -656,7 +658,9 @@ paths:
         deep-read report when there is one) and what this same user wrote or kept: their rules, their
         preference note when there is one, and their notes that bear on the item or the question. It is
         given nothing of any other user, and nothing more than the contract lets a deep-dive assistant
-        fetch. With no rules, no preference note and no notes it answers from the item alone.
+        fetch. With no rules, no preference note and no notes it answers from the item alone. With
+        `assistant` the one who answers is an assistant the user made (`createAssistant`): the same reading
+        and the same model, with the user's instructions for it added.
 
 
         The core keeps no conversation: the client sends the earlier turns in `history` and may drop the
@@ -1174,6 +1178,34 @@ paths:
                 properties:
                   assistants: { type: array, items: { $ref: "#/components/schemas/Assistant" } }
                   connect_url: { type: string, format: uri, description: The address to enter in an assistant. The same for everyone; not a credential. }
+    post:
+      tags: [settings]
+      operationId: createAssistant
+      summary: Make an assistant of the user's own that answers in the product, with the model the core has.
+      description: >-
+        Not a connection: nothing outside the core is involved, the assistant holds no credential and gets no
+        work to fetch. It has a name and the user's `instructions` (what the user asks of the model), has no
+        steps, and can only be asked about an item (`askAboutItem` with `assistant`). At most
+        `made_assistants_max` an account.
+      x-tier: manage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, instructions]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 40 }
+                instructions: { type: string, minLength: 1, maxLength: 4000 }
+      responses:
+        "201":
+          description: Made
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Assistant" }
+        "409": { $ref: "#/components/responses/Error" }
 
   /v1/assistants/{id}:
     parameters:
@@ -1181,7 +1213,7 @@ paths:
     patch:
       tags: [settings]
       operationId: updateAssistant
-      summary: Rename an assistant or change which steps it may do.
+      summary: Rename an assistant, change which steps it may do, or change the instructions of one the user made.
       x-tier: manage
       requestBody:
         required: true
@@ -1192,6 +1224,7 @@ paths:
               properties:
                 name: { type: string, minLength: 1, maxLength: 40 }
                 steps: { type: array, items: { $ref: "#/components/schemas/Step" } }
+                instructions: { type: string, minLength: 1, maxLength: 4000, description: "Only for an assistant the user made; 409 for any other." }
       responses:
         "200":
           description: Updated
@@ -1202,7 +1235,7 @@ paths:
     delete:
       tags: [settings]
       operationId: revokeAssistant
-      summary: Disconnect an assistant. Its claims are released at once.
+      summary: Disconnect an assistant (its claims are released at once), or remove one the user made (notes kept from its answers stay).
       x-tier: manage
       responses:
         "204": { description: Revoked }
@@ -1948,6 +1981,7 @@ components:
       required: [question]
       properties:
         question: { type: string, minLength: 1, maxLength: 2000, description: What the user asks now. }
+        assistant: { type: string, description: "Whom to ask: the id of the worker assistant, or of an assistant the user made (`createAssistant`), which is then given the user's `instructions` for it. Absent: the worker assistant. 404 when it is not one of the user's assistants that answer in the product." }
         history:
           type: array
           maxItems: 20
@@ -2156,6 +2190,7 @@ components:
         connected_at: { type: [string, "null"], format: date-time }
         last_seen_at: { type: [string, "null"], format: date-time }
         runs_at: { type: [string, "null"], description: Where the content is sent. }
+        instructions: { type: [string, "null"], description: "What the user asks of an assistant they made in the product (`createAssistant`): given to the model with every question. Null or absent for every other assistant - that is how a made assistant is told apart." }
 
     Settings:
       type: object

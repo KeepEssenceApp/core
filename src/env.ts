@@ -93,6 +93,8 @@ export const LIMITS = CONTRACT.limits as {
   ask_question_max_chars: number;
   ask_history_max_messages: number;
   ask_history_message_max_chars: number;
+  made_assistants_max: number;
+  assistant_instructions_max_chars: number;
 };
 
 export function num(value: string | undefined, fallback: number): number {

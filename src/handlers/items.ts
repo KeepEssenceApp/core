@@ -4,7 +4,7 @@ import { LIMITS, num, type Env } from "../env";
 import { err } from "../errors";
 import { NO_CONTENT, ok, type Cx, type Handler, type ItemRow, type Result } from "../types";
 import { decodeCursor, encodeCursor, firstSentence, iso, newId, parseJson, sha256Hex, truncate } from "../util";
-import { listAssistants } from "../services/accounts";
+import { answererOf, listAssistants, madeOf } from "../services/accounts";
 import { assetText, deleteIfUnreferenced, isTextType, refStatement, type AssetRow } from "../services/assets";
 import { keepHandledLines } from "../services/digests";
 import { cancelJob } from "../services/fetchers";
@@ -219,8 +219,12 @@ async function detail(cx: Cx, id: string) {
 }
 
 /** The user asks the built-in assistant about this item and waits for the answer. Nothing of the conversation is kept. */
-export const askAboutItem: Handler = async (cx) =>
-  ok(await ask(cx.env, cx.user!, cx.device!, cx.path.id, cx.body.question, (cx.body.history ?? []) as Turn[], cx.origin));
+export const askAboutItem: Handler = async (cx) => {
+  // Whom to ask: the built-in assistant, or an assistant the user made (named by its id).
+  const assistant = cx.body.assistant ? await answererOf(cx.env, cx.user!.id, cx.body.assistant) : null;
+  if (cx.body.assistant && !assistant) throw err("not_found");
+  return ok(await ask(cx.env, cx.user!, cx.device!, cx.path.id, cx.body.question, (cx.body.history ?? []) as Turn[], cx.origin, { made: assistant ? madeOf(assistant) : undefined }));
+};
 
 export const getItem: Handler = async (cx) => {
   const view = await detail(cx, cx.path.id);
