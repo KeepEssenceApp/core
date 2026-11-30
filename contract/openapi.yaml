@@ -9,8 +9,8 @@ info:
     - Every path is under `/v1` except the authorization server (`/oauth/*`, `/.well-known/*`),
       the assistant endpoint (`/mcp`) and the public calendar image (`/c/*`).
     - Lists use a cursor: pass `cursor` from the previous page; `limit` defaults to 20, maximum 100.
-    - No call waits for a model, except `askAboutItem`: there the user has asked a question and
-      waits for the answer.
+    - No call waits for a model, except `askAboutItem` and `writeItemDocument`: there the user has
+      asked for an answer, or for a document of the conversation, and waits for it.
     - Saving and submitting require an `Idempotency-Key` header. The same key within 7 days
       returns the first response.
     - Errors are `{ "error": { "code", "message" } }`. `code` is one of `x-error-codes`.
