@@ -651,7 +651,7 @@ paths:
       operationId: askAboutItem
       summary: Ask the worker assistant the core runs a question about one item, and wait for its answer.
       description: >-
-        One turn of a deep dive held inside the product: the user reads an item and asks about it. The
+        The stateless compatibility endpoint: the user reads an item and asks about it. The
         assistant is given the item (its text, what was recognized from its video, its analysis and its
         deep-read report when there is one) and what this same user wrote or kept: their rules, their
         preference note when there is one, and their notes that bear on the item or the question. It is
@@ -659,7 +659,7 @@ paths:
         fetch. With no rules, no preference note and no notes it answers from the item alone.
 
 
-        The core keeps no conversation: the client sends the earlier turns in `history` and may drop the
+        This endpoint keeps no conversation: the client sends the earlier turns in `history` and may drop the
         oldest ones. Only the count of questions (`ask_per_user_per_day` a day per account) and the usage
         numbers are recorded. Nothing is saved as a note unless the user saves one (`pasteNote`).
 
@@ -684,6 +684,77 @@ paths:
         "409": { $ref: "#/components/responses/Error" }
         "429": { $ref: "#/components/responses/Error" }
         "500": { $ref: "#/components/responses/Error" }
+
+  /v1/items/{id}/thread:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [read]
+      operationId: getItemThread
+      summary: Read the signed-in owner's saved conversation for one item.
+      x-tier: read
+      responses:
+        "200":
+          description: Conversation in chronological order, or the reason sending is unavailable.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ItemThread" }
+        "404": { $ref: "#/components/responses/Error" }
+    post:
+      tags: [read]
+      operationId: sendItemThreadQuestion
+      summary: Record a question and start the built-in assistant's answer.
+      description: The client generates a stable turn_id for retries of a request. after is the current last turn_id or null for a new conversation. Poll the thread for the answer. The model receives this item's available source and analysis and the recent successful turns from this thread.
+      x-tier: read
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [turn_id, after, question]
+              properties:
+                turn_id: { $ref: "#/components/schemas/ThreadTurnId" }
+                after: { type: [string, "null"], maxLength: 64 }
+                question: { type: string, minLength: 1, maxLength: 2000 }
+      responses:
+        "200":
+          description: Current conversation, including the accepted turn.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ItemThread" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+
+  /v1/items/{id}/thread/{turn_id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: turn_id, in: path, required: true, schema: { $ref: "#/components/schemas/ThreadTurnId" } }
+    post:
+      tags: [read]
+      operationId: updateItemThreadTurn
+      summary: Retry a failed or stopped last question, stop its current attempt, or keep a completed answer as a note.
+      x-tier: read
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [action, attempt]
+              properties:
+                action: { type: string, enum: [retry, stop, keep] }
+                attempt: { type: integer, minimum: 1 }
+      responses:
+        "200":
+          description: Current conversation. A repeated or superseded action leaves its state alone.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ItemThread" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
 
   /v1/digests:
     get:
@@ -1940,6 +2011,7 @@ components:
             expires_at: { type: [string, "null"], format: date-time, description: When the item will be deleted. Null when pinned. }
             retention_set_by: { type: string, enum: [user, triage, default], description: "Who decided how long the item is kept: the user, the sorting step, or nobody yet." }
             assistant_set_by: { type: string, enum: [user, triage, default], description: "Who decided which assistant analyses the item." }
+            can_chat: { type: boolean, description: "Whether this Core supports the item thread and the item has a usable analysis. The thread says if the default assistant is temporarily unavailable." }
             can_ask: { type: boolean, description: "Whether `askAboutItem` can answer about this item now: it has something to read, and the core has a worker assistant with a model to ask. Absent on an older core: treat as false." }
 
     Ask:
@@ -1990,6 +2062,40 @@ components:
                   id: { type: string }
                   title: { type: string }
         left_today: { type: integer, minimum: 0, description: How many more questions this account may ask today. }
+
+    ThreadTurnId:
+      type: string
+      minLength: 16
+      maxLength: 64
+      pattern: '^[A-Za-z0-9_-]+$'
+
+    ItemThread:
+      type: object
+      required: [title, site, url, unavailable, original_available, turns]
+      properties:
+        title: { type: string }
+        site: { type: [string, "null"] }
+        url: { type: [string, "null"] }
+        unavailable:
+          type: [string, "null"]
+          enum: [analysis, assistant, null]
+        original_available: { type: boolean, description: Whether the saved source can be read alongside the analysis. }
+        turns:
+          type: array
+          items:
+            type: object
+            required: [id, question, attempt, status, answer, failure, note_id]
+            properties:
+              id: { $ref: "#/components/schemas/ThreadTurnId" }
+              question: { type: string }
+              attempt: { type: integer, minimum: 1 }
+              status: { type: string, enum: [pending, answered, failed, stopped] }
+              answer:
+                oneOf:
+                  - { $ref: "#/components/schemas/AskAnswer" }
+                  - { type: "null" }
+              failure: { type: [string, "null"] }
+              note_id: { type: [string, "null"] }
 
     Digest:
       type: object

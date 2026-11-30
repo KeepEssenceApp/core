@@ -26,6 +26,7 @@ const CONTENTS: Record<Lang, { included: string[]; not_included: string[]; files
       "Every daily digest.",
       "Every note, with its sources and the item or daily digest it came from.",
       "Every item that still exists, with its text (and, for a video, the recognized text), its analysis and its tags.",
+      "The built-in assistant conversations for your items.",
       "A list of your files: name, type and size.",
     ],
     not_included: [
@@ -41,6 +42,7 @@ const CONTENTS: Record<Lang, { included: string[]; not_included: string[]; files
       "每一份每日摘要。",
       "每一篇笔记，连同它的出处和它来自的条目或每日摘要。",
       "每一条还在的条目，连同原文（有视频的，还有识别出来的文字）、解读和标签。",
+      "条目的内置助手会话。",
       "你的文件清单：名称、类型和大小。",
     ],
     not_included: ["已经删除的条目，不论是你删的还是到期删的。", "文件本身的内容（图片、PDF 和其他附件）。", "设备、助手的凭据和用量数字。"],
@@ -143,6 +145,18 @@ async function* exportParts(cx: Cx): AsyncGenerator<string> {
       .all<NoteRow>();
     const last = rows.results[rows.results.length - 1];
     return { out: rows.results.map(noteView), next: rows.results.length === PAGE ? { at: last.created_at, id: last.id } : null };
+  });
+
+  yield* list<number>("item_thread_turns", async (after) => {
+    const rows = (await env.DB.prepare(
+      `SELECT t.seq, t.item_id, t.id, t.question, t.status, t.answer, t.note_id
+       FROM item_thread_turns t JOIN items i ON i.id = t.item_id AND i.user_id = t.user_id
+       WHERE t.user_id = ? AND i.archived_at IS NULL AND t.seq > ? ORDER BY t.seq LIMIT ?`,
+    ).bind(user.id, after ?? 0, PAGE).all<{ seq: number; item_id: string; id: string; question: string; status: string; answer: string | null; note_id: string | null }>()).results;
+    return {
+      out: rows.map(({ seq: _seq, answer, ...turn }) => ({ ...turn, answer: answer ? JSON.parse(answer) : null })),
+      next: rows.length === PAGE ? rows[rows.length - 1].seq : null,
+    };
   });
 
   // The title of the item a file was saved as is the only name the file has.

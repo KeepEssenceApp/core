@@ -14,6 +14,7 @@ import * as items from "./handlers/items";
 import * as oauth from "./handlers/oauth";
 import * as reading from "./handlers/reading";
 import * as settings from "./handlers/settings";
+import * as thread from "./handlers/thread";
 import { ADMIN_ROUTES, runAdmin } from "./handlers/admin";
 import { getMeta, requestLoginCode, signIn } from "./handlers/signin";
 import { handleMcp } from "./mcp";
@@ -43,6 +44,7 @@ export const HANDLERS: Record<string, Handler> = {
   searchItems: items.searchItems,
   getItem: items.getItem,
   askAboutItem: items.askAboutItem,
+  ...thread,
   updateItem: items.updateItem,
   deleteItem: items.deleteItem,
   pinItem: items.pinItem,

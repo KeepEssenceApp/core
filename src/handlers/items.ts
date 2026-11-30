@@ -198,8 +198,9 @@ async function detail(cx: Cx, id: string) {
     const by = (tags.results as { kind: string; set_by: string }[]).find((t) => t.kind === kind)?.set_by;
     return by === "user" ? "user" : by === "triage" ? "triage" : "default";
   };
+  const view = itemView(item, n, cx.lang, cx.user!.timezone);
   return {
-    ...itemView(item, n, cx.lang, cx.user!.timezone),
+    ...view,
     retention_set_by: item.pinned ? "user" : setBy("expiry"),
     assistant_set_by: setBy("assistant"),
     body: item.body,
@@ -213,6 +214,7 @@ async function detail(cx: Cx, id: string) {
     expiry_days: item.pinned ? null : item.expiry_days,
     expires_at: iso(endsAt(item)),
     // Whether the built-in assistant can be asked about it now: something to read, a model, and the assistant itself.
+    can_chat: !!view.analysis && !view.analysis.unavailable && !!view.analysis.summary.trim(),
     can_ask: canAsk(cx.env, item, assistants.some((a) => a.built_in === "worker" && a.revoked_at === null), cx.origin),
   };
 }
@@ -340,6 +342,7 @@ export const deleteItem: Handler = async (cx) => {
       cx.env.DB.prepare("UPDATE items SET archived_at = ?, queue_holds = 0, claim_id = NULL, claim_expires_at = NULL WHERE id = ? AND user_id = ?").bind(now(), item.id, cx.user!.id),
       cx.env.DB.prepare("DELETE FROM deep_read_queue WHERE user_id = ? AND item_id = ?").bind(cx.user!.id, item.id),
       cx.env.DB.prepare("DELETE FROM deep_dive_requests WHERE user_id = ? AND item_id = ?").bind(cx.user!.id, item.id),
+      cx.env.DB.prepare("DELETE FROM item_thread_turns WHERE user_id = ? AND item_id = ?").bind(cx.user!.id, item.id),
     ]);
   }
   return NO_CONTENT;
