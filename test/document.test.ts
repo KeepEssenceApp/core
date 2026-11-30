@@ -305,8 +305,20 @@ describe("K30 a document from a conversation about an item", () => {
     for (let n = 1; n <= 21; n++) {
       expect((await send(env, ann.token, id, { turn_id: tid(n), after: n === 1 ? null : tid(n - 1), question: `ROUND${String(n).padStart(2, "0")} asked` })).status, `round ${n}`).toBe(200);
     }
+    // The core asks its database for the latest twenty rounds only (the contract's forty messages, halved), not for all of them.
+    const limits: unknown[] = [];
+    const prepare = env.DB.prepare.bind(env.DB);
+    env.DB.prepare = ((sql: string) => {
+      const statement = prepare(sql);
+      if (!sql.includes("FROM item_thread_turns") || !sql.includes("LIMIT ?")) return statement;
+      const bind = statement.bind.bind(statement);
+      statement.bind = ((...values: unknown[]) => (limits.push(values.at(-1)), bind(...values))) as typeof statement.bind;
+      return statement;
+    }) as typeof env.DB.prepare;
     const r = await write(env, ann.token, id, {});
+    env.DB.prepare = prepare;
     expect(r.status).toBe(200);
+    expect(limits).toEqual([20]);
     const asked = [...r.json.markdown.matchAll(/^> (ROUND\d\d) asked$/gm)].map((m) => m[1]);
     expect(asked).toHaveLength(20);
     // Twenty-one rounds are kept: the earliest one is left out, the other twenty are there in order.
