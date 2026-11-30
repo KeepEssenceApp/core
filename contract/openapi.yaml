@@ -2362,6 +2362,22 @@ components:
           type: array
           description: Oldest first.
           items: { $ref: "#/components/schemas/Note" }
+        item_thread_turns:
+          type: array
+          description: The signed-in owner's conversation turns, linked to items that still exist.
+          items:
+            type: object
+            required: [item_id, id, question, status, answer, note_id]
+            properties:
+              item_id: { type: string }
+              id: { $ref: "#/components/schemas/ThreadTurnId" }
+              question: { type: string }
+              status: { type: string, enum: [pending, answered, failed, stopped] }
+              answer:
+                oneOf:
+                  - { $ref: "#/components/schemas/AskAnswer" }
+                  - { type: "null" }
+              note_id: { type: [string, "null"] }
         items:
           type: array
           description: "The items that still exist, oldest first."

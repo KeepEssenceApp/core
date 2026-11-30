@@ -356,6 +356,12 @@ export async function fillEmptyTables(env: any, tables: string[], userId: string
   const filled: string[] = [];
   for (const table of tables) {
     if ((await db(env, `SELECT COUNT(*) AS n FROM "${table}" WHERE user_id = ?`, userId))[0].n > 0) continue;
+    if (table === "item_thread_turns") {
+      await db(env, `INSERT INTO item_thread_turns (user_id, item_id, id, question, status, deadline)
+        SELECT user_id, id, 'fill-thread-turn', 'A synthetic question', 'stopped', 1 FROM items WHERE user_id = ? LIMIT 1`, userId);
+      filled.push(table);
+      continue;
+    }
     const columns = await db(env, `PRAGMA table_info("${table}")`);
     const values = columns.map((c: any) => (c.name === "user_id" ? userId : /INT/i.test(c.type) ? 1 : `fill-${userId}-${table}-${c.name}`));
     await db(env, `INSERT INTO "${table}" (${columns.map((c: any) => `"${c.name}"`).join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`, ...values);

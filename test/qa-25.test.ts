@@ -49,7 +49,8 @@ describe("QA #25 export", () => {
     expect(r.headers.get("content-disposition")).toBe('attachment; filename="export-2026-11-24.json"');
     expect(r.headers.get("cache-control")).toBe("no-store");
     const doc = r.json;
-    expect(Object.keys(doc)).toEqual(["version", "exported_at", "contents", "account", "settings", "digests", "notes", "items", "files"]);
+    expect(Object.keys(doc)).toEqual(["version", "exported_at", "contents", "account", "settings", "digests", "notes", "item_thread_turns", "items", "files"]);
+    expect(doc.item_thread_turns).toEqual([]);
     expect(doc.version).toBe(1);
     expect(doc.account).toEqual({ id: ann.userId, email: "ann@example.com", created_at: "2026-11-24T04:00:00.000Z" });
 
