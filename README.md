@@ -167,6 +167,8 @@ npm run typecheck   # 类型检查
 | `ANALYSIS_BATCH`、`ANALYSIS_USERS_PER_RUN` | 3、1 | 工作助手每分钟每个用户解读几条、一次照顾几个用户 |
 | `ANALYSIS_BUDGET_MS` | 40000 | 解读一条用到的所有模型请求合在一起最多多久（第一次最多 25 秒，再问一次拿剩下的；请求最多 3 个） |
 | `ANALYSIS_PER_USER_PER_DAY`、`DIGEST_PER_USER_PER_DAY` | 200、1 | 工作助手每个用户每天的上限 |
+| `ASK_PER_USER_PER_DAY`、`ASK_RATE_PER_MINUTE` | 50、10 | 问内置助手（`POST /v1/items/{id}/ask`）：每个账户每天几问、每台设备每分钟几问 |
+| `ASK_TIMEOUT_MS`、`ASK_CONTENT_CHARS` | 45000、60000 | 一问最多等模型多久；一问最多给模型看这一条的多少字 |
 | `BODY_MAX_CHARS` | 100000 | 抓来的网页正文最多存多少字 |
 | `SAVE_RATE_PER_MINUTE` | 120 | 每台设备每分钟最多存入几次 |
 | `PUBLIC_RATE_PER_10_MIN` | 30 | 不用登录的接口，每个来源地址每 10 分钟最多几次 |
