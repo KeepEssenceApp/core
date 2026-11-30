@@ -77,6 +77,8 @@ export interface DigestEntry {
   item_id: string;
   title: string;
   verdict: string | null;
+  /** On a "worth" line whose item went away after the user had dealt with it: the mark it had then, null for a place in the queue. */
+  handled?: { signal: string | null };
 }
 
 export interface DigestRow {
@@ -101,4 +103,29 @@ export function digestParts(row: DigestRow) {
     worth: parseJson<{ item_id: string; line: string }[]>(row.worth, []),
     entries: parseJson<DigestEntry[]>(row.entries, []),
   };
+}
+
+/**
+ * Items are about to go: deleted, or archived at the end of their term. A "worth" line whose item
+ * the user had marked or queued by then has been dealt with for good, but the row and its place in
+ * the queue will not be there to say so. So the digest writes it on its own entry, with the mark.
+ * `leaving` is a condition on `items i` with numbered parameters. It runs first in the batch that
+ * removes or archives the items, so that it reads them as they are at that moment.
+ */
+export function keepHandledLines(env: Env, leaving: string, ...binds: unknown[]): D1PreparedStatement {
+  const handled = `(${leaving}) AND (i.signal IS NOT NULL OR EXISTS (SELECT 1 FROM deep_read_queue q WHERE q.item_id = i.id AND q.user_id = i.user_id))`;
+  const id = "json_extract(e.value, '$.item_id')";
+  return env.DB.prepare(
+    // The entries are written back in their order. A digest whose stored JSON cannot be read is left alone, as when it is read.
+    `UPDATE digests SET entries = (
+       SELECT json_group_array(json(entry)) FROM (
+         SELECT CASE
+             WHEN EXISTS (SELECT 1 FROM json_each(digests.worth) w WHERE json_extract(w.value, '$.item_id') = ${id})
+              AND EXISTS (SELECT 1 FROM items i WHERE i.id = ${id} AND i.user_id = digests.user_id AND ${handled})
+             THEN json_set(e.value, '$.handled', json_object('signal', (SELECT i.signal FROM items i WHERE i.id = ${id} AND i.user_id = digests.user_id)))
+             ELSE e.value
+           END AS entry
+         FROM json_each(digests.entries) e ORDER BY e.key))
+     WHERE (user_id, day) IN (SELECT i.user_id, i.digest_day FROM items i WHERE ${handled}) AND json_valid(entries) AND json_valid(worth)`,
+  ).bind(...binds);
 }
