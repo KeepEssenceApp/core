@@ -1,4 +1,4 @@
-// K28: the conversation about one item becomes one document to download (writeItemDocument). The model is a stand-in;
+// K30: the conversation about one item becomes one document to download (writeItemDocument). The model is a stand-in;
 // every text is made up. test/fixtures/document-zh.md is the file a user would get, kept here so that it can be opened.
 import { describe, expect, it } from "vitest";
 import { advance, DAY } from "../src/clock";
@@ -83,7 +83,7 @@ const BODY_ZH = [
   "- 下一轮复测用什么办法：原文没有写。",
 ].join("\n");
 
-describe("K28 a document from a conversation about an item", () => {
+describe("K30 a document from a conversation about an item", () => {
   it("is one whole file: the item's title, source and dates, the model's text, then the questions and answers word for word", async () => {
     const calls: any[] = [];
     const env = makeEnv({ ...LLM, OUTBOUND: model(calls, () => BODY_ZH) });
