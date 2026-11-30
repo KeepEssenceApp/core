@@ -1315,8 +1315,8 @@ paths:
       description: >-
         Not a connection: nothing outside the core is involved, the assistant holds no credential and gets no
         work to fetch. It has a name and the user's `instructions` (what the user asks of the model), has no
-        steps, and can only be asked about an item (`sendItemThreadQuestion`). At most `made_assistants_max`
-        an account.
+        steps, and can only be asked about an item (`sendItemThreadQuestion`, or `askAboutItem` with
+        `assistant`). At most `made_assistants_max` an account.
       x-tier: manage
       requestBody:
         required: true
