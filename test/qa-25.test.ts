@@ -103,8 +103,9 @@ describe("QA #25 export", () => {
     // The same view of an item as GET /v1/items/{id} gives, plus its file. `can_ask` is not in the download: it says
     // what can be done with the item at this moment, and is no part of the item.
     const { file, ...asExported } = tea;
-    const { can_ask, ...asRead } = (await call(env, "GET", `/v1/items/${tea.id}`, { token: ann.token })).json;
+    const { can_ask, can_chat, ...asRead } = (await call(env, "GET", `/v1/items/${tea.id}`, { token: ann.token })).json;
     expect(typeof can_ask).toBe("boolean");
+    expect(can_chat).toBe(true);
     expect(asExported).toEqual(asRead);
 
     // Files: named, typed, sized; never their bytes; and the document says how to get them.
