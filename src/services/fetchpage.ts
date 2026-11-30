@@ -57,6 +57,22 @@ async function extract(response: Response, maxChars: number, abort: AbortControl
   let site = "";
   let description = "";
   let noscript = "";
+  const decode = (s: string) =>
+    s
+      .replace(/&amp;/g, "&")
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&quot;/g, '"')
+      .replace(/&#0?39;|&apos;/g, "'")
+      .replace(/&nbsp;/g, " ");
+  // The words of a title or a heading: entities read, white space as single spaces, none at either end. What has
+  // nothing in it (content="   ", &nbsp;, only characters that show nothing: a zero-width space, a byte-order mark)
+  // comes out "", and that is asked BEFORE one is chosen over another: chosen as it was written, a blank og:title
+  // won over a <title> with words in it and then came out empty (core#35).
+  const wordsOf = (s: string) => {
+    const w = decode(s).replace(/\s+/g, " ").trim();
+    return /[^\s\p{Cc}\p{Cf}]/u.test(w) ? w : "";
+  };
   let skip = 0;
   let total = 0;
   const parts: string[] = [];
@@ -101,7 +117,7 @@ async function extract(response: Response, maxChars: number, abort: AbortControl
         try {
           el.onEndTag(() => {
             open = false;
-            words = held.replace(/\s+/g, " ").trim();
+            words = wordsOf(held);
           });
         } catch {
           // An element with no end tag (<img class="h1">, <br class="h1">) holds no words, and asking for its end
@@ -141,7 +157,8 @@ async function extract(response: Response, maxChars: number, abort: AbortControl
       element(el) {
         const key = el.getAttribute("property") ?? el.getAttribute("name");
         const content = el.getAttribute("content") ?? "";
-        if (key === "og:title" && !ogTitle) ogTitle = content;
+        // The first og:title with words in it: a blank one before it is no og:title.
+        if (key === "og:title" && !wordsOf(ogTitle)) ogTitle = content;
         if (key === "og:site_name" && !site) site = content;
         if ((key === "og:description" || key === "description") && !description) description = content;
       },
@@ -169,17 +186,9 @@ async function extract(response: Response, maxChars: number, abort: AbortControl
     }
   }
   flush();
-  const decode = (s: string) =>
-    s
-      .replace(/&amp;/g, "&")
-      .replace(/&lt;/g, "<")
-      .replace(/&gt;/g, ">")
-      .replace(/&quot;/g, '"')
-      .replace(/&#0?39;|&apos;/g, "'")
-      .replace(/&nbsp;/g, " ");
   return {
-    title: decode((ogTitle || title).replace(/\s+/g, " ").trim()),
-    heading: decode(h1.words() || classH1.words()).replace(/\s+/g, " ").trim(),
+    title: wordsOf(ogTitle) || wordsOf(title),
+    heading: h1.words() || classH1.words(),
     site: decode(site.trim()),
     text: truncate(decode(parts.join("\n")), maxChars),
     description: decode(description.replace(/\s+/g, " ").trim()),

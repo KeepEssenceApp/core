@@ -285,3 +285,128 @@ describe("core#33: whatever had a title keeps it", () => {
     expect((await read(env, ann, "https://docs.example.org/fuller", { text })).title).toBe("Brewing tea at home");
   });
 });
+
+// QA's return on dec979c8 (core#35, 7289602436). The reader chose between the raw strings (`ogTitle || title`) and
+// only then took the white space off. An og:title of three spaces is a string, so it won over a <title> with words in
+// it, came out empty, and the page counted as one with no title: its first <h1> became the title (before core#33 it
+// was the first sentence; either way the <title> was lost). Blank is empty before anything is chosen.
+describe("core#33: a title with nothing in it is no title, and hides none", () => {
+  const TITLE = "How to brew tea | The Tea Blog";
+  const HEADINGS = `<h1>A heading that is not the title</h1><span class="h1">Nor is this one</span>${PARAGRAPHS}`;
+  const og = (content: string) => `<meta property="og:title" content="${content}">`;
+
+  it("QA's page: an og:title of three spaces beside a <title>, in either order: the <title>, not the heading", async () => {
+    await titles(
+      {
+        // The control /og-and-title above, its og:title made of three spaces.
+        "/og-and-title": () => doc(`<title>${TITLE}</title>${og("   ")}`, HEADINGS),
+        "/og-then-title": () => doc(`${og("   ")}<title>${TITLE}</title>`, HEADINGS),
+      },
+      { "/og-and-title": TITLE, "/og-then-title": TITLE },
+    );
+  });
+
+  it("the other ways an og:title has nothing in it (a tab and a line break, &nbsp;, the character itself, a zero-width space, no content): the <title>", async () => {
+    await titles(
+      {
+        "/tab-newline": () => doc(`<title>${TITLE}</title>${og("\t\n ")}`, HEADINGS),
+        "/nbsp": () => doc(`<title>${TITLE}</title>${og("&nbsp;")}`, HEADINGS),
+        "/nbsp-spaces": () => doc(`<title>${TITLE}</title>${og(" &nbsp; &nbsp; ")}`, HEADINGS),
+        "/nbsp-char": () => doc(`<title>${TITLE}</title>${og("\u00a0 \u00a0")}`, HEADINGS),
+        "/zero-width": () => doc(`<title>${TITLE}</title>${og("\u200b")}`, HEADINGS),
+        "/zero-width-mixed": () => doc(`<title>${TITLE}</title>${og(" \u200b&nbsp;\ufeff\u2060 ")}`, HEADINGS),
+        "/empty": () => doc(`<title>${TITLE}</title>${og("")}`, HEADINGS),
+        "/no-content": () => doc(`<title>${TITLE}</title><meta property="og:title">`, HEADINGS),
+        "/by-name": () => doc(`<title>${TITLE}</title><meta name="og:title" content="   ">`, HEADINGS),
+      },
+      { "/tab-newline": TITLE, "/nbsp": TITLE, "/nbsp-spaces": TITLE, "/nbsp-char": TITLE, "/zero-width": TITLE, "/zero-width-mixed": TITLE, "/empty": TITLE, "/no-content": TITLE, "/by-name": TITLE },
+    );
+  });
+
+  it("a blank og:title before one with words in it: the one with words is the og:title, and the first of those", async () => {
+    await titles(
+      {
+        "/blank-then-og": () => doc(`${og("   ")}${og("Brewing, as shared")}<title>${TITLE}</title>`, HEADINGS),
+        "/nbsp-then-og": () => doc(`${og("&nbsp;")}${og("Brewing, as shared")}<title>${TITLE}</title>`, HEADINGS),
+        "/og-then-og": () => doc(`${og("Brewing, as shared")}${og("A second one")}<title>${TITLE}</title>`, HEADINGS),
+        "/og-then-blank": () => doc(`${og("Brewing, as shared")}${og("   ")}<title>${TITLE}</title>`, HEADINGS),
+      },
+      { "/blank-then-og": "Brewing, as shared", "/nbsp-then-og": "Brewing, as shared", "/og-then-og": "Brewing, as shared", "/og-then-blank": "Brewing, as shared" },
+    );
+  });
+
+  it("a blank og:title beside a <title> that names nothing: the page has a title, so the first sentence, not the heading", async () => {
+    const site = '<meta property="og:site_name" content="The Tea Blog">';
+    const pages: Record<string, () => Response> = {};
+    const expected: Record<string, string> = {};
+    ["The Tea Blog", "docs.example.org", "404 Not Found", "Untitled"].forEach((t, i) => {
+      pages[`/t/${i}`] = () => doc(`${og("   ")}<title>${t}</title>${site}`, `<h1>Brewing tea at home</h1>${PARAGRAPHS}`);
+      expected[`/t/${i}`] = "Brewing tea at home Green tea likes cooler water.";
+    });
+    await titles(pages, expected);
+  });
+
+  it("both blank, each in its own way: the page has no title, so the heading; with no heading, the first sentence", async () => {
+    const body = `<h1>Brewing tea at home</h1>${PARAGRAPHS}`;
+    await titles(
+      {
+        "/og-spaces": () => doc(og("   "), body),
+        "/og-spaces-title-spaces": () => doc(`${og("   ")}<title> \n\t </title>`, body),
+        "/og-nbsp-title-nbsp": () => doc(`${og("&nbsp;")}<title>&nbsp;</title>`, body),
+        "/title-nbsp": () => doc("<title> &nbsp; </title>", body),
+        "/title-nbsp-char": () => doc("<title>\u00a0</title>", body),
+        "/title-zero-width": () => doc(`${og("\u200b")}<title>\u200b</title>`, body),
+        "/og-spaces-no-heading": () => doc(`${og("   ")}<title>&nbsp;</title>`, PARAGRAPHS),
+      },
+      {
+        "/og-spaces": "Brewing tea at home",
+        "/og-spaces-title-spaces": "Brewing tea at home",
+        "/og-nbsp-title-nbsp": "Brewing tea at home",
+        "/title-nbsp": "Brewing tea at home",
+        "/title-nbsp-char": "Brewing tea at home",
+        "/title-zero-width": "Brewing tea at home",
+        "/og-spaces-no-heading": FIRST_SENTENCE,
+      },
+    );
+  });
+
+  it("a heading with nothing in it but &nbsp; or a zero-width space is not the first with words in it: the next one is, or the one of class h1", async () => {
+    await titles(
+      {
+        "/nbsp-ones-first": () => doc("", `<h1>&nbsp;</h1><h1> &nbsp;\n&nbsp; </h1><h1>The third one has words</h1><h1>The fourth is not asked</h1>${PARAGRAPHS}`),
+        "/zero-width-first": () => doc("", `<h1>\u200b</h1><h1>The second one has words</h1>${PARAGRAPHS}`),
+        "/nbsp-tag-then-class": () => doc("", `<h1>&nbsp;</h1><span class="h1">&nbsp;</span><span class="h1">Marked like a heading</span>${PARAGRAPHS}`),
+        "/nbsp-only": () => doc("", `<h1>&nbsp;</h1><span class="h1">&nbsp;</span>${PARAGRAPHS}`),
+      },
+      { "/nbsp-ones-first": "The third one has words", "/zero-width-first": "The second one has words", "/nbsp-tag-then-class": "Marked like a heading", "/nbsp-only": FIRST_SENTENCE },
+    );
+  });
+
+  it("a blank og:title does not hide a sign-in page's <title> from the wall check either: the page ends as the same page without the og:title does", async () => {
+    const env = makeEnv({
+      OUTBOUND: serving({
+        "/sign-in": () => doc("<title>Continue with Google</title>", HEADINGS),
+        "/sign-in-blank-og": () => doc(`${og("   ")}<title>Continue with Google</title>`, HEADINGS),
+      }),
+    });
+    const ann = await signIn(env);
+    const ends: Record<string, string> = {};
+    for (const path of ["/sign-in", "/sign-in-blank-og"]) {
+      const r = await read(env, ann, `https://docs.example.org${path}`);
+      ends[path] = `${r.title} | ${r.state} ${r.unavailable}`;
+    }
+    expect(ends).toEqual({ "/sign-in": "docs.example.org | failed 1", "/sign-in-blank-og": "docs.example.org | failed 1" });
+  });
+
+  it("white space and &nbsp; around and inside a title that has words: the words, single spaces between them", async () => {
+    await titles(
+      {
+        "/og-padded": () => doc(`${og("  Brewing,&nbsp;&nbsp;as \n shared&nbsp; ")}<title>${TITLE}</title>`, HEADINGS),
+        "/title-padded": () => doc("<title>\n  &nbsp;How to   brew&nbsp;tea \n</title>", HEADINGS),
+        // A character that shows nothing, inside a title that has words: the title as it was written.
+        "/zero-width-inside": () => doc("<title>Tea\u200btime, a guide</title>", HEADINGS),
+      },
+      { "/og-padded": "Brewing, as shared", "/title-padded": "How to brew tea", "/zero-width-inside": "Tea\u200btime, a guide" },
+    );
+  });
+});
