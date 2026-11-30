@@ -417,6 +417,11 @@ describe("project#4 a conversation about an item, kept with the item", () => {
     expect((await conversationOf(env, ann.userId, id))?.assistant).toEqual({ id: madeId, name: "Skeptic" });
     expect((await conversationOf(env, ann.userId, id, worker))?.turns).toHaveLength(2);
     expect(await conversationOf(env, ann.userId, id, "ast_nobody")).toBeNull();
+    // With a number, the latest that many answered questions, still oldest first.
+    await db(env, "UPDATE item_thread_turns SET status = 'answered', answer = ? WHERE id = ?", JSON.stringify({ answer: "Second answer." }), tid(2));
+    expect((await conversationOf(env, ann.userId, id, worker))?.turns.map((t) => t.text)).toEqual(["one", 'Answer 1: the text says "cooler water".', "two", "Second answer."]);
+    expect((await conversationOf(env, ann.userId, id, worker, 1))?.turns).toEqual([{ role: "user", text: "two" }, { role: "assistant", text: "Second answer." }]);
+    expect((await conversationOf(env, ann.userId, id, worker, 5))?.turns).toHaveLength(4);
     expect(await conversationOf(env, "usr_nobody", id)).toBeNull();
     expect(await conversationOf(env, ann.userId, "itm_nothing")).toBeNull();
   });
