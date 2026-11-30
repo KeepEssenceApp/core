@@ -162,6 +162,8 @@ export async function expireItems(env: Env): Promise<number> {
     env.DB.prepare(`UPDATE items SET archived_at = ?1, claim_id = NULL, claim_expires_at = NULL, queue_holds = 0 WHERE ${expiring()}`).bind(t),
     env.DB.prepare("DELETE FROM deep_read_queue WHERE item_id IN (SELECT id FROM items WHERE archived_at IS NOT NULL)"),
     env.DB.prepare("DELETE FROM deep_dive_requests WHERE item_id IN (SELECT id FROM items WHERE archived_at IS NOT NULL)"),
+    // A conversation about an item is part of the item: it goes when the item's term ends.
+    env.DB.prepare("DELETE FROM item_thread_turns WHERE item_id IN (SELECT id FROM items WHERE archived_at IS NOT NULL)"),
   ]);
   return res[1].meta.changes ?? 0;
 }

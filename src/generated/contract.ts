@@ -35,7 +35,14 @@ export const CONTRACT: Contract = {
     "notify_wait_seconds": 120,
     "notify_max_wait_seconds": 600,
     "text_max_chars": 200000,
-    "feedback_per_user_per_day": 20
+    "feedback_per_user_per_day": 20,
+    "ask_per_user_per_day": 50,
+    "ask_question_max_chars": 2000,
+    "ask_history_max_messages": 20,
+    "ask_history_message_max_chars": 8000,
+    "thread_history_max_turns": 10,
+    "made_assistants_max": 10,
+    "assistant_instructions_max_chars": 4000
   },
   "sharedRules": {
     "secret_like": {
@@ -1048,6 +1055,247 @@ export const CONTRACT: Contract = {
       "body": null
     },
     {
+      "operationId": "askAboutItem",
+      "method": "POST",
+      "path": "/v1/items/{id}/ask",
+      "auth": "device",
+      "tier": "read",
+      "tool": null,
+      "readOnly": false,
+      "idempotent": false,
+      "params": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "bodyType": "application/json",
+      "bodyRequired": true,
+      "body": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "question"
+        ],
+        "properties": {
+          "question": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000,
+            "description": "What the user asks now."
+          },
+          "assistant": {
+            "type": "string",
+            "description": "Whom to ask: the id of the worker assistant, or of an assistant the user made (`createAssistant`), which is then given the user's `instructions` for it. Absent: the worker assistant. 404 when it is not one of the user's assistants that answer in the product."
+          },
+          "history": {
+            "type": "array",
+            "maxItems": 20,
+            "description": "The earlier turns of this conversation, oldest first, as the client kept them: a question, its answer, the next question, and so on. It begins with a `user` turn, the roles alternate and it ends with an `assistant` turn. A longer conversation drops its oldest pairs.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "role",
+                "text"
+              ],
+              "properties": {
+                "role": {
+                  "type": "string",
+                  "enum": [
+                    "user",
+                    "assistant"
+                  ]
+                },
+                "text": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 8000
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "operationId": "getItemThread",
+      "method": "GET",
+      "path": "/v1/items/{id}/thread",
+      "auth": "device",
+      "tier": "read",
+      "tool": null,
+      "readOnly": false,
+      "idempotent": false,
+      "params": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "assistant",
+          "in": "query",
+          "required": false,
+          "schema": {
+            "type": "string"
+          },
+          "description": "The id of the worker assistant, or of an assistant the user made (`createAssistant`)."
+        }
+      ],
+      "bodyType": null,
+      "bodyRequired": false,
+      "body": null
+    },
+    {
+      "operationId": "sendItemThreadQuestion",
+      "method": "POST",
+      "path": "/v1/items/{id}/thread",
+      "auth": "device",
+      "tier": "read",
+      "tool": null,
+      "readOnly": false,
+      "idempotent": false,
+      "params": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "bodyType": "application/json",
+      "bodyRequired": true,
+      "body": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "turn_id",
+          "after",
+          "question"
+        ],
+        "properties": {
+          "turn_id": {
+            "type": "string",
+            "minLength": 16,
+            "maxLength": 64,
+            "pattern": "^[A-Za-z0-9_-]+$"
+          },
+          "after": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 64
+          },
+          "question": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000
+          },
+          "assistant": {
+            "type": "string",
+            "description": "Whom to ask: the id of the worker assistant or of an assistant the user made. Absent: the worker assistant."
+          }
+        }
+      }
+    },
+    {
+      "operationId": "clearItemThread",
+      "method": "DELETE",
+      "path": "/v1/items/{id}/thread",
+      "auth": "device",
+      "tier": "read",
+      "tool": null,
+      "readOnly": false,
+      "idempotent": false,
+      "params": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "assistant",
+          "in": "query",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "bodyType": null,
+      "bodyRequired": false,
+      "body": null
+    },
+    {
+      "operationId": "updateItemThreadTurn",
+      "method": "POST",
+      "path": "/v1/items/{id}/thread/{turn_id}",
+      "auth": "device",
+      "tier": "read",
+      "tool": null,
+      "readOnly": false,
+      "idempotent": false,
+      "params": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "turn_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "minLength": 16,
+            "maxLength": 64,
+            "pattern": "^[A-Za-z0-9_-]+$"
+          }
+        }
+      ],
+      "bodyType": "application/json",
+      "bodyRequired": true,
+      "body": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "action",
+          "attempt"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "retry",
+              "stop",
+              "keep"
+            ]
+          },
+          "attempt": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      }
+    },
+    {
       "operationId": "listDigests",
       "method": "GET",
       "path": "/v1/digests",
@@ -1741,6 +1989,39 @@ export const CONTRACT: Contract = {
       "body": null
     },
     {
+      "operationId": "createAssistant",
+      "method": "POST",
+      "path": "/v1/assistants",
+      "auth": "device",
+      "tier": "manage",
+      "tool": null,
+      "readOnly": false,
+      "idempotent": false,
+      "params": [],
+      "bodyType": "application/json",
+      "bodyRequired": true,
+      "body": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "instructions"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 40
+          },
+          "instructions": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4000
+          }
+        }
+      }
+    },
+    {
       "operationId": "updateAssistant",
       "method": "PATCH",
       "path": "/v1/assistants/{id}",
@@ -1781,6 +2062,12 @@ export const CONTRACT: Contract = {
                 "deep_dive"
               ]
             }
+          },
+          "instructions": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4000,
+            "description": "Only for an assistant the user made; 409 for any other."
           }
         }
       }
