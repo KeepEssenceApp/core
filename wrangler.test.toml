@@ -46,6 +46,7 @@ ASK_PER_USER_PER_DAY = "50"       # questions to the built-in assistant about an
 ASK_RATE_PER_MINUTE = "10"        # per device
 ASK_TIMEOUT_MS = "45000"          # how long one answer may take
 ASK_CONTENT_CHARS = "60000"       # how much of the item's text one question carries
+DOCUMENT_TIMEOUT_MS = "60000"     # how long writing one document from a conversation may take
 BODY_MAX_CHARS = "100000"         # stored page text
 SAVE_RATE_PER_MINUTE = "120"      # per device
 PUBLIC_RATE_PER_10_MIN = "30"     # per IP hash, per public endpoint

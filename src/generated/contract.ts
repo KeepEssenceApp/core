@@ -41,7 +41,8 @@ export const CONTRACT: Contract = {
     "ask_history_max_messages": 20,
     "ask_history_message_max_chars": 8000,
     "made_assistants_max": 10,
-    "assistant_instructions_max_chars": 4000
+    "assistant_instructions_max_chars": 4000,
+    "document_max_messages": 40
   },
   "sharedRules": {
     "secret_like": {
@@ -1095,6 +1096,67 @@ export const CONTRACT: Contract = {
             "type": "array",
             "maxItems": 20,
             "description": "The earlier turns of this conversation, oldest first, as the client kept them: a question, its answer, the next question, and so on. It begins with a `user` turn, the roles alternate and it ends with an `assistant` turn. A longer conversation drops its oldest pairs.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "role",
+                "text"
+              ],
+              "properties": {
+                "role": {
+                  "type": "string",
+                  "enum": [
+                    "user",
+                    "assistant"
+                  ]
+                },
+                "text": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 8000
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "operationId": "writeItemDocument",
+      "method": "POST",
+      "path": "/v1/items/{id}/document",
+      "auth": "device",
+      "tier": "read",
+      "tool": null,
+      "readOnly": false,
+      "idempotent": false,
+      "params": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "bodyType": "application/json",
+      "bodyRequired": true,
+      "body": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Which conversation the document is written from. With `turns`, the one the client holds and sends here; the core writes none of it down. Without `turns`, the one the core keeps for this item and this assistant; a core that keeps none, or has none for them, answers `conflict`.",
+        "properties": {
+          "assistant": {
+            "type": "string",
+            "description": "The assistant that answered in the conversation. Its name stands beside each answer in the file. Absent: with `turns`, the worker assistant the core runs; without, the assistant last asked about this item. An assistant that is not this user's answers `not_found`."
+          },
+          "turns": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 40,
+            "description": "The conversation the document is written from, oldest first, as the client holds it: a question, its answer, the next question, and so on. It begins with a `user` turn, the roles alternate and it ends with an `assistant` turn.",
             "items": {
               "type": "object",
               "additionalProperties": false,

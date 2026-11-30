@@ -43,6 +43,7 @@ export const HANDLERS: Record<string, Handler> = {
   searchItems: items.searchItems,
   getItem: items.getItem,
   askAboutItem: items.askAboutItem,
+  writeItemDocument: items.writeItemDocument,
   updateItem: items.updateItem,
   deleteItem: items.deleteItem,
   pinItem: items.pinItem,

@@ -9,8 +9,8 @@ info:
     - Every path is under `/v1` except the authorization server (`/oauth/*`, `/.well-known/*`),
       the assistant endpoint (`/mcp`) and the public calendar image (`/c/*`).
     - Lists use a cursor: pass `cursor` from the previous page; `limit` defaults to 20, maximum 100.
-    - No call waits for a model, except `askAboutItem`: there the user has asked a question and
-      waits for the answer.
+    - No call waits for a model, except `askAboutItem` and `writeItemDocument`: there the user has
+      asked for an answer, or for a document of the conversation, and waits for it.
     - Saving and submitting require an `Idempotency-Key` header. The same key within 7 days
       returns the first response.
     - Errors are `{ "error": { "code", "message" } }`. `code` is one of `x-error-codes`.
@@ -88,6 +88,7 @@ x-limits:
   ask_history_message_max_chars: 8000
   made_assistants_max: 10
   assistant_instructions_max_chars: 4000
+  document_max_messages: 40
 
 # One copy of the rules every client shares (served by GET /v1/meta).
 x-shared-rules:
@@ -684,6 +685,46 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/AskAnswer" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+
+  /v1/items/{id}/document:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [read]
+      operationId: writeItemDocument
+      summary: Have the worker assistant the core runs write one document from a conversation about one item, and wait for it.
+      description: >-
+        The user has asked about an item (`askAboutItem`) and wants what the conversation came to as one
+        Markdown document to download. The answer is a whole file that stands by itself: a heading with the
+        item's title, where it came from, when it was saved and who wrote the document; then the document;
+        then the questions and answers word for word. The heading and the questions and answers are put
+        together by the core as they are; only the document between them is written by the model, in one
+        call, from the item's title, its analysis and the conversation. The model is given nothing of any
+        other user, of another item, or of a conversation with another assistant.
+
+
+        The core does not keep the document: it is not a note. The user keeps it by downloading it, or
+        saves a note (`pasteNote`). A document counts as one question of the day (`ask_per_user_per_day`);
+        its usage is recorded by itself. It answers `conflict` when the item cannot be asked about
+        (`can_ask` is false) or there is no conversation to write from, `rate_limited` with `Retry-After` when the day's count is used up or the
+        requests come too fast, and `server_error` with a sentence for the user when the model gives no
+        usable text; a document that was not written is not counted.
+      x-tier: read
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/DocumentRequest" }
+      responses:
+        "200":
+          description: The document
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ItemDocument" }
         "404": { $ref: "#/components/responses/Error" }
         "409": { $ref: "#/components/responses/Error" }
         "429": { $ref: "#/components/responses/Error" }
@@ -2023,6 +2064,45 @@ components:
                 properties:
                   id: { type: string }
                   title: { type: string }
+        left_today: { type: integer, minimum: 0, description: How many more questions this account may ask today. }
+
+    DocumentRequest:
+      type: object
+      additionalProperties: false
+      description: >-
+        Which conversation the document is written from. With `turns`, the one the client holds and sends
+        here; the core writes none of it down. Without `turns`, the one the core keeps for this item and
+        this assistant; a core that keeps none, or has none for them, answers `conflict`.
+      properties:
+        assistant:
+          type: string
+          description: >-
+            The assistant that answered in the conversation. Its name stands beside each answer in the file.
+            Absent: with `turns`, the worker assistant the core runs; without, the assistant last asked about
+            this item. An assistant that is not this user's answers `not_found`.
+        turns:
+          type: array
+          minItems: 2
+          maxItems: 40
+          description: >-
+            The conversation the document is written from, oldest first, as the client holds it: a question,
+            its answer, the next question, and so on. It begins with a `user` turn, the roles alternate and
+            it ends with an `assistant` turn.
+          items:
+            type: object
+            additionalProperties: false
+            required: [role, text]
+            properties:
+              role: { type: string, enum: [user, assistant] }
+              text: { type: string, minLength: 1, maxLength: 8000 }
+
+    ItemDocument:
+      type: object
+      required: [title, markdown, assistant, left_today]
+      properties:
+        title: { type: string, description: "The item's title, for a client to name the file by." }
+        markdown: { type: string, description: "The whole file, as Markdown. It refers to no other file." }
+        assistant: { $ref: "#/components/schemas/Signature" }
         left_today: { type: integer, minimum: 0, description: How many more questions this account may ask today. }
 
     Digest:

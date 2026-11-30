@@ -30,6 +30,7 @@ import {
 } from "../services/items";
 import { likePattern } from "../services/work";
 import { askAboutItem as ask, canAsk, type Turn } from "../ask";
+import { writeItemDocument as write } from "../document";
 
 function saveResult(cx: Cx, status: "saved" | "duplicate", itemId: string, key: string, imageStored?: boolean) {
   return {
@@ -225,6 +226,10 @@ export const askAboutItem: Handler = async (cx) => {
   if (cx.body.assistant && !assistant) throw err("not_found");
   return ok(await ask(cx.env, cx.user!, cx.device!, cx.path.id, cx.body.question, (cx.body.history ?? []) as Turn[], cx.origin, { made: assistant ? madeOf(assistant) : undefined }));
 };
+
+/** The conversation about this item becomes one document to download. Nothing of the document is kept. */
+export const writeItemDocument: Handler = async (cx) =>
+  ok(await write(cx.env, cx.user!, cx.device!, cx.path.id, { turns: cx.body.turns as Turn[] | undefined, assistant: cx.body.assistant as string | undefined }, cx.origin));
 
 export const getItem: Handler = async (cx) => {
   const view = await detail(cx, cx.path.id);
