@@ -32,15 +32,19 @@ export async function lastAsked(env: Env, userId: string, itemId: string): Promi
  * A conversation read back for another job of the core (making a document of it): the answered turns of the
  * conversation this user has about this item with this assistant, or, with no assistant named, with the one
  * they asked last. Null when the item is not this user's (or is gone), when the assistant is not one of theirs
- * that answers in the product, or when nothing was answered yet.
+ * that answers in the product, or when nothing was answered yet. With `last`, only the latest that many answered
+ * questions are read (still oldest first): a document is written from the latest twenty (project#4).
  */
-export async function conversationOf(env: Env, userId: string, itemId: string, assistantId?: string): Promise<Conversation | null> {
+export async function conversationOf(env: Env, userId: string, itemId: string, assistantId?: string, last?: number): Promise<Conversation | null> {
   if (!(await liveItem(env, userId, itemId))) return null;
   const assistant = assistantId ? await answererOf(env, userId, assistantId) : await lastAsked(env, userId, itemId);
   if (!assistant) return null;
   const rows = await env.DB.prepare(
-    "SELECT question, answer FROM item_thread_turns WHERE user_id = ? AND item_id = ? AND assistant_id = ? AND status = 'answered' ORDER BY seq",
-  ).bind(userId, itemId, assistant.id).all<{ question: string; answer: string }>();
+    `SELECT question, answer FROM (
+       SELECT seq, question, answer FROM item_thread_turns WHERE user_id = ? AND item_id = ? AND assistant_id = ? AND status = 'answered'
+       ORDER BY seq DESC LIMIT ?
+     ) ORDER BY seq`,
+  ).bind(userId, itemId, assistant.id, last && last > 0 ? Math.floor(last) : -1).all<{ question: string; answer: string }>();
   if (rows.results.length === 0) return null;
   return {
     assistant: { id: assistant.id, name: assistant.name },
