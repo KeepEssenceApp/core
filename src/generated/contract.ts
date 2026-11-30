@@ -1140,10 +1140,12 @@ export const CONTRACT: Contract = {
       "body": {
         "type": "object",
         "additionalProperties": false,
-        "required": [
-          "turns"
-        ],
+        "description": "Which conversation the document is written from. With `turns`, the one the client holds and sends here; the core writes none of it down. Without `turns`, the one the core keeps for this item and this assistant; a core that keeps none, or has none for them, answers `conflict`.",
         "properties": {
+          "assistant": {
+            "type": "string",
+            "description": "The assistant that answered in the conversation. Its name stands beside each answer in the file. Absent: with `turns`, the worker assistant the core runs; without, the assistant last asked about this item. An assistant that is not this user's answers `not_found`."
+          },
           "turns": {
             "type": "array",
             "minItems": 2,

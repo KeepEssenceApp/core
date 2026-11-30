@@ -3,8 +3,8 @@
 import { describe, expect, it } from "vitest";
 import { advance, DAY } from "../src/clock";
 import { runMinute } from "../src/cron";
-import { assemble, bodyOf, documentLang } from "../src/document";
-import { builtinModel, call, connectDevice, db, idem, LLM, makeEnv, modelStub, saveText, signIn, signInMine, type Outbound } from "./helpers";
+import { answerOf, assemble, bodyOf, documentLang } from "../src/document";
+import { builtinModel, call, connectDevice, db, idem, LLM, makeEnv, modelStub, saveText, signIn, signInMine, withHelper, type Outbound } from "./helpers";
 import FIXTURE_ZH from "./fixtures/document-zh.md?raw";
 
 const DOCUMENT_SYSTEM = "You are the owner's built-in assistant in a reading app. The owner read one saved item and asked about it. Now write the document";
@@ -172,7 +172,6 @@ describe("K28 a document from a conversation about an item", () => {
     const env = makeEnv({ ...LLM, OUTBOUND: model(calls) });
     const { ann, id } = await annWithItem(env);
     const bad = [
-      {},
       { turns: [] },
       { turns: [turn("user")] },
       { turns: [turn("assistant"), turn("user")] },
@@ -188,6 +187,38 @@ describe("K28 a document from a conversation about an item", () => {
     expect(written(calls)).toHaveLength(0);
     // Forty turns, the most the contract takes, are written from.
     expect((await write(env, ann.token, id, { turns: Array.from({ length: 40 }, (_, i) => turn(i % 2 ? "assistant" : "user", `t${i}`)) })).status).toBe(200);
+  });
+
+  it("names the assistant the request says answered, when it is this user's; and has no kept conversation to read", async () => {
+    const calls: any[] = [];
+    const env = makeEnv({ ...LLM, OUTBOUND: model(calls) });
+    const { ann, helper } = await withHelper(env);
+    const id = await saveText(env, ann.token, TEA, "Brewing green tea");
+    await runMinute(env);
+    // An assistant of Ann's answered: its name stands beside the answers; the document is still written by the built-in one.
+    const r = await write(env, ann.token, id, { turns: TURNS_EN, assistant: helper.assistantId });
+    expect(r.status).toBe(200);
+    const name = (await db(env, "SELECT name FROM assistants WHERE id = ?", helper.assistantId))[0].name as string;
+    expect(name).not.toBe("Built-in assistant");
+    expect(r.json.markdown).toContain(`**${name} answered:**`);
+    expect(r.json.markdown).not.toContain("**Built-in assistant answered:**");
+    expect(r.json.markdown).toContain("- Written by: Built-in assistant, 2026-11-24");
+    expect(r.json.assistant.name).toBe("Built-in assistant");
+
+    // Bob's assistant, named by Ann: not found, with turns or without, and the model is not asked.
+    const bob = await signIn(env, "bob@example.com");
+    const bobsWorker = (await db(env, "SELECT id FROM assistants WHERE user_id = ? LIMIT 1", bob.userId))[0].id as string;
+    const before = written(calls).length;
+    expect((await write(env, ann.token, id, { turns: TURNS_EN, assistant: bobsWorker })).status).toBe(404);
+    expect((await write(env, ann.token, id, { assistant: bobsWorker })).status).toBe(404);
+
+    // Without turns the core would read the conversation it keeps. This core keeps none: it says so, and asks no model.
+    for (const body of [{}, { assistant: helper.assistantId }]) {
+      const none = await write(env, ann.token, id, body);
+      expect(none.status).toBe(409);
+      expect(none.json.error.message).toBe("There are no questions and answers about this item to write from yet.");
+    }
+    expect(written(calls).length).toBe(before);
   });
 
   it("shows the model a long conversation in even shares, and still puts every turn into the file whole", async () => {
@@ -320,6 +351,32 @@ describe("the parts of the file, without a model or a database", () => {
     expect(md).toContain("> First line\n>\n> ## not a heading\n");
     expect(md).toContain("from the 1 question and its answer below");
     expect(md.endsWith("An answer.\n")).toBe(true);
+  });
+
+  it("puts an answer's own headings below its question, and leaves a code fence as it is", () => {
+    expect(answerOf("# Title\n\nText #1 and a #tag.\n## Part\n   ### Deep\n###### Six")).toBe("#### Title\n\nText #1 and a #tag.\n##### Part\n   ###### Deep\n###### Six");
+    expect(answerOf("Run:\n```sh\n# a comment\n~~~\n```\n# after")).toBe("Run:\n```sh\n# a comment\n~~~\n```\n#### after");
+    expect(answerOf("#hashtag is no heading\n#")).toBe("#hashtag is no heading\n####");
+    const md = assemble({ lang: "en", title: "T", url: null, savedOn: "2026-11-24", writtenOn: "2026-11-24", assistant: "A", body: "## Conclusions\n\nText.", turns: [turn("user", "Q?") as any, turn("assistant", "# Mine\n\nWords.") as any] });
+    expect(md.match(/^#{1,2} .*$/gm)).toEqual(["# T", "## Conclusions", "## Questions and answers"]);
+    expect(md).toContain("#### Mine\n\nWords.");
+  });
+
+  it("names the assistant that answered beside each answer when it is not the one that wrote the document", () => {
+    const md = assemble({
+      lang: "zh",
+      title: "标题",
+      url: "https://example.org/a",
+      savedOn: "2026-11-24",
+      writtenOn: "2026-11-25",
+      assistant: "内置助手",
+      answeredBy: "水文\n助手",
+      body: "## 结论\n\n字。",
+      turns: [turn("user", "问？") as any, turn("assistant", "答。") as any],
+    });
+    expect(md).toContain("- 整理：内置助手，2026-11-25，根据下面的 1 轮问答");
+    expect(md).toContain("**水文 助手 答：**\n\n答。");
+    expect(md).not.toContain("**内置助手 答：**");
   });
 
   it("tells the language by the questions, not by the answers", () => {

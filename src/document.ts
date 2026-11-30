@@ -7,9 +7,10 @@
 // Nothing is kept: the document is not a note, and the core stores final products only. What is recorded is the same
 // two numbers as for a question: the day's count (a document is one question of the day) and the usage.
 //
-// Where the conversation comes from is the one thing this module leaves to its caller: `turns`. Today the client
-// holds the conversation and sends it; once the core keeps conversations, the handler reads the stored one instead
-// and passes it in. Nothing below changes with that.
+// The conversation comes one of two ways (project#4, 7278735461), and the file is the same either way:
+// - the client holds it and sends its turns (`turns` in the request). The core writes none of it down;
+// - the core keeps it, per account, item and assistant, and reads it here (`storedConversation`, no `turns`).
+// Either way it is one conversation: this user's, about this item, with one assistant.
 import { ASK_KIND, readable, type Turn } from "./ask";
 import { LANG_NAME, scriptOf } from "./builtin";
 import { MINUTE, now } from "./clock";
@@ -23,6 +24,43 @@ import { capLeft, capStatement } from "./services/work";
 import { addDays, localDay, localToUtc } from "./time";
 import type { DeviceRow, UserRow } from "./types";
 import { newId, parseJson, truncate } from "./util";
+
+/** The conversation a document is written from: its answered turns, oldest first, and the assistant that answered them (the built-in one when not said). */
+export interface Conversation {
+  assistant?: { id: string; name: string } | null;
+  turns: Turn[];
+}
+
+/** What a request says about the conversation: the turns the client holds, or none (the stored one); and the assistant that answered. */
+export interface DocumentRequest {
+  turns?: Turn[];
+  assistant?: string;
+}
+
+/**
+ * The conversation the core keeps for this user, this item and this assistant (the one last asked when none is
+ * named): its answered turns, oldest first, or null when there is none. This core keeps no conversation, so there is
+ * never one; a core that does puts its own reader here (`conversationOf` of services/thread.ts), and nothing else changes.
+ */
+const storedConversation: (env: Env, userId: string, itemId: string, assistantId?: string) => Promise<Conversation | null> = async () => null;
+
+/** The assistant of this user that answered, by its id. Another user's assistant is not found. */
+async function assistantOf(env: Env, userId: string, id: string): Promise<{ id: string; name: string }> {
+  const row = await env.DB.prepare("SELECT id, name FROM assistants WHERE id = ? AND user_id = ?").bind(id, userId).first<{ id: string; name: string }>();
+  if (!row) throw err("not_found");
+  return row;
+}
+
+/** The one conversation a request means. */
+async function conversationFor(env: Env, userId: string, itemId: string, request: DocumentRequest): Promise<Conversation> {
+  if (request.turns) return { assistant: request.assistant ? await assistantOf(env, userId, request.assistant) : null, turns: request.turns };
+  if (request.assistant) await assistantOf(env, userId, request.assistant);
+  const stored = await storedConversation(env, userId, itemId, request.assistant);
+  if (!stored || stored.turns.length === 0) {
+    throw err("conflict", "这一条还没有可以写成文稿的问答。", "There are no questions and answers about this item to write from yet.");
+  }
+  return stored;
+}
 
 /** The kind the usage of a document is recorded under. It is counted as a question (ASK_KIND). */
 export const DOCUMENT_KIND = "document";
@@ -39,7 +77,7 @@ const WORDS = {
     source: "来源",
     saved: "存入",
     written: (name: string, day: string, n: number) => `整理：${name}，${day}，根据下面的 ${n} 轮问答`,
-    caveat: "正文由模型根据问答写成，可能有错；末尾的问答原文一字未改。",
+    caveat: "正文由模型根据问答写成，可能有错；末尾的问答原文是照录的。",
     turns: "问答原文",
     question: (n: number) => `问 ${n}`,
     answer: (name: string) => `${name} 答：`,
@@ -50,7 +88,7 @@ const WORDS = {
     source: "Source",
     saved: "Saved",
     written: (name: string, day: string, n: number) => `Written by: ${name}, ${day}, from the ${n} ${n === 1 ? "question and its answer" : "questions and answers"} below`,
-    caveat: "The text was written by a model from the questions and answers and may contain mistakes. The questions and answers at the end are word for word.",
+    caveat: "The text was written by a model from the questions and answers and may contain mistakes. The questions and answers at the end are as they were asked and answered.",
     turns: "Questions and answers",
     question: (n: number) => `Question ${n}`,
     answer: (name: string) => `${name} answered:`,
@@ -94,6 +132,28 @@ const quoted = (text: string) =>
     .join("\n");
 
 /**
+ * An answer as it stands under its question: every word of it, with its own headings put below the question's (a
+ * "# " or "## " of an answer would otherwise be a title or a section of the file). Lines inside a code fence are left alone.
+ */
+export function answerOf(text: string): string {
+  let fence: string | null = null;
+  return text
+    .trim()
+    .split(/\r?\n/)
+    .map((line) => {
+      const mark = line.match(/^ {0,3}(`{3,}|~{3,})/)?.[1];
+      if (mark) {
+        if (!fence) fence = mark[0];
+        else if (mark[0] === fence) fence = null;
+        return line;
+      }
+      if (fence) return line;
+      return line.replace(/^( {0,3})(#{1,6})(?=\s|$)/, (_, pad: string, marks: string) => pad + "#".repeat(Math.min(6, marks.length + 3)));
+    })
+    .join("\n");
+}
+
+/**
  * The model's part as it goes into the file: without a code fence around the whole, without a title of its own (the
  * file has one), without the sections the core writes itself, and no longer than BODY_CHARS.
  */
@@ -116,7 +176,10 @@ export interface DocumentParts {
   url: string | null;
   savedOn: string;
   writtenOn: string;
+  /** Who wrote the document: the built-in assistant. */
   assistant: string;
+  /** Who answered in the conversation, when that is another assistant than the writer. */
+  answeredBy?: string;
   body: string;
   turns: Turn[];
 }
@@ -125,11 +188,12 @@ export interface DocumentParts {
 export function assemble(p: DocumentParts): string {
   const w = WORDS[p.lang];
   const pairs = p.turns.length / 2;
+  const answered = oneLine(p.answeredBy ?? p.assistant);
   const out = [`# ${oneLine(p.title)}`, ""];
   if (p.url) out.push(`- ${w.source}${w.colon}<${p.url}>`);
   out.push(`- ${w.saved}${w.colon}${p.savedOn}`, `- ${w.written(oneLine(p.assistant), p.writtenOn, pairs)}`, "", `*${w.caveat}*`, "", p.body, "", `## ${w.turns}`);
   for (let i = 0; i < p.turns.length; i += 2) {
-    out.push("", `### ${w.question(i / 2 + 1)}`, "", quoted(p.turns[i].text), "", `**${w.answer(oneLine(p.assistant))}**`, "", p.turns[i + 1].text.trim());
+    out.push("", `### ${w.question(i / 2 + 1)}`, "", quoted(p.turns[i].text), "", `**${w.answer(answered)}**`, "", answerOf(p.turns[i + 1].text));
   }
   return out.join("\n") + "\n";
 }
@@ -137,9 +201,11 @@ export function assemble(p: DocumentParts): string {
 const NOT_WRITTEN = { zh: "内置助手这次没写出来，再试一次。", en: "The built-in assistant did not write it this time. Try again." };
 
 /** The document of one conversation about one item, written by the user's built-in assistant. */
-export async function writeItemDocument(env: Env, user: UserRow, device: DeviceRow, itemId: string, turns: Turn[], origin: string) {
+export async function writeItemDocument(env: Env, user: UserRow, device: DeviceRow, itemId: string, request: DocumentRequest, origin: string) {
   const item = await liveItem(env, user.id, itemId);
   if (!item) throw err("not_found");
+  const conversation = await conversationFor(env, user.id, item.id, request);
+  const { turns } = conversation;
   if (turns.length < 2 || turns.length % 2 !== 0) throw badTurns();
   for (const [i, turn] of turns.entries()) if (turn.role !== (i % 2 === 0 ? "user" : "assistant") || !turn.text.trim()) throw badTurns();
 
@@ -217,6 +283,7 @@ export async function writeItemDocument(env: Env, user: UserRow, device: DeviceR
       savedOn: localDay(item.created_at, user.timezone),
       writtenOn: localDay(t, user.timezone),
       assistant: worker.name,
+      answeredBy: conversation.assistant?.name,
       body,
       turns,
     }),

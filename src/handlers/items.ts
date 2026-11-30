@@ -222,11 +222,9 @@ async function detail(cx: Cx, id: string) {
 export const askAboutItem: Handler = async (cx) =>
   ok(await ask(cx.env, cx.user!, cx.device!, cx.path.id, cx.body.question, (cx.body.history ?? []) as Turn[], cx.origin));
 
-/**
- * The conversation about this item becomes one document to download. Nothing of it is kept. The turns are the ones
- * the client holds; a core that keeps conversations reads the stored one here instead.
- */
-export const writeItemDocument: Handler = async (cx) => ok(await write(cx.env, cx.user!, cx.device!, cx.path.id, cx.body.turns as Turn[], cx.origin));
+/** The conversation about this item becomes one document to download. Nothing of the document is kept. */
+export const writeItemDocument: Handler = async (cx) =>
+  ok(await write(cx.env, cx.user!, cx.device!, cx.path.id, { turns: cx.body.turns as Turn[] | undefined, assistant: cx.body.assistant as string | undefined }, cx.origin));
 
 export const getItem: Handler = async (cx) => {
   const view = await detail(cx, cx.path.id);

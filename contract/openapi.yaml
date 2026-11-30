@@ -700,13 +700,13 @@ paths:
         then the questions and answers word for word. The heading and the questions and answers are put
         together by the core as they are; only the document between them is written by the model, in one
         call, from the item's title, its analysis and the conversation. The model is given nothing of any
-        other user.
+        other user, of another item, or of a conversation with another assistant.
 
 
         The core does not keep the document: it is not a note. The user keeps it by downloading it, or
         saves a note (`pasteNote`). A document counts as one question of the day (`ask_per_user_per_day`);
         its usage is recorded by itself. It answers `conflict` when the item cannot be asked about
-        (`can_ask` is false), `rate_limited` with `Retry-After` when the day's count is used up or the
+        (`can_ask` is false) or there is no conversation to write from, `rate_limited` with `Retry-After` when the day's count is used up or the
         requests come too fast, and `server_error` with a sentence for the user when the model gives no
         usable text; a document that was not written is not counted.
       x-tier: read
@@ -2035,8 +2035,17 @@ components:
     DocumentRequest:
       type: object
       additionalProperties: false
-      required: [turns]
+      description: >-
+        Which conversation the document is written from. With `turns`, the one the client holds and sends
+        here; the core writes none of it down. Without `turns`, the one the core keeps for this item and
+        this assistant; a core that keeps none, or has none for them, answers `conflict`.
       properties:
+        assistant:
+          type: string
+          description: >-
+            The assistant that answered in the conversation. Its name stands beside each answer in the file.
+            Absent: with `turns`, the worker assistant the core runs; without, the assistant last asked about
+            this item. An assistant that is not this user's answers `not_found`.
         turns:
           type: array
           minItems: 2
