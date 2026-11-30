@@ -40,6 +40,44 @@ const HEAD_BYTES = 60000;
 /** How much of a heading is read (characters): more than any title is kept at. */
 const HEADING_CHARS = 400;
 
+// Character references (core#36). HTMLRewriter hands over a page's words as the page wrote them, so "&amp;",
+// "&#8217;" and "&#x2019;" arrive as those characters and are read here: the six names below, and every number,
+// decimal or hex.
+const NAMED: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " };
+const REFERENCE = /&(?:#([0-9]+)|#[xX]([0-9a-fA-F]+)|(amp|lt|gt|quot|apos|nbsp));/g;
+/**
+ * What 128 to 159 stand for: the Windows-1252 character at that number, which is how a browser reads "&#146;" (the
+ * HTML standard's table). Five of them have none there and are left as the control characters they are.
+ */
+const WINDOWS_1252 =
+  "€\u0081‚ƒ„…†‡ˆ‰Š‹Œ\u008dŽ\u008f" +
+  "\u0090‘’“”•–—˜™š›œ\u009džŸ";
+/** A control character that is not white space (zero is one), or a code point Unicode sets aside as never a character. */
+const SAYS_NOTHING = /(?!\s)\p{Cc}|\p{NChar}/u;
+
+/** The character a numeric reference stands for, or null when it stands for none. */
+function characterOf(code: number): string | null {
+  // Not a code point of any character: beyond U+10FFFF (String.fromCodePoint throws there), one half of a surrogate pair.
+  if (code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) return null;
+  // U+00A0 is white space, and reads as the plain space &nbsp; reads as.
+  if (code === 0xa0) return " ";
+  const ch = code >= 0x80 && code <= 0x9f ? WINDOWS_1252[code - 0x80]! : String.fromCodePoint(code);
+  return SAYS_NOTHING.test(ch) ? null : ch;
+}
+
+/**
+ * The text with its character references read. One pass from left to right: what a reference gives is never read
+ * again, so "&amp;#39;" is the text "&#39;" and "&amp;lt;" the text "&lt;" (a chain of replacements read them twice,
+ * down to "'" and "<"). A number that stands for no character stays as it was written, and so does everything that
+ * is not one of these references (no semicolon, a name that is not one of the six).
+ */
+export function decodeReferences(s: string): string {
+  return s.replace(REFERENCE, (written: string, decimal?: string, hex?: string, name?: string) => {
+    if (name) return NAMED[name]!;
+    return characterOf(decimal ? parseInt(decimal, 10) : parseInt(hex!, 16)) ?? written;
+  });
+}
+
 interface Extracted {
   title: string;
   /** The first <h1> with words in it, else the first element of class "h1", wherever the page's titles stand. */
@@ -57,18 +95,11 @@ async function extract(response: Response, maxChars: number, abort: AbortControl
   let site = "";
   let description = "";
   let noscript = "";
-  const decode = (s: string) =>
-    s
-      .replace(/&amp;/g, "&")
-      .replace(/&lt;/g, "<")
-      .replace(/&gt;/g, ">")
-      .replace(/&quot;/g, '"')
-      .replace(/&#0?39;|&apos;/g, "'")
-      .replace(/&nbsp;/g, " ");
+  const decode = decodeReferences;
   // The words of a title or a heading: entities read, white space as single spaces, none at either end. What has
-  // nothing in it (content="   ", &nbsp;, only characters that show nothing: a zero-width space, a byte-order mark)
-  // comes out "", and that is asked BEFORE one is chosen over another: chosen as it was written, a blank og:title
-  // won over a <title> with words in it and then came out empty (core#35).
+  // nothing in it (content="   ", &nbsp;, &#160;, only characters that show nothing: a zero-width space, a byte-order
+  // mark) comes out "", and that is asked BEFORE one is chosen over another: chosen as it was written, a blank
+  // og:title won over a <title> with words in it and then came out empty (core#35).
   const wordsOf = (s: string) => {
     const w = decode(s).replace(/\s+/g, " ").trim();
     return /[^\s\p{Cc}\p{Cf}]/u.test(w) ? w : "";
