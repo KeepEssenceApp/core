@@ -202,36 +202,48 @@ describe("K28 a document from a conversation about an item", () => {
     expect((await write(env, ann.token, id, { turns: Array.from({ length: 40 }, (_, i) => turn(i % 2 ? "assistant" : "user", `t${i}`)) })).status).toBe(200);
   });
 
-  it("names the assistant the request says answered, when it is this user's; and has no kept conversation to read", async () => {
+  it("names only the built-in assistant beside the answers: a connected one, another user's or an unknown one is not found; and has no kept conversation to read", async () => {
     const calls: any[] = [];
     const env = makeEnv({ ...LLM, OUTBOUND: model(calls) });
     const { ann, helper } = await withHelper(env);
     const id = await saveText(env, ann.token, TEA, "Brewing green tea");
     await runMinute(env);
-    // An assistant of Ann's answered: its name stands beside the answers; the document is still written by the built-in one.
-    const r = await write(env, ann.token, id, { turns: TURNS_EN, assistant: helper.assistantId });
-    expect(r.status).toBe(200);
-    const name = (await db(env, "SELECT name FROM assistants WHERE id = ?", helper.assistantId))[0].name as string;
-    expect(name).not.toBe("Built-in assistant");
-    expect(r.json.markdown).toContain(`**${name} answered:**`);
-    expect(r.json.markdown).not.toContain("**Built-in assistant answered:**");
-    expect(r.json.markdown).toContain("- Written by: Built-in assistant, 2026-11-24");
-    expect(r.json.assistant.name).toBe("Built-in assistant");
+    const worker = (await db(env, "SELECT id FROM assistants WHERE user_id = ? AND built_in = 'worker'", ann.userId))[0].id as string;
+    expect(helper.assistantId).not.toBe(worker);
 
-    // Bob's assistant, named by Ann: not found, with turns or without, and the model is not asked.
+    // The built-in assistant, named: the same file as when no assistant is named.
+    const named = await write(env, ann.token, id, { turns: TURNS_EN, assistant: worker });
+    expect(named.status).toBe(200);
+    expect(named.json.markdown).toContain("**Built-in assistant answered:**");
+    expect(named.json.markdown).toContain("- Written by: Built-in assistant, 2026-11-24");
+    expect(named.json.assistant).toEqual({ id: worker, name: "Built-in assistant" });
+    const plain = await write(env, ann.token, id, { turns: TURNS_EN });
+    expect(plain.status).toBe(200);
+    expect(plain.json.markdown).toBe(named.json.markdown);
+
+    // An assistant Ann connected does not answer in the product: its name is never written beside an answer.
+    // Bob's assistant and one that does not exist: the same. With turns or without, and the model is not asked.
     const bob = await signIn(env, "bob@example.com");
     const bobsWorker = (await db(env, "SELECT id FROM assistants WHERE user_id = ? LIMIT 1", bob.userId))[0].id as string;
     const before = written(calls).length;
-    expect((await write(env, ann.token, id, { turns: TURNS_EN, assistant: bobsWorker })).status).toBe(404);
-    expect((await write(env, ann.token, id, { assistant: bobsWorker })).status).toBe(404);
+    const usage = (await db(env, "SELECT COUNT(*) AS n FROM usage_records"))[0].n as number;
+    for (const assistant of [helper.assistantId, bobsWorker, "ast_does_not_exist"]) {
+      for (const body of [{ turns: TURNS_EN, assistant }, { assistant }]) {
+        const r = await write(env, ann.token, id, body);
+        expect(r.status).toBe(404);
+        expect(r.json.error.code).toBe("not_found");
+        expect(r.json.markdown).toBeUndefined();
+      }
+    }
 
     // Without turns the core would read the conversation it keeps. This core keeps none: it says so, and asks no model.
-    for (const body of [{}, { assistant: helper.assistantId }]) {
+    for (const body of [{}, { assistant: worker }]) {
       const none = await write(env, ann.token, id, body);
       expect(none.status).toBe(409);
       expect(none.json.error.message).toBe("There are no questions and answers about this item to write from yet.");
     }
     expect(written(calls).length).toBe(before);
+    expect((await db(env, "SELECT COUNT(*) AS n FROM usage_records"))[0].n).toBe(usage);
   });
 
   it("shows the model a long conversation in even shares, and still puts every turn into the file whole", async () => {

@@ -2045,7 +2045,9 @@ components:
           description: >-
             The assistant that answered in the conversation. Its name stands beside each answer in the file.
             Absent: with `turns`, the worker assistant the core runs; without, the assistant last asked about
-            this item. An assistant that is not this user's answers `not_found`.
+            this item. Only an assistant that answers in the product may be named, and here that is the
+            worker assistant the core runs alone: any other, this user's connected ones included, answers
+            `not_found`.
         turns:
           type: array
           minItems: 2

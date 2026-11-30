@@ -44,9 +44,15 @@ export interface DocumentRequest {
  */
 const storedConversation: (env: Env, userId: string, itemId: string, assistantId?: string) => Promise<Conversation | null> = async () => null;
 
-/** The assistant of this user that answered, by its id. Another user's assistant is not found. */
+/**
+ * The assistant of this user that answered, by its id. Only the built-in worker answers a question about an item in
+ * this core, so it is the only one a request may name: a connected assistant of this user, another user's and an
+ * unknown one are not found (project#4 7286890242 §3). A core with assistants the user made widens this, and only this.
+ */
 async function assistantOf(env: Env, userId: string, id: string): Promise<{ id: string; name: string }> {
-  const row = await env.DB.prepare("SELECT id, name FROM assistants WHERE id = ? AND user_id = ?").bind(id, userId).first<{ id: string; name: string }>();
+  const row = await env.DB.prepare("SELECT id, name FROM assistants WHERE id = ? AND user_id = ? AND built_in = 'worker' AND revoked_at IS NULL")
+    .bind(id, userId)
+    .first<{ id: string; name: string }>();
   if (!row) throw err("not_found");
   return row;
 }
