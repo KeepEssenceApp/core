@@ -46,41 +46,48 @@ async function annWithItem(env: any, text = TEA, title = "Brewing green tea") {
   return { ann, id };
 }
 
-// The tester's made-up material of 2026-11-30 (project#4): a stream gauge record, asked about in three rounds. The
-// third is the one asked after coming back to the item.
-const STREAM =
-  "溪流自动监测记录\n蓝石站 09:00 水位 3.4 米，代号「银鹭九」，是当天自动站记下的最高读数。上游白桥站同一时刻 2.1 米。10:00 人工到蓝石站复测，记录只写了「水位回落」，没有写读数。记录由自动站每小时写一次。";
+// The unified acceptance material of project#4 (7278626941): the tester's made-up stream gauge record, word for word,
+// asked about in the three rounds QA checks. The third is the one asked after coming back to the item. The answers
+// and the document's text are a stand-in's, written to agree with the record: what it says, and what it does not.
+const STREAM = [
+  "溪流自动监测记录",
+  "蓝石站水位在早上九点达到三点四米，监测记录代号银鹭九。",
+  "站点记录了持续一夜的降雨。早晨巡检开始时，工作人员在上游桥面检查刻度，用统一水准面换算了标尺读数。他们重复测量两次并把读数和采集时间写入纸质日志，检查结束后将照片上传到监测档案，保留完整的测量条件。",
+  "十点复测时水位有所回落。记录保留两个独立测点的照片，以及用于排除标尺误读的现场校对结果。下一轮复测安排在午后，使用同一条测量路线和同一块标尺。协调员要求用同一水准面复核，才比较不同时段的测值。",
+].join("\n");
 const TURNS_ZH = [
-  turn("user", "当天的峰值是多少？依据是哪一句？"),
-  turn("assistant", "峰值是蓝石站 09:00 的 3.4 米。依据是原文这一句：“蓝石站 09:00 水位 3.4 米，代号「银鹭九」，是当天自动站记下的最高读数。”"),
-  turn("user", "用九点和十点这两次测量，哪些结论能确认，哪些不能？"),
-  turn(
-    "assistant",
-    "能确认的：\n\n- 09:00 蓝石站 3.4 米，这是自动站的读数。\n- 10:00 有人工复测，结果是“水位回落”。\n\n不能确认的：\n\n- 10:00 的精确水位。原文只写了“水位回落”，没有给读数；回落了多少是推断不出来的。",
-  ),
+  turn("user", "九点的三点四米是当天的峰值吗？依据是哪一句？"),
+  turn("assistant", "九点的水位是三点四米，依据是原文第一句：“蓝石站水位在早上九点达到三点四米，监测记录代号银鹭九。”\n\n原文没有用“峰值”这个词。它只写了九点达到三点四米、十点复测时有所回落，所以“九点是峰值”是从这两句推出来的，不是原文的话。"),
+  turn("user", "用九点的两次测量和十点的复测，哪些结论能确认，哪些不能？"),
+  turn("assistant", "能确认的，原文写了：\n\n- 九点水位三点四米；工作人员“重复测量两次并把读数和采集时间写入纸质日志”。\n- 十点复测时“水位有所回落”。\n\n不能确认的，原文没有写：\n\n- 十点的精确水位。原文只说回落，没有给读数。\n- 回落了多少，以及九点那两次测量各自的读数。"),
   turn("user", "下一轮复测打算用什么办法？"),
-  turn("assistant", "原文没有写下一轮复测的办法。它只说记录由自动站每小时写一次，10:00 那次是人工复测。"),
+  turn("assistant", "原文写了办法：“下一轮复测安排在午后，使用同一条测量路线和同一块标尺。”另外，“协调员要求用同一水准面复核，才比较不同时段的测值。”\n\n午后那次复测的结果，原文没有。"),
 ];
 const BODY_ZH = [
   "## 结论",
   "",
-  "当天的峰值是蓝石站 09:00 的 3.4 米，代号「银鹭九」，由自动站记下。10:00 人工复测的结果是水位回落，但没有读数，所以回落了多少不能确认。",
+  "蓝石站九点的水位是三点四米，监测记录代号银鹭九；这个读数重复测量过两次。十点复测时水位有所回落，但原文没有给十点的读数。“九点是峰值”是从这两句推出来的，原文没有这么说。下一轮复测安排在午后，用同一条测量路线和同一块标尺，并用同一水准面复核。",
   "",
   "## 要点",
   "",
-  "- 蓝石站 09:00 水位 3.4 米，是当天自动站记下的最高读数。",
-  "- 10:00 人工复测，记录写的是“水位回落”。",
-  "- 记录由自动站每小时写一次。",
+  "- 九点水位三点四米，重复测量两次，读数和采集时间写入纸质日志。",
+  "- 十点复测时水位有所回落。",
+  "- 下一轮复测在午后，用同一条测量路线和同一块标尺。",
+  "- 协调员要求用同一水准面复核，才比较不同时段的测值。",
   "",
   "## 依据",
   "",
-  "- “蓝石站 09:00 水位 3.4 米，代号「银鹭九」，是当天自动站记下的最高读数。”",
-  "- “水位回落”",
+  "- “蓝石站水位在早上九点达到三点四米，监测记录代号银鹭九。”",
+  "- “重复测量两次并把读数和采集时间写入纸质日志”",
+  "- “水位有所回落”",
+  "- “下一轮复测安排在午后，使用同一条测量路线和同一块标尺。”",
+  "- “协调员要求用同一水准面复核，才比较不同时段的测值。”",
   "",
   "## 还没弄清的",
   "",
-  "- 10:00 的精确水位：原文没有给读数。",
-  "- 下一轮复测用什么办法：原文没有写。",
+  "- 十点的精确水位：原文只说回落，没有给读数。",
+  "- 九点是不是当天的峰值：是推断，原文没有说。",
+  "- 午后那次复测的结果：原文没有。",
 ].join("\n");
 
 describe("K30 a document from a conversation about an item", () => {
@@ -289,6 +296,32 @@ describe("K30 a document from a conversation about an item", () => {
     const bob = await signIn(env, "bob@example.com");
     expect((await write(env, bob.token, id, {})).status).toBe(404);
     expect((await write(env, bob.token, id, { assistant: worker })).status).toBe(404);
+  });
+
+  it("writes a kept conversation of more than twenty rounds from its latest twenty, and says twenty in the heading", async () => {
+    const calls: any[] = [];
+    const env = makeEnv({ ...LLM, ASK_RATE_PER_MINUTE: "100", OUTBOUND: model(calls) });
+    const { ann, id } = await annWithItem(env);
+    for (let n = 1; n <= 22; n++) {
+      expect((await send(env, ann.token, id, { turn_id: tid(n), after: n === 1 ? null : tid(n - 1), question: `ROUND${String(n).padStart(2, "0")} asked` })).status, `round ${n}`).toBe(200);
+    }
+    const r = await write(env, ann.token, id, {});
+    expect(r.status).toBe(200);
+    const asked = [...r.json.markdown.matchAll(/^> (ROUND\d\d) asked$/gm)].map((m) => m[1]);
+    expect(asked).toHaveLength(20);
+    expect(asked[0]).toBe("ROUND03");
+    expect(asked.at(-1)).toBe("ROUND22");
+    expect(r.json.markdown).toContain("from the 20 questions and answers below");
+    expect(r.json.markdown).toContain("### Question 1\n\n> ROUND03 asked");
+    expect(inputOf(written(calls)[0]).conversation).toHaveLength(40);
+    // The same rounds sent as turns give the same file, word for word: the two ways agree.
+    const kept = (await db(env, "SELECT question, answer FROM item_thread_turns WHERE user_id = ? AND item_id = ? AND status = 'answered' ORDER BY seq", ann.userId, id)).slice(-20);
+    const turns = kept.flatMap((t: any) => [turn("user", t.question), turn("assistant", JSON.parse(t.answer).answer)]);
+    const sent = await write(env, ann.token, id, { turns });
+    expect(sent.status).toBe(200);
+    expect(sent.json.markdown).toBe(r.json.markdown);
+    // More than the contract takes is refused, not cut: only a page cuts what it sends.
+    expect((await write(env, ann.token, id, { turns: [turn("user", "one more"), turn("assistant", "answer"), ...turns] })).status).toBe(400);
   });
 
   it("shows the model a long conversation in even shares, and still puts every turn into the file whole", async () => {

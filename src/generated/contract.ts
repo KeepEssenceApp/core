@@ -1320,7 +1320,7 @@ export const CONTRACT: Contract = {
       "body": {
         "type": "object",
         "additionalProperties": false,
-        "description": "Which conversation the document is written from. With `turns`, the one the client holds and sends here; the core writes none of it down. Without `turns`, the one the core keeps for this item and this assistant (`getItemThread`): its answered turns. A core that keeps none, or has none answered for them, answers `conflict`.",
+        "description": "Which conversation the document is written from. With `turns`, the one the client holds and sends here; the core writes none of it down. Without `turns`, the one the core keeps for this item and this assistant (`getItemThread`): its answered turns, and of a conversation longer than `document_max_messages` messages the latest ones, so that both ways give the same file. A core that keeps none, or has none answered for them, answers `conflict`.",
         "properties": {
           "assistant": {
             "type": "string",
@@ -1330,7 +1330,7 @@ export const CONTRACT: Contract = {
             "type": "array",
             "minItems": 2,
             "maxItems": 40,
-            "description": "The conversation the document is written from, oldest first, as the client holds it: a question, its answer, the next question, and so on. It begins with a `user` turn, the roles alternate and it ends with an `assistant` turn.",
+            "description": "The conversation the document is written from, oldest first, as the client holds it: a question, its answer, the next question, and so on. It begins with a `user` turn, the roles alternate and it ends with an `assistant` turn. A client with a longer conversation sends its latest `document_max_messages` messages and tells the user so; more than that is refused, not cut.",
             "items": {
               "type": "object",
               "additionalProperties": false,

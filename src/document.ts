@@ -9,7 +9,7 @@
 //
 // The conversation comes one of two ways (project#4, 7278735461), and the file is the same either way:
 // - the core keeps it, per account, item and assistant, and reads it here (no `turns` in the request:
-//   `conversationOf` of services/thread.ts, the answered turns only);
+//   `conversationOf` of services/thread.ts, the answered turns only, the latest twenty rounds of a longer one);
 // - the client holds it and sends its turns (`turns` in the request). The core writes none of it down.
 // Either way it is one conversation: this user's, about this item, with one assistant.
 import { ASK_KIND, readable, type Turn } from "./ask";
@@ -54,7 +54,10 @@ async function conversationFor(env: Env, userId: string, itemId: string, request
   if (!stored || stored.turns.length === 0) {
     throw err("conflict", "这一条还没有可以写成文稿的问答。", "There are no questions and answers about this item to write from yet.");
   }
-  return stored;
+  // A long conversation is written from its latest rounds, as many as a client may send (project#4, 7279357345):
+  // the two ways give the same file. The heading counts the rounds that were used.
+  const most = LIMITS.document_max_messages - (LIMITS.document_max_messages % 2);
+  return stored.turns.length > most ? { ...stored, turns: stored.turns.slice(stored.turns.length - most) } : stored;
 }
 
 /** The kind the usage of a document is recorded under. It is counted as a question (ASK_KIND). */
