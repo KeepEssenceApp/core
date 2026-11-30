@@ -44,6 +44,7 @@ export const HANDLERS: Record<string, Handler> = {
   searchItems: items.searchItems,
   getItem: items.getItem,
   askAboutItem: items.askAboutItem,
+  writeItemDocument: items.writeItemDocument,
   ...thread,
   updateItem: items.updateItem,
   deleteItem: items.deleteItem,

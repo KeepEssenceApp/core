@@ -41,6 +41,7 @@ export const CONTRACT: Contract = {
     "ask_history_max_messages": 20,
     "ask_history_message_max_chars": 8000,
     "thread_history_max_turns": 10,
+    "document_max_messages": 40,
     "made_assistants_max": 10,
     "assistant_instructions_max_chars": 4000
   },
@@ -1291,6 +1292,67 @@ export const CONTRACT: Contract = {
           "attempt": {
             "type": "integer",
             "minimum": 1
+          }
+        }
+      }
+    },
+    {
+      "operationId": "writeItemDocument",
+      "method": "POST",
+      "path": "/v1/items/{id}/document",
+      "auth": "device",
+      "tier": "read",
+      "tool": null,
+      "readOnly": false,
+      "idempotent": false,
+      "params": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "bodyType": "application/json",
+      "bodyRequired": true,
+      "body": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Which conversation the document is written from. With `turns`, the one the client holds and sends here; the core writes none of it down. Without `turns`, the one the core keeps for this item and this assistant (`getItemThread`): its answered turns, and of a conversation longer than `document_max_messages` messages the latest ones, so that both ways give the same file. A core that keeps none, or has none answered for them, answers `conflict`.",
+        "properties": {
+          "assistant": {
+            "type": "string",
+            "description": "The assistant that answered in the conversation. Its name stands beside each answer in the file. Absent: with `turns`, the worker assistant the core runs; without, the assistant last asked about this item. An assistant that is not one of this user's that answer in the product (the worker assistant the core runs, or one the user made) answers `not_found`."
+          },
+          "turns": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 40,
+            "description": "The conversation the document is written from, oldest first, as the client holds it: a question, its answer, the next question, and so on. It begins with a `user` turn, the roles alternate and it ends with an `assistant` turn. A client with a longer conversation sends its latest `document_max_messages` messages and tells the user so; more than that is refused, not cut.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "role",
+                "text"
+              ],
+              "properties": {
+                "role": {
+                  "type": "string",
+                  "enum": [
+                    "user",
+                    "assistant"
+                  ]
+                },
+                "text": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 8000
+                }
+              }
+            }
           }
         }
       }

@@ -34,6 +34,8 @@ export interface Env {
   ASK_RATE_PER_MINUTE?: string;
   /** How long the answer to one question may take, in milliseconds (default 45000). */
   ASK_TIMEOUT_MS?: string;
+  /** How long writing one document from a conversation may take, in milliseconds (default 60000). */
+  DOCUMENT_TIMEOUT_MS?: string;
   /** How much of an item's text the built-in assistant is shown for a question, in characters (default 60000). */
   ASK_CONTENT_CHARS?: string;
   BODY_MAX_CHARS?: string;
@@ -94,6 +96,7 @@ export const LIMITS = CONTRACT.limits as {
   ask_history_max_messages: number;
   ask_history_message_max_chars: number;
   thread_history_max_turns: number;
+  document_max_messages: number;
   made_assistants_max: number;
   assistant_instructions_max_chars: number;
 };

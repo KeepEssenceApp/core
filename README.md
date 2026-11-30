@@ -169,6 +169,7 @@ npm run typecheck   # 类型检查
 | `ANALYSIS_PER_USER_PER_DAY`、`DIGEST_PER_USER_PER_DAY` | 200、1 | 工作助手每个用户每天的上限 |
 | `ASK_PER_USER_PER_DAY`、`ASK_RATE_PER_MINUTE` | 50、10 | 问内置助手（`POST /v1/items/{id}/ask`）：每个账户每天几问、每台设备每分钟几问 |
 | `ASK_TIMEOUT_MS`、`ASK_CONTENT_CHARS` | 45000、60000 | 一问最多等模型多久；一问最多给模型看这一条的多少字 |
+| `DOCUMENT_TIMEOUT_MS` | 60000 | 把一段问答写成一篇文稿（`POST /v1/items/{id}/document`）最多等模型多久。它算当天的一问，次数和每分钟的上限用上一行的 |
 | `BODY_MAX_CHARS` | 100000 | 抓来的网页正文最多存多少字 |
 | `SAVE_RATE_PER_MINUTE` | 120 | 每台设备每分钟最多存入几次 |
 | `PUBLIC_RATE_PER_10_MIN` | 30 | 不用登录的接口，每个来源地址每 10 分钟最多几次 |
