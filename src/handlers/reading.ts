@@ -39,26 +39,32 @@ async function loadDigest(cx: Cx, day: string): Promise<DigestRow> {
  * One digest. The core stores what the assistant handed in and arranges the two lists now,
  * from what the user did since: a "worth" line the user marked or queued, or whose item a note
  * came out of, moves to the rest. Starting a deep dive moves nothing: it only says the user went.
+ * A line whose item is gone goes by what the user had done with it by then.
  */
 export const getDigest: Handler = async (cx) => {
   const row = await loadDigest(cx, cx.path.day);
   const { worth: lines, entries } = digestParts(row);
   const ids = entries.map((e) => e.item_id);
   const live = new Map<string, { signal: string | null; in_queue: boolean }>();
+  // An archived row still carries the mark it had when it was archived.
+  const archived = new Map<string, string>();
   // Items a note of this user came out of. A note stands on its own, so it still counts when its item is gone.
   const noted = new Set<string>();
   for (let i = 0; i < ids.length; i += 80) {
     const chunk = ids.slice(i, i + 80);
     const marks = chunk.map(() => "?").join(",");
     // One batch, so both answers are of the same moment: storing a note also takes the item out of the queue.
-    const [items, notes] = await cx.env.DB.batch<{ id: string; signal: string | null; q: string | null }>([
+    const [items, notes] = await cx.env.DB.batch<{ id: string; signal: string | null; archived_at: number | null; q: string | null }>([
       cx.env.DB.prepare(
-        `SELECT i.id, i.signal, q.item_id AS q FROM items i LEFT JOIN deep_read_queue q ON q.item_id = i.id AND q.user_id = i.user_id
-         WHERE i.user_id = ? AND i.archived_at IS NULL AND i.id IN (${marks})`,
+        `SELECT i.id, i.signal, i.archived_at, q.item_id AS q FROM items i LEFT JOIN deep_read_queue q ON q.item_id = i.id AND q.user_id = i.user_id
+         WHERE i.user_id = ? AND i.id IN (${marks})`,
       ).bind(cx.user!.id, ...chunk),
       cx.env.DB.prepare(`SELECT DISTINCT item_id AS id FROM notes WHERE user_id = ? AND item_id IN (${marks})`).bind(cx.user!.id, ...chunk),
     ]);
-    for (const r of items.results) live.set(r.id, { signal: r.signal, in_queue: r.q !== null });
+    for (const r of items.results) {
+      if (r.archived_at === null) live.set(r.id, { signal: r.signal, in_queue: r.q !== null });
+      else if (r.signal !== null) archived.set(r.id, r.signal);
+    }
     for (const r of notes.results) noted.add(r.id);
   }
   const lineOf = new Map(lines.map((l) => [l.item_id, l.line]));
@@ -70,14 +76,18 @@ export const getDigest: Handler = async (cx) => {
     // What the user can take back: a mark, or a place in the queue.
     const marked = state ? state.signal !== null || state.in_queue : false;
     const hasNote = noted.has(e.item_id);
-    if (line !== undefined && !marked && !hasNote) {
+    // An item that is gone can be neither marked nor queued any more: its worth line goes by what was written
+    // down when it went, or by the mark still on its archived row. Taken back before it went, it counts again.
+    const mark = archived.get(e.item_id);
+    const before = state || line === undefined ? undefined : (e.handled ?? (mark ? { signal: mark } : undefined));
+    if (line !== undefined && !marked && !hasNote && !before) {
       // A deleted item keeps its line; it just cannot be opened any more.
       worth.push({ item_id: e.item_id, title: e.title, line, verdict: e.verdict ?? undefined, available: state !== undefined, in_queue: false });
     } else {
       rest.push({
         item_id: e.item_id,
         title: e.title,
-        signal: state?.signal ?? null,
+        signal: state?.signal ?? before?.signal ?? null,
         in_queue: state?.in_queue ?? false,
         available: state !== undefined,
         // A line a note keeps here would not move when the mark or the queue place is taken back.
