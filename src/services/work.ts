@@ -626,7 +626,8 @@ function checkAnalysis(r: any, item: ItemRow) {
 export async function getRules(env: Env, actor: AssistantActor, kind: WorkKind) {
   requireStep(actor, kind);
   const user = await getUser(env, actor.userId);
-  const assistants = (await listAssistants(env, user.id)).filter((a) => a.built_in !== "dispatch");
+  // The assistants work can be given to: not the dispatch assistant itself, and not one the user made (it has no steps).
+  const assistants = (await listAssistants(env, user.id)).filter((a) => a.built_in !== "dispatch" && a.built_in !== "made");
   return {
     rules: user.rules,
     preference: user.preference,

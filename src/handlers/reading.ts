@@ -283,7 +283,8 @@ export const getStatus: Handler = async (cx) => {
     cx.env.DB.prepare("SELECT COUNT(*) AS n FROM items WHERE user_id = ? AND archived_at IS NULL AND analysed_at IS NOT NULL AND digest_day IS NULL").bind(user.id),
   ]);
   const busy = new Set(working.results.map((r: any) => r.assistant_id));
-  const assistants = (await listAssistants(cx.env, user.id)).filter((a) => a.built_in !== "dispatch");
+  // The assistants that come for work. One the user made only answers when asked: it never "comes", so it is not here.
+  const assistants = (await listAssistants(cx.env, user.id)).filter((a) => a.built_in !== "dispatch" && a.built_in !== "made");
   let reason: string | null = null;
   if (digest.results.length === 0) {
     if (local.hour < DIGEST_HOUR) reason = "not_yet_time";
