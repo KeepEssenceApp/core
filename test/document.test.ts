@@ -42,33 +42,41 @@ async function annWithItem(env: any, text = TEA, title = "Brewing green tea") {
   return { ann, id };
 }
 
-// The tester's made-up material of 2026-11-30 (project#4): a stream gauge record.
-const STREAM = "溪流自动监测记录\n蓝石站 09:00 水位 3.4 米，代号「银鹭九」。上游白桥站同一时刻 2.1 米。记录由自动站每小时写一次，人工没有复核。";
+// The tester's made-up material of 2026-11-30 (project#4): a stream gauge record, asked about in three rounds. The
+// third is the one asked after coming back to the item.
+const STREAM =
+  "溪流自动监测记录\n蓝石站 09:00 水位 3.4 米，代号「银鹭九」，是当天自动站记下的最高读数。上游白桥站同一时刻 2.1 米。10:00 人工到蓝石站复测，记录只写了「水位回落」，没有写读数。记录由自动站每小时写一次。";
 const TURNS_ZH = [
-  turn("user", "蓝石站九点的水位是多少？依据是哪一句？"),
-  turn("assistant", "蓝石站九点的水位是 3.4 米。依据是原文这一句：“蓝石站 09:00 水位 3.4 米，代号「银鹭九」。”"),
-  turn("user", "这个读数有人复核过吗？\n# 这一行是问题里的字，不是文件的标题"),
-  turn("assistant", "没有。原文写着“人工没有复核”，所以 3.4 米是自动站自己记的数。\n\n- 白桥站同一时刻是 2.1 米。"),
+  turn("user", "当天的峰值是多少？依据是哪一句？"),
+  turn("assistant", "峰值是蓝石站 09:00 的 3.4 米。依据是原文这一句：“蓝石站 09:00 水位 3.4 米，代号「银鹭九」，是当天自动站记下的最高读数。”"),
+  turn("user", "用九点和十点这两次测量，哪些结论能确认，哪些不能？"),
+  turn(
+    "assistant",
+    "能确认的：\n\n- 09:00 蓝石站 3.4 米，这是自动站的读数。\n- 10:00 有人工复测，结果是“水位回落”。\n\n不能确认的：\n\n- 10:00 的精确水位。原文只写了“水位回落”，没有给读数；回落了多少是推断不出来的。",
+  ),
+  turn("user", "下一轮复测打算用什么办法？"),
+  turn("assistant", "原文没有写下一轮复测的办法。它只说记录由自动站每小时写一次，10:00 那次是人工复测。"),
 ];
 const BODY_ZH = [
   "## 结论",
   "",
-  "蓝石站 09:00 的水位是 3.4 米，代号「银鹭九」。这个读数由自动站记下，没有人工复核。",
+  "当天的峰值是蓝石站 09:00 的 3.4 米，代号「银鹭九」，由自动站记下。10:00 人工复测的结果是水位回落，但没有读数，所以回落了多少不能确认。",
   "",
   "## 要点",
   "",
-  "- 蓝石站 09:00 水位 3.4 米。",
-  "- 上游白桥站同一时刻 2.1 米。",
-  "- 记录每小时由自动站写一次。",
+  "- 蓝石站 09:00 水位 3.4 米，是当天自动站记下的最高读数。",
+  "- 10:00 人工复测，记录写的是“水位回落”。",
+  "- 记录由自动站每小时写一次。",
   "",
   "## 依据",
   "",
-  "- “蓝石站 09:00 水位 3.4 米，代号「银鹭九」。”",
-  "- “人工没有复核”",
+  "- “蓝石站 09:00 水位 3.4 米，代号「银鹭九」，是当天自动站记下的最高读数。”",
+  "- “水位回落”",
   "",
   "## 还没弄清的",
   "",
-  "问答里没有说十点以后的读数。",
+  "- 10:00 的精确水位：原文没有给读数。",
+  "- 下一轮复测用什么办法：原文没有写。",
 ].join("\n");
 
 describe("K28 a document from a conversation about an item", () => {
@@ -88,7 +96,12 @@ describe("K28 a document from a conversation about an item", () => {
     // It stands by itself: no image, no link to another file, one title, and the question's own "#" starts no heading.
     expect(r.json.markdown).not.toMatch(/!\[|\]\((?!https:)/);
     expect(r.json.markdown.match(/^# /gm)).toHaveLength(1);
-    expect(r.json.markdown).toContain("> # 这一行是问题里的字，不是文件的标题");
+    // Every round is there, the first and the last too, each question once and in order.
+    expect([...r.json.markdown.matchAll(/^### 问 (\d)\n\n> (.*)$/gm)].map((m) => [m[1], m[2]])).toEqual([
+      ["1", TURNS_ZH[0].text],
+      ["2", TURNS_ZH[2].text],
+      ["3", TURNS_ZH[4].text],
+    ]);
     for (const t of TURNS_ZH) for (const line of t.text.split("\n")) expect(r.json.markdown).toContain(line);
   });
 
