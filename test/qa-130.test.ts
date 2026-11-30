@@ -153,6 +153,23 @@ describe("QA #130: a worth line the user had dealt with stays in the rest when i
       expect(byId(d.worth)[a]).toEqual(stays(a));
       expect(byId(d.worth)[b]).toMatchObject({ available: true });
     });
+
+    it("QA #130: a line that never was a worth line is as before: marked, then deleted, it carries no mark, and nothing is written for it", async () => {
+      const env = makeEnv({ DELETE_COPIES_ON_USER_DELETE: copies });
+      const { ann, itemIds } = await withDigest(env, ["First thought.", "Second thought."], (ids) => [ids[0]]);
+      const [a, b] = itemIds;
+      await mark(env, ann.token, b, "seen");
+      let d = await digest(env, ann.token);
+      expect(d.counts).toEqual({ saved: 2, worth: 1 });
+      expect(d.rest).toEqual([expect.objectContaining({ item_id: b, signal: "seen", available: true, can_restore: false })]);
+      const stored = (await db(env, "SELECT entries FROM digests"))[0].entries;
+      await remove(env, ann.token, b);
+      expect((await db(env, "SELECT entries FROM digests"))[0].entries).toBe(stored);
+      d = await digest(env, ann.token);
+      expect(d.counts).toEqual({ saved: 2, worth: 1 });
+      expect(d.rest).toEqual([expect.objectContaining({ item_id: b, signal: null, in_queue: false, available: false, can_restore: false })]);
+      expect(d.worth.map((w: any) => w.item_id)).toEqual([a]);
+    });
   });
 
   it("QA #130 ②: marked, then the item reaches its own expires_at", async () => {
@@ -362,21 +379,6 @@ describe("QA #130: a worth line the user had dealt with stays in the rest when i
     expect(strip(JSON.parse(last.entries))).toEqual(JSON.parse(first.entries));
     const noted = JSON.parse(last.entries).filter((x: any) => Object.keys(x).length > 3).map((x: any) => x.item_id);
     expect(noted.sort()).toEqual([b, d4, e].sort());
-  });
-
-  it("QA #130: a line that never was a worth line is as before: marked, then deleted, it carries no mark", async () => {
-    const env = makeEnv();
-    const { ann, itemIds } = await withDigest(env, ["First thought.", "Second thought."], (ids) => [ids[0]]);
-    const [a, b] = itemIds;
-    await mark(env, ann.token, b, "seen");
-    let d = await digest(env, ann.token);
-    expect(d.counts).toEqual({ saved: 2, worth: 1 });
-    expect(d.rest).toEqual([expect.objectContaining({ item_id: b, signal: "seen", available: true, can_restore: false })]);
-    await remove(env, ann.token, b);
-    d = await digest(env, ann.token);
-    expect(d.counts).toEqual({ saved: 2, worth: 1 });
-    expect(d.rest).toEqual([expect.objectContaining({ item_id: b, signal: null, in_queue: false, available: false, can_restore: false })]);
-    expect(d.worth.map((w: any) => w.item_id)).toEqual([a]);
   });
 
   it("QA #130: one hourly run settles several lines of one digest and the lines of another person's digest, each from its own item", async () => {
