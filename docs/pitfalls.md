@@ -99,7 +99,7 @@
 - 只有直接读取给 `heading`。读取服务（jina、firecrawl、runner）回来的页面没有标题时照旧用正文第一句；`text/plain`（比如同一份 RFC 的 `.txt`）也照旧，没有标记可读。只是个外壳的页面（字太少）不交标题元素，条目保留原来的标题。
 - **只管新存的**：已经存成 `Network Working Group D.` 的条目不改（改线上数据要另外请示）。
 
-验证载体：自动测试（`test/qa-134.test.ts`，页面是照公开 RFC 页的结构编的，名字和句子是替身）。另外在本机把公开的 RFC 2606 原页（9,569 字节）原样过了一遍同一条存入路径：修复前 `Network Working Group D.`，修复后 `Reserved Top Level DNS Names`；这一条没有进仓库。本地真实 Core 和线上还没验。
+验证载体：自动测试（`test/qa-134.test.ts`，页面是照公开 RFC 页的结构编的：标题和第一行页眉里的缩写照报告里的写，所以修复前后正好是报告里那一对；作者、编号、日期和句子是替身）。另外在本机把公开的 RFC 2606 原页（9,569 字节）原样过了一遍同一条存入路径：修复前 `Network Working Group D.`，修复后 `Reserved Top Level DNS Names`；这一条没有进仓库。本地真实 Core 和线上还没验。
 
 ## 解读的语言
 

@@ -4,16 +4,18 @@
 // Now the first <h1> with words in it is read, and failing that the first element of class "h1"; only then the first
 // sentence. Nothing above that changes: a title the client sent, then og:title, then <title>.
 // Every page here is made up. MEMO has the markup of a public RFC page as the RFC editor serves it (one <pre> from
-// the first byte, no <html>, <head> or <title>, the title in <span class="h1"> after the header lines); the names,
-// numbers and sentences in it are stand-ins.
+// the first byte, no <html>, <head> or <title>, the title in <span class="h1"> after the header lines). Its title and
+// the initial in its first header line are those of the report (RFC 2606), so the test holds the reported pair:
+// "Network Working Group D." before, "Reserved Top Level DNS Names" after. The authors, numbers, dates and sentences
+// are stand-ins.
 import { describe, expect, it } from "vitest";
 import { firstSentence } from "../src/util";
 import { call, db, idem, makeEnv, signIn, type Outbound } from "./helpers";
 
-const MEMO_TITLE = "Reserved Names for Made-up Examples";
+const MEMO_TITLE = "Reserved Top Level DNS Names";
 /** What the header block gives as a "first sentence": it ends at the full stop of the first author's initial. */
-const MEMO_HEADER_SENTENCE = "Network Working Group Q.";
-const MEMO_PRE = `<pre>Network Working Group                                       Q. Sample
+const MEMO_HEADER_SENTENCE = "Network Working Group D.";
+const MEMO_PRE = `<pre>Network Working Group                                       D. Sample
 Request for Comments: 9999                                  R. Madeup
 BCP: 99                                                    March 2001
 Category: Best Current Practice
@@ -112,7 +114,7 @@ describe("core#33: a page with no title of its own takes the formal title in its
     expect(r.from).toBe("fetch");
     expect(r.state).toBe("done");
     // The text is what it was: the header lines open it, and the first sentence of it is still the header's.
-    expect(r.body.startsWith("Network Working Group Q. Sample Request for Comments: 9999 R. Madeup BCP: 99 March 2001 Category: Best Current Practice " + MEMO_TITLE + " Status of this Memo")).toBe(true);
+    expect(r.body.startsWith("Network Working Group D. Sample Request for Comments: 9999 R. Madeup BCP: 99 March 2001 Category: Best Current Practice " + MEMO_TITLE + " Status of this Memo")).toBe(true);
     expect(firstSentence(r.body)).toBe(MEMO_HEADER_SENTENCE);
     expect(r.body).toContain("Names for Testing, & Documentation Examples");
   });
