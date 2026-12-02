@@ -261,10 +261,12 @@ describe("K19 connecting an assistant", () => {
     expect((await call(env, "GET", "/v1/assistant/work", { token: other.access })).status).toBe(401);
   });
 
-  it("K19 oauth: there is no fixed-credential path", async () => {
+  it("K19 oauth: the only fixed credential is the connect credential; an allow-page assistant gets nothing outside the flow and its access lasts one hour", async () => {
     const env = makeEnv();
     const ann = await signIn(env);
-    // The contract has no operation that creates an assistant or hands out a credential outside the flow.
+    // The contract has one operation that hands out a credential outside the flow, for the manage tier (test/connect-credential.test.ts).
+    const outside = CONTRACT.operations.filter((o) => o.method === "POST" && o.path.startsWith("/v1/assistants"));
+    expect(outside.map((o) => `${o.operationId} ${o.path} ${o.auth} ${o.tier}`)).toEqual(["createConnectCredential /v1/assistants/credentials device manage"]);
     expect(CONTRACT.operations.some((o) => o.method === "POST" && o.path === "/v1/assistants")).toBe(false);
     expect((await call(env, "POST", "/v1/assistants", { token: ann.token, body: { name: "Keyed" } })).status).toBe(405);
     // A device credential, the admin secret or an invented value do not work as an assistant credential.

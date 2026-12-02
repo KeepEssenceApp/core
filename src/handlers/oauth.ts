@@ -1,14 +1,14 @@
 // The authorization server for assistants: metadata (RFC 8414, RFC 9728), dynamic registration
 // (RFC 7591), client metadata documents, authorization code with PKCE (S256), opaque access
 // credentials (one hour, stored hashed), refresh rotation with reuse detection, revocation.
-// There is no fixed-credential path.
+// The one fixed credential, the connect credential, is created in handlers/settings.ts; here it can only be given up.
 import { CONTRACT } from "../generated/contract";
 import { HOUR, MINUTE, now } from "../clock";
 import { num, outbound, type Env } from "../env";
-import { err } from "../errors";
+import { ApiError, err } from "../errors";
 import { ok, type AssistantRow, type Cx, type Handler, type Result, type Step } from "../types";
 import { b64url, newId, parseJson, randomToken, sha256Hex } from "../util";
-import { dropAssistantCredentials, isSuspended } from "../services/accounts";
+import { dropAssistantCredentials, getUser, hasConnectCredential, isSuspended, revokeAssistant } from "../services/accounts";
 import { isPublicUrl } from "../services/fetchpage";
 import { ipKey, rateLimit } from "../services/guard";
 
@@ -305,13 +305,35 @@ export const token: Handler = async (cx) => {
   return issue(cx.env, row.user_id, assistant, row.client_id);
 };
 
-/** RFC 7009: always 200. The assistant loses its credentials and its claims go back. */
+/**
+ * RFC 7009: always 200, whatever was presented, so the answer never says whether a value was known.
+ *
+ * - A refresh or an access credential of an assistant connected through the allow page: the assistant loses its
+ *   credentials and its claims go back. It stays in the list, because it can come back through the allow page.
+ * - A connect credential: there is one per assistant and it cannot be issued again, so an assistant without it could
+ *   never connect. Giving it up is therefore the same as the user revoking the assistant (`revokeAssistant`): it
+ *   leaves the lists, its claims go back, and the steps and waiting items it was the default for fall back.
+ */
 export const revoke: Handler = async (cx) => {
   await rateLimit(cx.env, `oauth-revoke:${await ipKey(cx.env, cx.request)}`, num(cx.env.PUBLIC_RATE_PER_10_MIN, 30) * 10, 10 * MINUTE);
   const hash = await sha256Hex(String(cx.body.token ?? ""));
   const row =
     (await cx.env.DB.prepare("SELECT user_id, assistant_id FROM oauth_refresh WHERE credential_hash = ?").bind(hash).first<any>()) ??
     (await cx.env.DB.prepare("SELECT user_id, assistant_id FROM oauth_access WHERE credential_hash = ?").bind(hash).first<any>());
-  if (row) await dropAssistantCredentials(cx.env, row.user_id, row.assistant_id);
+  if (row) {
+    const assistant = await liveAssistant(cx.env, row.user_id, row.assistant_id);
+    if (assistant && hasConnectCredential(assistant)) {
+      try {
+        await revokeAssistant(cx.env, await getUser(cx.env, row.user_id), assistant);
+      } catch (e) {
+        // A refusal with a meaning of its own must not turn this answer into something other than 200: the
+        // credential that was given up stops working all the same. Anything else (the database) is a real failure.
+        if (!(e instanceof ApiError)) throw e;
+        await dropAssistantCredentials(cx.env, row.user_id, row.assistant_id);
+      }
+    } else {
+      await dropAssistantCredentials(cx.env, row.user_id, row.assistant_id);
+    }
+  }
   return { status: 200, body: {} };
 };

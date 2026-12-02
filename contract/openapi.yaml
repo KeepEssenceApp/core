@@ -20,6 +20,11 @@ info:
       `x-step` is the assistant step it needs: a step name, several separated by `|` (any one
       is enough), `kind` or `for` (the step named by that field of the request or of the claim),
       or `any`. An assistant calling outside its steps gets 403.
+    - An assistant sends an access credential from the authorization server, which its own side
+      receives, keeps and renews. As a fallback, an assistant the user runs themselves that can
+      only be given a fixed request header sends a connect credential
+      (`createConnectCredential`). Both are bearer values and both are bound to one assistant
+      of one user, with that assistant's steps.
     - On the assistant endpoint the tool list holds only the tools the assistant's steps allow.
       A tool takes the operation's path and query parameters by name and the body fields at the
       top level; the `Idempotency-Key` header becomes the argument `idempotency_key`.
@@ -81,6 +86,7 @@ x-limits:
   notify_max_wait_seconds: 600
   text_max_chars: 200000
   feedback_per_user_per_day: 20
+  connect_credentials_per_user_per_day: 10
 
 # One copy of the rules every client shares (served by GET /v1/meta).
 x-shared-rules:
@@ -1128,6 +1134,58 @@ paths:
                   assistants: { type: array, items: { $ref: "#/components/schemas/Assistant" } }
                   connect_url: { type: string, format: uri, description: The address to enter in an assistant. The same for everyone; not a credential. }
 
+  /v1/assistants/credentials:
+    post:
+      tags: [settings]
+      operationId: createConnectCredential
+      summary: Create an assistant the user runs themselves, with a fixed connect credential.
+      description: |
+        The fallback way to connect. The default is the allow page: the assistant's side starts
+        the authorization itself, the user confirms on the allow page, and the assistant's side
+        receives, keeps and renews its own credential, which the user never handles. This
+        operation is only for an assistant the user runs themselves that cannot start that
+        authorization and can only be given the connect address and a fixed
+        `Authorization: Bearer` request header.
+
+        The assistant exists at once, with `connected_at` set and `last_seen_at` null until it
+        first comes. `kind` and `steps` follow the rules of the allow page: a `chat` assistant
+        can only have `deep_dive`; `triage` is never given; duplicates in `steps` count once.
+
+        This response is the only time the connect credential is given. The core keeps a hash
+        of it; no other response holds it and it cannot be looked up. It does not expire and is
+        not renewed: it works until the assistant is revoked (`revokeAssistant`) or the account
+        is suspended or deleted, and then stops at once. It cannot be replaced in place: revoke
+        the assistant and create another.
+
+        Only a device with the manage tier may call this: a device below it gets 403. An
+        assistant's credential of either kind is not a device credential, so it gets 401 here
+        as on every operation for devices. At most `connect_credentials_per_user_per_day` are
+        created for one user in a day.
+      x-tier: manage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, kind, steps]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 40, description: Unique among the user's assistants. }
+                kind: { $ref: "#/components/schemas/AssistantKind" }
+                steps: { type: array, minItems: 1, maxItems: 5, items: { $ref: "#/components/schemas/Step" } }
+      responses:
+        "201":
+          description: "Created. Sent with `Cache-Control: no-store`."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ConnectCredentialGrant" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
+
   /v1/assistants/{id}:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }
@@ -1226,6 +1284,7 @@ paths:
       summary: Is there work for this assistant. A plain request; no model and no tool call needed.
       security:
         - assistantCredential: []
+        - connectCredential: []
       responses:
         "200":
           description: Work waiting, by kind
@@ -1254,6 +1313,7 @@ paths:
       summary: Claim up to 10 pieces of work of one kind. A claim lasts 30 minutes.
       security:
         - assistantCredential: []
+        - connectCredential: []
       requestBody:
         required: true
         content:
@@ -1283,6 +1343,7 @@ paths:
       summary: Extend a claim by another 30 minutes. Only its holder may.
       security:
         - assistantCredential: []
+        - connectCredential: []
       responses:
         "200":
           description: The claim
@@ -1302,6 +1363,7 @@ paths:
       summary: Put the work back.
       security:
         - assistantCredential: []
+        - connectCredential: []
       responses:
         "204": { description: Released }
 
@@ -1319,6 +1381,7 @@ paths:
         expired is still accepted unless another claim already submitted that piece.
       security:
         - assistantCredential: []
+        - connectCredential: []
       parameters:
         - { $ref: "#/components/parameters/IdempotencyKey" }
       requestBody:
@@ -1366,6 +1429,7 @@ paths:
       summary: The user's rules and the settings that matter for one kind of work.
       security:
         - assistantCredential: []
+        - connectCredential: []
       parameters:
         - { name: kind, in: query, required: true, schema: { $ref: "#/components/schemas/WorkKind" } }
       responses:
@@ -1387,6 +1451,7 @@ paths:
       summary: What an assistant needs to work on one item.
       security:
         - assistantCredential: []
+        - connectCredential: []
       parameters:
         - name: for
           in: query
@@ -1413,6 +1478,7 @@ paths:
       summary: The analyses to summarise for a day, including earlier days that were missed.
       security:
         - assistantCredential: []
+        - connectCredential: []
       responses:
         "200":
           description: Context
@@ -1430,6 +1496,7 @@ paths:
       summary: Find text in the user's daily digests and notes, as context for work.
       security:
         - assistantCredential: []
+        - connectCredential: []
       parameters:
         - { name: q, in: query, required: true, schema: { type: string, minLength: 1, maxLength: 100 } }
         - { $ref: "#/components/parameters/Limit" }
@@ -1463,6 +1530,7 @@ paths:
       summary: What the user could dig into now. Optionally narrowed by words.
       security:
         - assistantCredential: []
+        - connectCredential: []
       parameters:
         - { name: q, in: query, schema: { type: string, maxLength: 100 } }
       responses:
@@ -1495,6 +1563,7 @@ paths:
       summary: Record that a deep dive on one item started in this assistant, only when the user asked for it.
       security:
         - assistantCredential: []
+        - connectCredential: []
       requestBody:
         required: true
         content:
@@ -1525,6 +1594,7 @@ paths:
       summary: Save what came out of a deep dive as a note, only after the user said so.
       security:
         - assistantCredential: []
+        - connectCredential: []
       parameters:
         - { $ref: "#/components/parameters/IdempotencyKey" }
       requestBody:
@@ -1570,6 +1640,15 @@ paths:
       tags: [authorization]
       operationId: getProtectedResourceMetadata
       summary: Protected resource metadata (RFC 9728) for the assistant endpoint.
+      security: []
+      responses:
+        "200": { description: Metadata, content: { application/json: { schema: { type: object } } } }
+
+  /.well-known/oauth-protected-resource/mcp:
+    get:
+      tags: [authorization]
+      operationId: getProtectedResourceMetadataForEndpoint
+      summary: The same protected resource metadata, at the address RFC 9728 forms from the path of the assistant endpoint.
       security: []
       responses:
         "200": { description: Metadata, content: { application/json: { schema: { type: object } } } }
@@ -1663,6 +1742,7 @@ paths:
       summary: The assistant endpoint (Streamable HTTP, JSON-RPC 2.0). Offers every `x-mcp-tool` operation as a tool.
       security:
         - assistantCredential: []
+        - connectCredential: []
       requestBody:
         required: true
         content:
@@ -1699,6 +1779,10 @@ components:
       type: http
       scheme: bearer
       description: The `poll_secret` returned when the short code was created.
+    connectCredential:
+      type: http
+      scheme: bearer
+      description: A connect credential from `createConnectCredential`, for an assistant the user runs themselves. Fixed; it works until the assistant is revoked.
     assistantCredential:
       type: oauth2
       description: An assistant's access credential from the authorization server.
@@ -2049,7 +2133,7 @@ components:
 
     Assistant:
       type: object
-      required: [id, name, kind, steps, built_in]
+      required: [id, name, kind, steps, built_in, fixed_credential]
       properties:
         id: { type: string }
         name: { type: string }
@@ -2058,7 +2142,15 @@ components:
         built_in: { type: boolean }
         connected_at: { type: [string, "null"], format: date-time }
         last_seen_at: { type: [string, "null"], format: date-time }
-        runs_at: { type: [string, "null"], description: Where the content is sent. }
+        runs_at: { type: [string, "null"], description: "Where the content is sent. Null for an assistant with a connect credential: the core does not know where it runs." }
+        fixed_credential: { type: boolean, description: "True for an assistant that was created with a connect credential, false for every other one, the built-in ones included. Always sent." }
+
+    ConnectCredentialGrant:
+      type: object
+      required: [credential, assistant]
+      properties:
+        credential: { type: string, description: "The connect credential, given this once. Sent by the assistant as the bearer value. It starts with `ke_` followed by 43 characters of the URL-safe base64 alphabet (32 random bytes)." }
+        assistant: { $ref: "#/components/schemas/Assistant" }
 
     Settings:
       type: object
