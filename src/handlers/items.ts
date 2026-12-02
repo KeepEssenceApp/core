@@ -8,7 +8,7 @@ import { listAssistants } from "../services/accounts";
 import { assetText, deleteIfUnreferenced, isTextType, refStatement, type AssetRow } from "../services/assets";
 import { keepHandledLines } from "../services/digests";
 import { cancelJob } from "../services/fetchers";
-import { idempotent, rateLimit } from "../services/guard";
+import { idempotent, rateLimit, type Answer } from "../services/guard";
 import { withoutSiteTag } from "../services/pagerules";
 import {
   bodyMaxChars,
@@ -40,7 +40,7 @@ function saveResult(cx: Cx, status: "saved" | "duplicate", itemId: string, key: 
   };
 }
 
-async function save(cx: Cx): Promise<Result> {
+async function save(cx: Cx, answer: Answer): Promise<Result> {
   const env = cx.env;
   const user = cx.user!;
   const b = cx.body as { kind: ItemRow["kind"]; url?: string; title?: string; text?: string; asset_id?: string; entry?: string };
@@ -91,6 +91,10 @@ async function save(cx: Cx): Promise<Result> {
   const fetchNeeded = b.kind === "link" && (!text || !clientTitle);
   const source = cx.device!.client + (b.entry ? "/" + b.entry.replace(/[^\w.-]/g, "").slice(0, 40) : "");
   const days = LIMITS.item_expiry_default_days;
+  // Over quota the item is in and its bytes are not. The sentence names what was not stored by the item's kind: a picture is
+  // "the image", anything else (a PDF, a text file) is "the file". `image_stored` stays the one flag for both.
+  const skippedKey = b.kind === "image" ? "saved_image_skipped_quota" : "saved_file_skipped_quota";
+  const saved = ok(saveResult(cx, "saved", id, imageStored === false ? skippedKey : "saved", imageStored), 201);
   const statements = [
     env.DB.prepare(
       `INSERT INTO items (id, user_id, kind, url, url_key, title, title_from, site, opening, body, asset_id, source, content_unavailable,
@@ -119,6 +123,8 @@ async function save(cx: Cx): Promise<Result> {
     ),
     env.DB.prepare("INSERT INTO item_tags (item_id, user_id, kind, value, set_by) VALUES (?, ?, 'source', ?, 'core')").bind(id, user.id, source),
     countStatement(env, user, "saved", source, t),
+    // The key's answer goes in with the item: a retry under the same key finds both or neither (core#39).
+    answer(saved),
   ];
   if (imageStored) statements.push(refStatement(env, user.id, asset!.id, 1));
   try {
@@ -136,15 +142,12 @@ async function save(cx: Cx): Promise<Result> {
     const job = fetchItemContent(env, { id, user_id: user.id, url: b.url!, title, title_from: clientTitle ? "client" : "derived", body: text || null }).catch(() => {});
     if (cx.exec) cx.exec.waitUntil(job);
   }
-  // Over quota the item is in and its bytes are not. The sentence names what was not stored by the item's kind: a picture is
-  // "the image", anything else (a PDF, a text file) is "the file". `image_stored` stays the one flag for both.
-  const skippedKey = b.kind === "image" ? "saved_image_skipped_quota" : "saved_file_skipped_quota";
-  return ok(saveResult(cx, "saved", id, imageStored === false ? skippedKey : "saved", imageStored), 201);
+  return saved;
 }
 
 export const saveItem: Handler = async (cx) => {
   await rateLimit(cx.env, `save:${cx.device!.id}`, num(cx.env.SAVE_RATE_PER_MINUTE, 120), MINUTE);
-  return idempotent(cx.env, cx.user!.id, "saveItem", cx.idemKey, () => save(cx));
+  return idempotent(cx.env, cx.user!.id, "saveItem", cx.idemKey, (answer) => save(cx, answer));
 };
 
 async function names(cx: Cx) {

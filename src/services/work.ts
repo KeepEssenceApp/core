@@ -385,12 +385,26 @@ const REASONS = {
   not_queued: { zh: "这一条已经不在队列里", en: "the item is no longer in the queue" },
 } as const;
 
+export interface Outcomes {
+  outcomes: { ref: string; accepted: boolean; reason?: string }[];
+}
+
 /**
  * Hands results back for a claim. Format problems refuse the whole request (invalid_result) and
  * nothing is stored. Otherwise each result gets an outcome. Handing the same piece in twice
  * returns the first outcome and stores nothing new.
+ * `withOutcomes` adds one statement to the batch that stores the hand-in: the answer of the request's
+ * Idempotency-Key, so that the hand-in and the answer are stored together (core#39).
  */
-export async function submitResults(env: Env, actor: AssistantActor, claimId: string, results: any[], usage: UsageInput | undefined, lang: Lang) {
+export async function submitResults(
+  env: Env,
+  actor: AssistantActor,
+  claimId: string,
+  results: any[],
+  usage: UsageInput | undefined,
+  lang: Lang,
+  withOutcomes?: (answer: Outcomes) => D1PreparedStatement,
+): Promise<Outcomes> {
   const claim = await ownClaim(env, actor, claimId);
   requireStep(actor, claim.kind);
   const user = await getUser(env, actor.userId);
@@ -591,9 +605,11 @@ export async function submitResults(env: Env, actor: AssistantActor, claimId: st
        AND (SELECT COUNT(*) FROM submissions WHERE user_id = ?2 AND claim_id = ?1) >= ?3`,
     ).bind(claim.id, user.id, refs.size),
   );
-  await env.DB.batch(statements);
   // Outcomes in the order the results were sent.
-  return { outcomes: results.map((r) => outcomes.find((o) => o.ref === refOf(r))!) };
+  const answer: Outcomes = { outcomes: results.map((r) => outcomes.find((o) => o.ref === refOf(r))!) };
+  if (withOutcomes) statements.push(withOutcomes(answer));
+  await env.DB.batch(statements);
+  return answer;
 }
 
 /** The four fixed fields of an analysis, checked beyond what the schema can say. */

@@ -61,8 +61,10 @@ export interface NewNote {
 /**
  * Stores a note. If it came out of an item, the note remembers the item's title, address and
  * digest day (so it stands on its own after the item is gone), and the item leaves the queue.
+ * `withNote` adds one statement to the batch that stores the note: the answer of the request's
+ * Idempotency-Key, so that the note and the answer are stored together (core#39).
  */
-export async function createNote(env: Env, user: UserRow, input: NewNote): Promise<NoteRow> {
+export async function createNote(env: Env, user: UserRow, input: NewNote, withNote?: (note: NoteRow) => D1PreparedStatement): Promise<NoteRow> {
   const t = now();
   const item = input.itemId ? await liveItem(env, user.id, input.itemId) : null;
   if (input.itemId && !item) throw err("not_found");
@@ -102,6 +104,7 @@ export async function createNote(env: Env, user: UserRow, input: NewNote): Promi
     ...assetIds.map((id) => refStatement(env, user.id, id, 1)),
   ];
   if (item) statements.push(...leaveQueueStatements(env, user.id, item.id));
+  if (withNote) statements.push(withNote(note));
   await env.DB.batch(statements);
   // The quick-find index is best effort: without it the lookup falls back to LIKE.
   try {
