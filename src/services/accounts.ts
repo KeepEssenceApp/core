@@ -271,6 +271,14 @@ export async function revokeAssistant(env: Env, user: UserRow, assistant: Assist
   ]);
 }
 
+/**
+ * An assistant created with a connect credential. No column says so: it is the one that is neither
+ * built in nor connected through the allow page (which always records the client that asked).
+ */
+export function hasConnectCredential(a: Pick<AssistantRow, "built_in" | "client_id">): boolean {
+  return a.built_in === null && a.client_id === null;
+}
+
 /** Drops every credential of an assistant and puts its claims back, without removing it from the list. */
 export async function dropAssistantCredentials(env: Env, userId: string, assistantId: string): Promise<void> {
   await env.DB.batch([

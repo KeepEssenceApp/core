@@ -5,7 +5,7 @@ import { err } from "../errors";
 import { addMonths, localDay, validTimezone } from "../time";
 import { NO_CONTENT, ok, type AssistantRow, type Cx, type Handler, type Step, type UserRow } from "../types";
 import { iso, newId, parseJson, randomToken, sha256Hex } from "../util";
-import { getUser, listAssistants, revokeAssistant } from "../services/accounts";
+import { getUser, hasConnectCredential, listAssistants, revokeAssistant } from "../services/accounts";
 import { rateLimit } from "../services/guard";
 import { calendarMonth, type CalendarMonth } from "./reading";
 
@@ -105,14 +105,6 @@ export function assistantView(a: AssistantRow) {
   };
 }
 
-/**
- * An assistant created with a connect credential. No column says so: it is the one that is neither
- * built in nor connected through the allow page (which always records the client that asked).
- */
-export function hasConnectCredential(a: Pick<AssistantRow, "built_in" | "client_id">): boolean {
-  return a.built_in === null && a.client_id === null;
-}
-
 /** Lets a leak scanner recognise a connect credential: the prefix, then 32 random bytes in base64url (43 characters). */
 export const CONNECT_CREDENTIAL_PREFIX = "ke_";
 
@@ -139,7 +131,10 @@ export const createConnectCredential: Handler = async (cx) => {
   if (kind === "chat" && steps.some((s) => s !== "deep_dive")) throw err("bad_request", "对话型助手只能深挖。", "A chat assistant can only deep dive.");
   if (steps.length === 0) throw err("bad_request", "至少要允许一步。", "At least one step must be allowed.");
   const taken = err("conflict", "已经有一只助手叫这个名字。", "Another assistant already has this name.");
-  // Asked first, so that a name already in use does not count towards the day's limit.
+  // The day's limit counts the attempts that get as far as the issuing below. Asked first, so that a name already
+  // in use when asked is refused without counting, like a request that breaks the rules above. What is counted is
+  // not given back: the later of two requests that arrive at once with the same new name (409 from the unique
+  // index), a batch that fails to write, and a later revocation each keep their place until the next UTC day.
   const same = await cx.env.DB.prepare("SELECT 1 FROM assistants WHERE user_id = ? AND name = ? AND revoked_at IS NULL").bind(user.id, name).first();
   if (same) throw taken;
   await rateLimit(cx.env, `connect-credential:${user.id}`, LIMITS.connect_credentials_per_user_per_day, DAY);

@@ -10,7 +10,7 @@ import { runHourly } from "../src/cron";
 import { LIMITS } from "../src/env";
 import { CONNECT_CREDENTIAL_EXPIRES_AT } from "../src/handlers/settings";
 import { check } from "../src/validate";
-import { ADMIN, T0, analysis, call, claim, connectAssistant, connectDevice, coreTriage, db, leap, makeEnv, rpc, saveText, sha256Hex, signIn, submit, tool, type Reply, type Session } from "./helpers";
+import { ADMIN, T0, analysis, call, claim, connectAssistant, connectDevice, coreTriage, db, leap, makeEnv, refresh, rpc, saveText, sha256Hex, signIn, submit, tool, type Reply, type Session } from "./helpers";
 
 const doc = parse(raw);
 
@@ -40,12 +40,53 @@ const toolNames = async (env: any, token: string) => (await rpc(env, token, "too
 const candidates = (env: any, token: string) => call(env, "GET", "/v1/assistant/deep-dive-candidates", { token });
 const listed = async (env: any, session: Session) => (await call(env, "GET", "/v1/assistants", { token: session.token })).json.assistants as any[];
 
-async function everyTable(env: any): Promise<string> {
+async function everyTable(env: any, except: string[] = []): Promise<string> {
   const tables = (await db(env, "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' AND name NOT LIKE 'notes_fts%' AND name NOT LIKE 'd1_%'")).map((t) => t.name);
   expect(tables.length).toBeGreaterThan(20);
   let dump = "";
-  for (const t of tables) dump += JSON.stringify(await db(env, `SELECT * FROM ${t}`));
+  for (const t of tables.filter((name) => !except.includes(name))) dump += `${t}:` + JSON.stringify(await db(env, `SELECT * FROM ${t}`));
   return dump;
+}
+
+const giveUp = (env: any, token: string | undefined): Promise<Reply> => call(env, "POST", "/oauth/revoke", { form: token === undefined ? {} : { token } });
+
+/**
+ * A user whose scheduled connect-credential assistant is in the middle of things: it is the default for analysis, deep
+ * read and deep dive, it holds a claim on an item and one on a queued item, and another item waits for it.
+ */
+async function busyBot(env: any, email: string): Promise<{ user: Session; bot: { credential: string; id: string } }> {
+  const user = await signIn(env, email);
+  const bot = await created(env, user, { name: "Night bot", kind: "scheduled", steps: ["analysis", "deep_read", "deep_dive"] });
+  const roles = await call(env, "PATCH", "/v1/settings", { token: user.token, body: { roles: { analysis: bot.id, deep_read: bot.id, deep_dive: bot.id } } });
+  if (roles.status !== 200) throw new Error("roles failed " + roles.status);
+  await saveText(env, user.token, "Claimed by the bot.", "Claimed");
+  const queued = await saveText(env, user.token, "Queued for the bot.", "Queued");
+  await saveText(env, user.token, "Waiting for the bot.", "Waiting");
+  await coreTriage(env);
+  await call(env, "PUT", `/v1/deep-read-queue/${queued}`, { token: user.token });
+  await claim(env, bot.credential, "analysis", 1);
+  await claim(env, bot.credential, "deep_read");
+  return { user, bot };
+}
+
+/** Everything a revocation is to change, with ids replaced by what they stand for, so two accounts can be compared. */
+async function after(env: any, user: Session, botId: string) {
+  const assistants = await listed(env, user);
+  const who = (id: string | null) => (id === null ? null : id === botId ? "the bot" : (assistants.find((a) => a.id === id)?.name ?? "someone not in the list"));
+  const roles = (await call(env, "GET", "/v1/settings", { token: user.token })).json.roles as Record<string, string | null>;
+  const devices = (await call(env, "GET", "/v1/devices", { token: user.token })).json.devices as any[];
+  return {
+    listed: assistants.map((a) => a.name),
+    among_devices: devices.some((d) => d.id === botId),
+    row: (await db(env, "SELECT revoked_at IS NOT NULL AS revoked FROM assistants WHERE id = ?", botId))[0],
+    access: (await db(env, "SELECT 1 FROM oauth_access WHERE assistant_id = ?", botId)).length,
+    refresh: (await db(env, "SELECT 1 FROM oauth_refresh WHERE assistant_id = ?", botId)).length,
+    codes: (await db(env, "SELECT 1 FROM oauth_codes WHERE assistant_id = ?", botId)).length,
+    claims: (await db(env, "SELECT kind, status FROM claims WHERE user_id = ? ORDER BY kind", user.userId)).map((c) => `${c.kind} ${c.status}`),
+    items: (await db(env, "SELECT title, claim_id, dispatch_to FROM items WHERE user_id = ? ORDER BY title", user.userId)).map((i) => ({ title: i.title, claimed: i.claim_id !== null, dispatch_to: who(i.dispatch_to) })),
+    queue: (await db(env, "SELECT claim_id FROM deep_read_queue WHERE user_id = ?", user.userId)).map((q) => q.claim_id !== null),
+    roles: Object.fromEntries(Object.entries(roles).map(([step, id]) => [step, who(id)])),
+  };
 }
 
 describe("K19 connect credential: the fallback for an assistant that can only be given a fixed request header", () => {
@@ -411,11 +452,12 @@ describe("K19 connect credential: the fallback for an assistant that can only be
     expect((await call(env, "DELETE", `/v1/devices/${viaDevices.id}`, { token: ann.token })).status).toBe(204);
     expect((await candidates(env, viaDevices.credential)).status).toBe(401);
 
-    // Whoever holds it can also give it up at the revocation endpoint; it stops working there too.
+    // Whoever holds it can also give it up at the revocation endpoint: that revokes the assistant too (the tests further down).
     const givenUp = await created(env, ann, { ...CHAT, name: "Third bot" });
-    expect((await call(env, "POST", "/oauth/revoke", { form: { token: givenUp.credential } })).status).toBe(200);
+    expect((await giveUp(env, givenUp.credential)).status).toBe(200);
     expect((await candidates(env, givenUp.credential)).status).toBe(401);
     expect(await db(env, "SELECT 1 FROM oauth_access WHERE assistant_id = ?", givenUp.id)).toEqual([]);
+    expect((await listed(env, ann)).map((a) => a.name)).toEqual(["Built-in assistant"]);
   });
 
   it("K19 connect credential: it reads only the account that created it, and another account can neither see nor revoke the assistant", async () => {
@@ -527,6 +569,183 @@ describe("K19 connect credential: the fallback for an assistant that can only be
     expect(await db(env, "SELECT 1 FROM oauth_access WHERE user_id = ?", bob.userId)).toEqual([]);
     expect(await db(env, "SELECT 1 FROM assistants WHERE user_id = ?", bob.userId)).toEqual([]);
     expect((await candidates(env, annsBot.credential)).status).toBe(200);
+  });
+
+  it("K19 connect credential at the revocation endpoint: giving it up is the user's own revoke, item for item", async () => {
+    const env = makeEnv();
+    // Two accounts made the same way; one revokes in the list, the other's assistant hands its credential in.
+    const viaList = await busyBot(env, "ann@example.com");
+    const before = await after(env, viaList.user, viaList.bot.id);
+    expect(before).toEqual({
+      listed: ["Built-in assistant", "Night bot"],
+      among_devices: true,
+      row: { revoked: 0 },
+      access: 1,
+      refresh: 0,
+      codes: 0,
+      claims: ["analysis active", "deep_read active"],
+      items: [
+        { title: "Claimed", claimed: true, dispatch_to: "the bot" },
+        { title: "Queued", claimed: false, dispatch_to: "the bot" },
+        { title: "Waiting", claimed: false, dispatch_to: "the bot" },
+      ],
+      queue: [true],
+      roles: { analysis: "the bot", digest: "Built-in assistant", deep_read: "the bot", deep_dive: "the bot" },
+    });
+    expect((await call(env, "DELETE", `/v1/assistants/${viaList.bot.id}`, { token: viaList.user.token })).status).toBe(204);
+    const listWay = await after(env, viaList.user, viaList.bot.id);
+
+    const viaEndpoint = await busyBot(env, "bob@example.com");
+    expect(await after(env, viaEndpoint.user, viaEndpoint.bot.id)).toEqual(before);
+    const r = await giveUp(env, viaEndpoint.bot.credential);
+    expect(r.status).toBe(200);
+    expect(r.json).toEqual({});
+    const endpointWay = await after(env, viaEndpoint.user, viaEndpoint.bot.id);
+
+    // The same in every respect: gone from both lists, credential deleted, claims back, steps and waiting items fallen back.
+    expect(endpointWay).toEqual(listWay);
+    expect(endpointWay).toEqual({
+      listed: ["Built-in assistant"],
+      among_devices: false,
+      row: { revoked: 1 },
+      access: 0,
+      refresh: 0,
+      codes: 0,
+      claims: ["analysis released", "deep_read released"],
+      items: [
+        { title: "Claimed", claimed: false, dispatch_to: "Built-in assistant" },
+        { title: "Queued", claimed: false, dispatch_to: "Built-in assistant" },
+        { title: "Waiting", claimed: false, dispatch_to: "Built-in assistant" },
+      ],
+      queue: [false],
+      roles: { analysis: "Built-in assistant", digest: "Built-in assistant", deep_read: null, deep_dive: null },
+    });
+    // The same credential is refused from then on, on the endpoint and on the plain operations.
+    for (const bot of [viaList.bot, viaEndpoint.bot]) {
+      expect((await rpc(env, bot.credential, "tools/call", { name: "list_deep_dive_candidates", arguments: {} })).status).toBe(401);
+      expect((await candidates(env, bot.credential)).status).toBe(401);
+      expect((await call(env, "GET", "/v1/assistant/work", { token: bot.credential })).status).toBe(401);
+    }
+  });
+
+  it("K19 connect credential at the revocation endpoint: handing it in again changes nothing, and the assistant is as gone as a revoked one", async () => {
+    const env = makeEnv();
+    const { user, bot } = await busyBot(env, "ann@example.com");
+    expect((await giveUp(env, bot.credential)).status).toBe(200);
+    const once = await after(env, user, bot.id);
+    const tables = await everyTable(env, ["rate_limits"]);
+    const again = await giveUp(env, bot.credential);
+    expect(again.status).toBe(200);
+    expect(again.json).toEqual({});
+    expect(await after(env, user, bot.id)).toEqual(once);
+    expect(await everyTable(env, ["rate_limits"])).toBe(tables);
+    // To the manage device it is a revoked assistant: not found, by either door.
+    expect((await call(env, "DELETE", `/v1/assistants/${bot.id}`, { token: user.token })).status).toBe(404);
+    expect((await call(env, "DELETE", `/v1/devices/${bot.id}`, { token: user.token })).status).toBe(404);
+    expect((await call(env, "PATCH", `/v1/assistants/${bot.id}`, { token: user.token, body: { name: "Back again" } })).status).toBe(404);
+    // Its name is free for a new one.
+    expect((await create(env, user.token, { name: "Night bot", kind: "scheduled", steps: ["analysis"] })).status).toBe(201);
+  });
+
+  it("K19 connect credential at the revocation endpoint: an allow-page assistant is treated as before — its credentials go, it stays in the list with its steps", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    for (const [which, name] of [["refresh", "Helper R"], ["access", "Helper A"]] as const) {
+      const helper = await connectAssistant(env, ann, { name, kind: "scheduled", steps: ["analysis", "deep_read", "deep_dive"] });
+      expect((await call(env, "PATCH", "/v1/settings", { token: ann.token, body: { roles: { analysis: helper.assistantId, deep_read: helper.assistantId, deep_dive: helper.assistantId } } })).status).toBe(200);
+      await saveText(env, ann.token, `Claimed by ${name}.`, `Claimed by ${name}`);
+      await coreTriage(env);
+      await refresh(env, helper); // the clock moved; the assistant renews on its own
+      await claim(env, helper.access, "analysis");
+      const before = await after(env, ann, helper.assistantId);
+      expect(before.claims).toContain("analysis active");
+
+      const r = await giveUp(env, helper[which]);
+      expect(`${which}: ${r.status} ${JSON.stringify(r.json)}`).toBe(`${which}: 200 {}`);
+      // Both of its credentials stop, and the refresh credential gets no new one.
+      expect((await candidates(env, helper.access)).status).toBe(401);
+      expect((await rpc(env, helper.access, "ping")).status).toBe(401);
+      expect((await call(env, "POST", "/oauth/token", { form: { grant_type: "refresh_token", refresh_token: helper.refresh, client_id: helper.clientId } })).json.error).toBe("invalid_grant");
+      // It stays: in the list, not revoked, the default for the same steps, with the item still waiting for it. Only its claim went back.
+      const now = await after(env, ann, helper.assistantId);
+      expect(now).toEqual({ ...before, access: 0, refresh: 0, claims: before.claims.map((c) => c.replace("analysis active", "analysis released")), items: before.items.map((i) => ({ ...i, claimed: false })) });
+      expect(now.listed).toContain(name);
+      expect(now.among_devices).toBe(true);
+      expect(now.row).toEqual({ revoked: 0 });
+      expect(now.roles).toMatchObject({ analysis: "the bot", deep_read: "the bot", deep_dive: "the bot" });
+      expect((await listed(env, ann)).find((a) => a.id === helper.assistantId)).toMatchObject({ fixed_credential: false, runs_at: "assistant.example" });
+    }
+  });
+
+  it("K19 connect credential at the revocation endpoint: a value it does not know, an empty one or none is 200 and changes nothing", async () => {
+    const env = makeEnv();
+    const { user, bot } = await busyBot(env, "ann@example.com");
+    const helper = await connectAssistant(env, user, { name: "Helper" });
+    const tables = await everyTable(env, ["rate_limits"]);
+    for (const [what, token] of [
+      ["a value of the same shape", "ke_" + "A".repeat(43)],
+      ["the credential without its prefix", bot.credential.slice(3)],
+      ["the credential with a character more", bot.credential + "x"],
+      ["the hash the core keeps", await sha256Hex(bot.credential)],
+      ["the assistant's id", bot.id],
+      ["an empty value", ""],
+    ] as [string, string][]) {
+      const r = await giveUp(env, token);
+      expect(`${what}: ${r.status} ${JSON.stringify(r.json)}`).toBe(`${what}: 200 {}`);
+    }
+    // A request with no body at all is refused by the contract's own check, as before, and changes nothing either.
+    expect((await giveUp(env, undefined)).status).toBe(400);
+    expect(await everyTable(env, ["rate_limits"])).toBe(tables);
+    expect((await candidates(env, bot.credential)).status).toBe(200);
+    expect((await candidates(env, helper.access)).status).toBe(200);
+    expect((await listed(env, user)).map((a) => a.name)).toEqual(["Built-in assistant", "Night bot", "Helper"]);
+  });
+
+  it("K19 connect credential at the revocation endpoint: it touches the one assistant — the account's others and another account's go on working", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env, "ann@example.com");
+    const bob = await signIn(env, "bob@example.com");
+    const givenUp = await created(env, ann, { ...CHAT, name: "Ann's first bot" });
+    const annsOther = await created(env, ann, { ...CHAT, name: "Ann's second bot" });
+    const annsHelper = await connectAssistant(env, ann, { name: "Ann's helper" });
+    const bobsBot = await created(env, bob, { ...CHAT, name: "Bob's bot" });
+    const bobsHelper = await connectAssistant(env, bob, { name: "Bob's helper" });
+    expect((await call(env, "PATCH", "/v1/settings", { token: ann.token, body: { roles: { deep_dive: annsOther.id } } })).status).toBe(200);
+    expect((await call(env, "PATCH", "/v1/settings", { token: bob.token, body: { roles: { deep_dive: bobsBot.id } } })).status).toBe(200);
+    const bobBefore = await after(env, bob, bobsBot.id);
+
+    expect((await giveUp(env, givenUp.credential)).status).toBe(200);
+
+    expect((await candidates(env, givenUp.credential)).status).toBe(401);
+    for (const [whose, token] of [["Ann's second bot", annsOther.credential], ["Ann's helper", annsHelper.access], ["Bob's bot", bobsBot.credential], ["Bob's helper", bobsHelper.access]] as const) {
+      expect(`${whose}: ${(await candidates(env, token)).status}`).toBe(`${whose}: 200`);
+    }
+    expect((await listed(env, ann)).map((a) => a.name)).toEqual(["Built-in assistant", "Ann's second bot", "Ann's helper"]);
+    expect((await call(env, "GET", "/v1/settings", { token: ann.token })).json.roles.deep_dive).toBe(annsOther.id);
+    expect(await after(env, bob, bobsBot.id)).toEqual(bobBefore);
+    expect((await db(env, "SELECT credential_hash FROM oauth_access")).length).toBe(4);
+    expect((await call(env, "POST", "/oauth/token", { form: { grant_type: "refresh_token", refresh_token: annsHelper.refresh, client_id: annsHelper.clientId } })).status).toBe(200);
+  });
+
+  it("K19 connect credential at the revocation endpoint: neither the answers nor what the core prints hold the credential", async () => {
+    const env = makeEnv();
+    const { bot } = await busyBot(env, "ann@example.com");
+    const said: unknown[] = [];
+    const spies = (["log", "info", "warn", "error", "debug"] as const).map((level) => vi.spyOn(console, level).mockImplementation((...args: unknown[]) => void said.push(...args)));
+    try {
+      const answers = [await giveUp(env, bot.credential), await giveUp(env, bot.credential), await candidates(env, bot.credential), await rpc(env, bot.credential, "ping"), await giveUp(env, bot.credential + "x")];
+      expect(answers.map((a) => a.status)).toEqual([200, 200, 401, 401, 200]);
+      for (const a of answers) {
+        expect(a.text).not.toContain(bot.credential);
+        expect(a.text).not.toContain(bot.credential.slice(3));
+        expect(JSON.stringify([...a.headers])).not.toContain(bot.credential.slice(3));
+      }
+      expect(answers[0].text).toBe("{}");
+      const printed = said.map((x) => (typeof x === "string" ? x : x instanceof Error ? `${x.message} ${x.stack}` : JSON.stringify(x))).join("\n");
+      expect(printed).not.toContain(bot.credential.slice(3));
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
   });
 
   it("K19 oauth: the protected resource metadata is also served at the address formed from the endpoint's path", async () => {
