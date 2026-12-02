@@ -72,6 +72,7 @@ export const HANDLERS: Record<string, Handler> = {
   deleteAccount: account.deleteOwnAccount,
   sendFeedback: feedback.sendFeedback,
   listAssistants: settings.listAssistantsHandler,
+  createConnectCredential: settings.createConnectCredential,
   updateAssistant: settings.updateAssistant,
   revokeAssistant: settings.revokeAssistantHandler,
   getAuthorizationRequest: oauth.getAuthorizationRequest,
@@ -79,6 +80,8 @@ export const HANDLERS: Record<string, Handler> = {
   ...ASSISTANT_HANDLERS,
   getAuthorizationServerMetadata: oauth.getAuthorizationServerMetadata,
   getProtectedResourceMetadata: oauth.getProtectedResourceMetadata,
+  // The same document at the address RFC 9728 forms from the path of the assistant endpoint.
+  getProtectedResourceMetadataForEndpoint: oauth.getProtectedResourceMetadata,
   registerClient: oauth.registerClient,
   authorize: oauth.authorize,
   token: oauth.token,

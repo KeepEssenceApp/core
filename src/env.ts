@@ -81,6 +81,7 @@ export const LIMITS = CONTRACT.limits as {
   notify_max_wait_seconds: number;
   text_max_chars: number;
   feedback_per_user_per_day: number;
+  connect_credentials_per_user_per_day: number;
 };
 
 export function num(value: string | undefined, fallback: number): number {

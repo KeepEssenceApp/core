@@ -35,7 +35,8 @@ export const CONTRACT: Contract = {
     "notify_wait_seconds": 120,
     "notify_max_wait_seconds": 600,
     "text_max_chars": 200000,
-    "feedback_per_user_per_day": 20
+    "feedback_per_user_per_day": 20,
+    "connect_credentials_per_user_per_day": 10
   },
   "sharedRules": {
     "secret_like": {
@@ -1741,6 +1742,59 @@ export const CONTRACT: Contract = {
       "body": null
     },
     {
+      "operationId": "createConnectCredential",
+      "method": "POST",
+      "path": "/v1/assistants/credentials",
+      "auth": "device",
+      "tier": "manage",
+      "tool": null,
+      "readOnly": false,
+      "idempotent": false,
+      "params": [],
+      "bodyType": "application/json",
+      "bodyRequired": true,
+      "body": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "kind",
+          "steps"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 40,
+            "description": "Unique among the user's assistants."
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "scheduled",
+              "chat"
+            ],
+            "description": "`scheduled` runs on its own timetable; `chat` works only while the user talks to it and can only deep dive."
+          },
+          "steps": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 5,
+            "items": {
+              "type": "string",
+              "enum": [
+                "triage",
+                "analysis",
+                "digest",
+                "deep_read",
+                "deep_dive"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
       "operationId": "updateAssistant",
       "method": "PATCH",
       "path": "/v1/assistants/{id}",
@@ -2492,6 +2546,20 @@ export const CONTRACT: Contract = {
       "operationId": "getProtectedResourceMetadata",
       "method": "GET",
       "path": "/.well-known/oauth-protected-resource",
+      "auth": "none",
+      "tier": null,
+      "tool": null,
+      "readOnly": false,
+      "idempotent": false,
+      "params": [],
+      "bodyType": null,
+      "bodyRequired": false,
+      "body": null
+    },
+    {
+      "operationId": "getProtectedResourceMetadataForEndpoint",
+      "method": "GET",
+      "path": "/.well-known/oauth-protected-resource/mcp",
       "auth": "none",
       "tier": null,
       "tool": null,

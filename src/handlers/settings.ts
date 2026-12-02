@@ -1,11 +1,12 @@
 // Settings, the assistant list, and the public calendar image.
-import { now } from "../clock";
+import { DAY, now } from "../clock";
 import { LIMITS, type Env } from "../env";
 import { err } from "../errors";
 import { addMonths, localDay, validTimezone } from "../time";
 import { NO_CONTENT, ok, type AssistantRow, type Cx, type Handler, type Step, type UserRow } from "../types";
-import { iso, parseJson, randomToken } from "../util";
+import { iso, newId, parseJson, randomToken, sha256Hex } from "../util";
 import { getUser, listAssistants, revokeAssistant } from "../services/accounts";
+import { rateLimit } from "../services/guard";
 import { calendarMonth, type CalendarMonth } from "./reading";
 
 function settingsView(user: UserRow, origin: string, manage: boolean) {
@@ -100,8 +101,88 @@ export function assistantView(a: AssistantRow) {
     connected_at: iso(a.connected_at),
     last_seen_at: iso(a.last_seen_at),
     runs_at: a.runs_at,
+    fixed_credential: hasConnectCredential(a),
   };
 }
+
+/**
+ * An assistant created with a connect credential. No column says so: it is the one that is neither
+ * built in nor connected through the allow page (which always records the client that asked).
+ */
+export function hasConnectCredential(a: Pick<AssistantRow, "built_in" | "client_id">): boolean {
+  return a.built_in === null && a.client_id === null;
+}
+
+/** Lets a leak scanner recognise a connect credential: the prefix, then 32 random bytes in base64url (43 characters). */
+export const CONNECT_CREDENTIAL_PREFIX = "ke_";
+
+/**
+ * "Until revoked." A connect credential is not renewed and has no expiry, but it is stored where the
+ * hourly access credentials are, whose rows carry one: this instant (the end of the year 9999) is
+ * later than any clock, so neither `authAssistant` nor the hourly clean-up ever takes it for expired.
+ */
+export const CONNECT_CREDENTIAL_EXPIRES_AT = Date.UTC(9999, 11, 31, 23, 59, 59);
+
+/**
+ * The fallback way to connect: an assistant the user runs themselves that can only be given a fixed
+ * request header. Creates the assistant and its one connect credential together. The credential is
+ * in this response only: the core keeps its hash, and nothing here logs it or puts it in an error.
+ */
+export const createConnectCredential: Handler = async (cx) => {
+  const user = cx.user!;
+  const name = String(cx.body.name ?? "").trim();
+  if (!name) throw err("bad_request", "要给助手起个名字。", "A name for the assistant is required.");
+  const kind: "scheduled" | "chat" = cx.body.kind;
+  // The rules of the allow page: no triage, a chat assistant only deep dives, at least one step.
+  const steps = [...new Set<Step>(cx.body.steps)];
+  if (steps.includes("triage")) throw err("bad_request", "初筛由内置的分派助手做。", "Triage is done by the built-in dispatch assistant.");
+  if (kind === "chat" && steps.some((s) => s !== "deep_dive")) throw err("bad_request", "对话型助手只能深挖。", "A chat assistant can only deep dive.");
+  if (steps.length === 0) throw err("bad_request", "至少要允许一步。", "At least one step must be allowed.");
+  const taken = err("conflict", "已经有一只助手叫这个名字。", "Another assistant already has this name.");
+  // Asked first, so that a name already in use does not count towards the day's limit.
+  const same = await cx.env.DB.prepare("SELECT 1 FROM assistants WHERE user_id = ? AND name = ? AND revoked_at IS NULL").bind(user.id, name).first();
+  if (same) throw taken;
+  await rateLimit(cx.env, `connect-credential:${user.id}`, LIMITS.connect_credentials_per_user_per_day, DAY);
+  const t = now();
+  const row: AssistantRow = {
+    id: newId("ast"),
+    user_id: user.id,
+    name,
+    kind,
+    steps: JSON.stringify(steps),
+    built_in: null,
+    client_id: null,
+    runs_at: null,
+    connected_at: t,
+    last_seen_at: null,
+    revoked_at: null,
+  };
+  const credential = CONNECT_CREDENTIAL_PREFIX + randomToken(32);
+  try {
+    // One batch: there is never an assistant of this kind without its credential, nor the reverse.
+    await cx.env.DB.batch([
+      cx.env.DB.prepare("INSERT INTO assistants (id, user_id, name, kind, steps, client_id, runs_at, connected_at) VALUES (?, ?, ?, ?, ?, NULL, NULL, ?)").bind(
+        row.id,
+        user.id,
+        name,
+        kind,
+        row.steps,
+        t,
+      ),
+      cx.env.DB.prepare("INSERT INTO oauth_access (credential_hash, user_id, assistant_id, expires_at) VALUES (?, ?, ?, ?)").bind(
+        await sha256Hex(credential),
+        user.id,
+        row.id,
+        CONNECT_CREDENTIAL_EXPIRES_AT,
+      ),
+    ]);
+  } catch (e) {
+    // Two requests with the same name at once: the unique index on the name decides.
+    if (String(e).includes("UNIQUE")) throw taken;
+    throw e;
+  }
+  return { status: 201, body: { credential, assistant: assistantView(row) }, headers: { "cache-control": "no-store" } };
+};
 
 export const listAssistantsHandler: Handler = async (cx) => {
   const assistants = (await listAssistants(cx.env, cx.user!.id)).filter((a) => a.built_in !== "dispatch");

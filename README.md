@@ -11,7 +11,7 @@ The KeepEssence server: self-hostable on your own Cloudflare account.
 |---|---|---|
 | HTTP API | Workers | 客户端的接口：存入、读、管理 |
 | MCP 端点 | Workers | 助手取活、交回；REST 与 MCP 工具一一对应 |
-| 授权 | Workers | 邮箱验证码登录、客户端的短码接入、助手的 OAuth |
+| 授权 | Workers | 邮箱验证码登录、客户端的短码接入、助手的 OAuth；自己运行、只能粘贴固定请求头的助手另有接入凭据这条备选的路 |
 | 内置助手 | Workers + Cron | 分派助手做初筛；工作助手出四项解读和每日摘要。它们走和外部助手同一套接口 |
 | 定时任务 | Cron Triggers | 每分钟：补抓网页、初筛、解读、每日摘要、通知。每小时：过期归档、清理 |
 | 数据 | D1 | 条目、解读、每日摘要、笔记、设备、授权、认领、用量 |

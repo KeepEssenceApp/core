@@ -211,6 +211,16 @@
 
 ## 设计上要记住的
 
+**接入凭据和每小时的访问凭据放在同一张表里（core#43）**
+接入凭据（给自己运行、只能粘贴固定请求头的助手）没有新表、新列，所以不用迁移：助手是 `assistants` 里普通的一行，凭据的哈希放在 `oauth_access` 里。动这两张表时要记住的：
+- 「撤销前一直有效」是靠 `expires_at` 写成 9999 年年底做到的（`handlers/settings.ts` 的 `CONNECT_CREDENTIAL_EXPIRES_AT`）。`authAssistant` 的 `expires_at > now` 和每小时清理的 `DELETE FROM oauth_access WHERE expires_at <= ?` 都不会碰到它。以后要是有人给 `oauth_access` 加「最长多久」的清理，或者按「没有刷新凭据」去清，会把它一起清掉。
+- 「是不是接入凭据接进来的」没有单独的列，是算出来的：不是内置的（`built_in IS NULL`），也没有 OAuth 客户端（`client_id IS NULL`）。允许页那条路建助手时一定带 `client_id`。以后再加一种不带 `client_id` 的接入方式，`fixed_credential` 就会算错，那时才需要加列，也就要迁移。
+- 明文只在 `createConnectCredential` 的 201 回应里出现一次。建助手和写哈希是同一个 `batch()`，不会出现有助手没凭据、或者有凭据没助手。这个处理函数里不要加任何带请求体或回应的日志。
+- 它没有刷新凭据，也没有授权码。`/oauth/token` 续不了它；`/oauth/revoke` 收到它会把哈希删掉（和别的访问凭据一样），助手那一行还在列表里，但再也连不上，要用户在列表里撤销。没有为这个加特例。
+- 每人每天的上限用 `rate_limits`，键是 `connect-credential:<用户 id>`，按 UTC 的一天算，不是按用户的时区。名字重复和不合规矩的请求在计数之前就拒掉，不占名额；撤销不退名额。
+- 账号停用时它和别的助手凭据一样回 401，恢复后原来那条接着能用（`authAssistant` 查的是 `users.suspended_at`，哈希没删）。
+验证方式：本机自动测试（`test/connect-credential.test.ts`，13 条）。没有在线上验过；没有用真实的独立客户端接过。
+
 **抓网页防不住「域名解析到内网」**
 Workers 里查不了 DNS，只能按地址的写法拦：非 http/https、内网和回环和链路本地的 IP（含十进制、十六进制写法和 IPv6）、`localhost`、`.local`、`.internal` 等，每次跳转都重查。一个公网域名解析到内网地址这种情况拦不住；不过 Workers 发出的请求本来也到不了账号的内网。
 
