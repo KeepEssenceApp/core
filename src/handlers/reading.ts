@@ -232,7 +232,7 @@ export const listNotes: Handler = async (cx) => {
 
 /** The user pastes back what came out of a deep dive. The signature is still the assistant they talked to. */
 export const pasteNote: Handler = async (cx) =>
-  idempotent(cx.env, cx.user!.id, "pasteNote", cx.idemKey, async () => {
+  idempotent(cx.env, cx.user!.id, "pasteNote", cx.idemKey, async (answer) => {
     const user = cx.user!;
     const assistants = await listAssistants(cx.env, user.id);
     let assistant: AssistantRow | undefined;
@@ -247,6 +247,7 @@ export const pasteNote: Handler = async (cx) =>
         : null;
       assistant = assistants.find((a) => a.id === (last?.assistant_id ?? user.role_deep_dive));
     }
+    const created = (n: NoteRow) => ok(noteView(n), 201);
     const note = await createNote(cx.env, user, {
       title: cx.body.title,
       body: cx.body.body,
@@ -255,8 +256,8 @@ export const pasteNote: Handler = async (cx) =>
       assistantId: assistant?.id ?? null,
       assistantName: assistant?.name ?? "",
       submittedBy: "user",
-    });
-    return ok(noteView(note), 201);
+    }, (n) => answer(created(n)));
+    return created(note);
   });
 
 export const getNote: Handler = async (cx) => {
