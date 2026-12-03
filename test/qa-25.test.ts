@@ -99,9 +99,12 @@ describe("QA #25 export", () => {
     expect(kept.pinned).toBe(true);
     expect(kept.expires_at).toBeNull();
     expect(kept.tags.some((t: string) => t.startsWith("expiry:"))).toBe(false);
-    // The same view of an item as GET /v1/items/{id} gives, plus its file.
+    // The same view of an item as GET /v1/items/{id} gives, plus its file. `can_ask` is not in the download: it says
+    // what can be done with the item at this moment, and is no part of the item.
     const { file, ...asExported } = tea;
-    expect(asExported).toEqual((await call(env, "GET", `/v1/items/${tea.id}`, { token: ann.token })).json);
+    const { can_ask, ...asRead } = (await call(env, "GET", `/v1/items/${tea.id}`, { token: ann.token })).json;
+    expect(typeof can_ask).toBe("boolean");
+    expect(asExported).toEqual(asRead);
 
     // Files: named, typed, sized; never their bytes; and the document says how to get them.
     const picture = doc.items.find((i: any) => i.kind === "image");

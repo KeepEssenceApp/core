@@ -12,7 +12,7 @@ import { ANALYSIS_MAX_ATTEMPTS, capLeft, claimWork, digestCallsSpent, getContext
 import type { AssistantActor, UserRow } from "./types";
 import { shorten, truncate } from "./util";
 
-const LANG_NAME: Record<Lang, string> = { zh: "简体中文", en: "English" };
+export const LANG_NAME: Record<Lang, string> = { zh: "简体中文", en: "English" };
 const VERDICTS = ["worth_deep_dive", "good_to_know", "skippable"];
 
 async function seen(env: Env, actor: AssistantActor): Promise<void> {
@@ -249,11 +249,11 @@ const CONTENT_CHARS = 24_000;
 /** The recognized text gets at least this much room when there is that much of it, whatever the author wrote. */
 const RECOGNIZED_MIN_CHARS = 8_000;
 
-export function shownText(body: string | null | undefined, recognized: string | null | undefined): { content: string; recognized_text?: string } {
+export function shownText(body: string | null | undefined, recognized: string | null | undefined, max = CONTENT_CHARS): { content: string; recognized_text?: string } {
   const author = body ?? "";
-  if (!recognized) return { content: truncate(author, CONTENT_CHARS) };
-  const room = Math.min(recognized.length, Math.max(RECOGNIZED_MIN_CHARS, CONTENT_CHARS - author.length));
-  return { content: truncate(author, CONTENT_CHARS - room), recognized_text: truncate(recognized, room) };
+  if (!recognized) return { content: truncate(author, max) };
+  const room = Math.min(recognized.length, Math.max(RECOGNIZED_MIN_CHARS, max - author.length));
+  return { content: truncate(author, max - room), recognized_text: truncate(recognized, room) };
 }
 
 async function analyseOne(env: Env, actor: AssistantActor, itemId: string, rules: Awaited<ReturnType<typeof getRules>>, origin: string): Promise<Analysed> {

@@ -93,6 +93,22 @@ export async function builtinActor(env: Env, userId: string, which: "dispatch" |
   return row ? actorOf(row) : null;
 }
 
+/**
+ * The assistant of this user that can answer in the product: their built-in (worker) assistant, or one they made.
+ * With an id, that one or null (unknown, revoked, another user's, or an assistant connected from outside).
+ * Without one, the built-in assistant.
+ */
+export async function answererOf(env: Env, userId: string, assistantId?: string | null): Promise<AssistantRow | null> {
+  return assistantId
+    ? env.DB.prepare("SELECT * FROM assistants WHERE id = ? AND user_id = ? AND revoked_at IS NULL AND built_in IN ('worker', 'made')").bind(assistantId, userId).first<AssistantRow>()
+    : env.DB.prepare("SELECT * FROM assistants WHERE user_id = ? AND revoked_at IS NULL AND built_in = 'worker'").bind(userId).first<AssistantRow>();
+}
+
+/** What a question is given of an assistant the user made: its name and their instructions. Undefined for the built-in assistant. */
+export function madeOf(a: AssistantRow): { id: string; name: string; instructions: string } | undefined {
+  return a.built_in === "made" ? { id: a.id, name: a.name, instructions: a.instructions ?? "" } : undefined;
+}
+
 /** Is this account suspended by the operator? Unknown accounts count as not suspended. */
 export async function isSuspended(env: Env, userId: string): Promise<boolean> {
   return (await env.DB.prepare("SELECT 1 FROM users WHERE id = ? AND suspended_at IS NOT NULL").bind(userId).first()) !== null;
@@ -206,9 +222,10 @@ export async function assertNotLastManager(env: Env, userId: string, deviceId: s
   if (live.length === 1 && live[0].id === deviceId) throw err("last_manager");
 }
 
+/** Oldest first. Two connected in the same millisecond come in the order they were made, whichever index the database reads them by. */
 export async function listAssistants(env: Env, userId: string, includeRevoked = false): Promise<AssistantRow[]> {
   const rows = await env.DB.prepare(
-    `SELECT * FROM assistants WHERE user_id = ? ${includeRevoked ? "" : "AND revoked_at IS NULL"} ORDER BY connected_at`,
+    `SELECT * FROM assistants WHERE user_id = ? ${includeRevoked ? "" : "AND revoked_at IS NULL"} ORDER BY connected_at, rowid`,
   )
     .bind(userId)
     .all<AssistantRow>();
@@ -243,7 +260,7 @@ export function releaseClaimsStatements(env: Env, userId: string, assistantId: s
  * One batch, so it is all or nothing.
  */
 export async function revokeAssistant(env: Env, user: UserRow, assistant: AssistantRow): Promise<void> {
-  if (assistant.built_in) {
+  if (assistant.built_in && assistant.built_in !== "made") {
     throw err("conflict", "内置助手不能断开。", "The built-in assistant cannot be disconnected.");
   }
   const worker = await builtinActor(env, user.id, "worker");
