@@ -179,6 +179,16 @@ export function writtenIn(lang: Lang, text: string): boolean {
   return lang === "zh" ? han / letters >= 0.3 && foreign / letters < 0.2 : (han + foreign) / letters < 0.3;
 }
 
+/**
+ * Can this text be shown to be in the language? `writtenIn`, less its pass for a text too short to judge: the same letters
+ * counted the same way (`scriptsOf`), the same floor (`MIN_JUDGED_LETTERS`), the same thresholds. `writtenIn` answers "is
+ * there a fault to ask about", where a text that cannot be judged has none; this answers "may it take the place of another
+ * text", where a text that cannot be judged has shown nothing ("OK." is not a summary in 简体中文).
+ */
+export function judgedIn(lang: Lang, text: string): boolean {
+  return scriptsOf(text).letters >= MIN_JUDGED_LETTERS && writtenIn(lang, text);
+}
+
 /** The text fields of an analysis, by name. */
 const fieldsOf = (x: any): [string, string][] => [
   ["summary", x?.summary],
@@ -471,6 +481,8 @@ export async function digestForUser(env: Env, user: UserRow): Promise<boolean> {
     const targetOf = (c: typeof ctx) => digestTarget(user.lang, user.always_my_language === 1, c.analyses.filter((a) => !a.unavailable).map((a) => a.summary));
     let correction: string | undefined;
     let first: { summary: string; question: string; worth: unknown } | null = null;
+    // The answer to the language's correction, when it came and could be used (it had a summary and a question).
+    let second: { summary: string; question: string; worth: unknown } | null = null;
     let summary: string | undefined;
     let question: string | undefined;
     let worthRaw: unknown;
@@ -511,7 +523,10 @@ export async function digestForUser(env: Env, user: UserRow): Promise<boolean> {
       worthRaw = x.worth;
       first ??= { summary: said, question: asked, worth: x.worth };
       // The answer to the language's correction: which of the two stands is settled after the loop. There is no further round.
-      if (languageAsk) break;
+      if (languageAsk) {
+        second = { summary: said, question: asked, worth: x.worth };
+        break;
+      }
       // The set can have grown while the model wrote (an analysis landing before midnight): what is checked against is what is there now.
       const fresh = await getDigestContext(env, actor, day);
       // Two faults send it back: a number that is not the digest's, and the digest's number said as how many were saved (core#24).
@@ -539,13 +554,26 @@ export async function digestForUser(env: Env, user: UserRow): Promise<boolean> {
       return false;
     }
     if (languageAsk) {
-      // `summary` is the second answer's when it could be used, else still the first's. The second takes the first one's place
-      // only when it is better: it agrees with the snapshot and is in the language. Still not in the language, a number that does
-      // not agree, or no usable answer at all: the first stands, with its own question and worth.
-      // The set can have grown while the model wrote the second time too, so both are judged against what is there now.
+      // Which of the two answers stands, settled in this order (core#42 comments 7382292226 and 7382416143). The set can have
+      // grown while the model wrote the second time too, and with it the language most of the day is in, so the snapshot is read
+      // again and both answers are judged against what is there now: its number, and the language it gives.
+      // 1. The first answer, by the check that sent it back: it agrees with the snapshot and its summary is in the language
+      //    (`writtenIn`). If it passes now, it stands whole (summary, question and worth), whatever the second is like: there is
+      //    nothing left for the second to put right, and a tie goes to the first.
+      // 2. Only when the first still has a fault: the second takes its place, whole, when it could be used, its summary agrees
+      //    with the snapshot, and its summary has enough letters to be judged and is in the language (`judgedIn`). `writtenIn`
+      //    alone is not that test: it passes a text of fewer than five letters because it cannot be judged, which is right for
+      //    deciding whether to ask again and wrong for deciding what to keep (a second answer of "OK." would replace a full
+      //    first summary, its question and its worth lines). Nothing else about the second is judged (it may have no worth
+      //    lines): "better" means it puts right the fault the first still has, and replacement is whole, as on the count path.
+      // 3. Otherwise the first stands whole: no usable second answer, a number that does not agree, still not in the language,
+      //    too short to judge. Either way the second answer was paid for and is on record.
       ctx = await getDigestContext(env, actor, day);
       const total = ctx.analyses.length;
-      if (summary === undefined || builtinCorrection(summary, total) !== null || !writtenIn(targetOf(ctx).check, summary)) {
+      const target = targetOf(ctx);
+      const firstPasses = builtinCorrection(first.summary, total) === null && writtenIn(target.check, first.summary);
+      const replaces = !firstPasses && second !== null && builtinCorrection(second.summary, total) === null && judgedIn(target.check, second.summary);
+      if (!replaces) {
         // A first summary that no longer agrees (an analysis landed meanwhile) is not stored either: then it is the snapshot's own sentence, below.
         summary = builtinCorrection(first.summary, total) === null ? first.summary : undefined;
         question = first.question;

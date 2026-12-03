@@ -1,9 +1,11 @@
 // core#42 (spec acceptance K26): a daily digest whose summary agrees with the snapshot but is not in the language the digest is
-// written in is asked for once more, inside the digest's two paid answers; the second takes the first one's place only when it
-// is better. A digest with both a wrong count and a wrong language is the count's (K27), and one that is stored is never rewritten.
+// written in is asked for once more, inside the digest's two paid answers. Which answer stands is settled against the snapshot
+// as it is then: the first, if it passes now; else the second, if it agrees and its summary is judged to be in the language (a
+// summary too short to judge is not); else the first. A digest with both a wrong count and a wrong language is the count's (K27),
+// and one that is stored is never rewritten.
 // The model is a stand-in and every item and sentence here is made up.
 import { describe, expect, it } from "vitest";
-import { writtenIn } from "../src/builtin";
+import { judgedIn, writtenIn } from "../src/builtin";
 import { advance } from "../src/clock";
 import { runMinute } from "../src/cron";
 import { builtinCorrection } from "../src/services/digestcheck";
@@ -107,6 +109,20 @@ describe("core#42: the fixtures", () => {
     for (const say of [en(3), zh(3)]) expect(builtinCorrection(say.summary, 3)).toBeNull();
     expect(writtenIn("en", en(3).summary) && !writtenIn("zh", en(3).summary)).toBe(true);
     expect(writtenIn("zh", zh(3).summary) && !writtenIn("en", zh(3).summary)).toBe(true);
+  });
+
+  // The two questions the check answers. `writtenIn`: is there a fault to ask about (a text too short to judge has none).
+  // `judgedIn`: has the text been shown to be in the language (a text too short to judge has shown nothing).
+  it("a text too short to judge passes `writtenIn` in either language and `judgedIn` in neither; a full summary is judged the same by both", () => {
+    for (const short of ["OK.", "3 / 3", "都在讲茶"]) {
+      for (const lang of ["zh", "en"] as const) expect([writtenIn(lang, short), judgedIn(lang, short)]).toEqual([true, false]);
+    }
+    for (const lang of ["zh", "en"] as const) {
+      for (const say of [en(3), zh(3)]) expect(judgedIn(lang, say.summary)).toBe(writtenIn(lang, say.summary));
+    }
+    // The floor is the one `writtenIn` has: five letters are judged, four are not.
+    expect([judgedIn("zh", "都在讲泡茶"), judgedIn("en", "都在讲泡茶")]).toEqual([true, false]);
+    expect([judgedIn("en", "Notes"), judgedIn("zh", "Notes")]).toEqual([true, false]);
   });
 });
 
@@ -288,6 +304,76 @@ describe("core#42: a second ask that is no better leaves the first answer standi
     const env = makeEnv({ ...LLM, OUTBOUND: answering(calls, [en(3), again]) });
     await runMinute(env);
     await firstStands(env, d, calls, TWO);
+  });
+
+  // QA's group C (PR #49, comment 7382240716; Project's send-back, core#42 comment 7382292226). The first answer is a full English
+  // summary of three tea notes with its question and three worth lines; the second says nothing. A summary too short to be judged
+  // has not been shown to be in the language, so it does not take the first one's place.
+  it('group C, the second answer cannot be judged ("OK.", "Continue?", no worth lines): the first stands with its question and worth, two answers on record', async () => {
+    const d = await day({ zh: 3 });
+    const calls: any[] = [];
+    const again = { raw: JSON.stringify({ summary: "OK.", question: "Continue?", worth: [] }) };
+    const env = makeEnv({ ...LLM, OUTBOUND: answering(calls, [en(3), again]) });
+    await runMinute(env);
+    // Two requests, one of them the correction.
+    const asked = calls.filter(isDigest);
+    expect(asked).toHaveLength(2);
+    expect(contentOf(asked[0]).correction).toBeUndefined();
+    expect(contentOf(asked[1]).correction).toContain("Your summary was not written in 简体中文");
+    // The latest digest reads the first answer's three fields.
+    const got = await latest(env, d.ann.token);
+    expect(got).toMatchObject({ summary: en(3).summary, question: en(3).question });
+    expect(got.worth.map((w: any) => w.line)).toEqual(d.ids.map(() => en(3).line));
+    // The database has the same three, status done, two paid answers on record, and no later ask.
+    await firstStands(env, d, calls, TWO);
+  });
+
+  // The same rule from its other sides. The second answer here is otherwise a good Chinese one (question and worth lines in Chinese):
+  // what decides is its summary alone, and a summary that cannot be judged decides for the first.
+  for (const [why, summary] of [
+    ["has no letters at all", "3 / 3"],
+    ["has four Chinese characters, one short of what is judged", "都在讲茶"],
+    ["is nothing but a quotation, which the count leaves out", "“这份每日摘要说的是冲泡绿茶的几条解读。”"],
+  ] as const) {
+    it(`the second answer's summary ${why}: it cannot be judged, so the first stands (${summary})`, async () => {
+      expect([writtenIn("zh", summary), judgedIn("zh", summary)]).toEqual([true, false]);
+      expect(builtinCorrection(summary, 3)).toBeNull();
+      const d = await day({ zh: 3 });
+      const calls: any[] = [];
+      const env = makeEnv({ ...LLM, OUTBOUND: answering(calls, [en(3), { ...zh(3), summary }]) });
+      await runMinute(env);
+      await firstStands(env, d, calls, TWO);
+    });
+  }
+
+  it("the control at the floor: a second summary of five Chinese characters is judged, is in the language, and takes the first one's place whole", async () => {
+    const summary = "都在讲泡茶";
+    expect(judgedIn("zh", summary)).toBe(true);
+    expect(builtinCorrection(summary, 3)).toBeNull();
+    const d = await day({ zh: 3 });
+    const calls: any[] = [];
+    const env = makeEnv({ ...LLM, OUTBOUND: answering(calls, [en(3), { ...zh(3), summary }]) });
+    await runMinute(env);
+    expect(calls.filter(isDigest)).toHaveLength(2);
+    const row = await stored(env, d.ann.userId);
+    expect(row).toMatchObject({ status: "done", summary, question: zh(3).question });
+    expect(row.lines).toEqual(d.ids.map(() => zh(3).line));
+    expect(await latest(env, d.ann.token)).toMatchObject({ summary, question: zh(3).question });
+    expect(await paid(env)).toEqual(TWO);
+  });
+
+  // Not K26's to judge (Project, 7382292226): what a judged second answer is like beyond the language of its summary. Replacement is whole.
+  it("a second answer whose summary is judged to be in the language takes the first one's place whole, even with no worth lines of its own", async () => {
+    const d = await day({ zh: 3 });
+    const calls: any[] = [];
+    const again = { raw: JSON.stringify({ summary: zh(3).summary, question: zh(3).question, worth: [] }) };
+    const env = makeEnv({ ...LLM, OUTBOUND: answering(calls, [en(3), again]) });
+    await runMinute(env);
+    expect(calls.filter(isDigest)).toHaveLength(2);
+    const row = await stored(env, d.ann.userId);
+    expect(row).toMatchObject({ status: "done", summary: zh(3).summary, question: zh(3).question });
+    expect(row.lines).toEqual([]);
+    expect(await paid(env)).toEqual(TWO);
   });
 
   it("the second answer is not JSON (paid for): the first stands, two answers on record", async () => {
@@ -518,6 +604,77 @@ describe("core#42: the set can grow while the model writes the second time", () 
     expect(calls.filter(isDigest)).toHaveLength(2);
     expect(await stored(env, d.ann.userId)).toMatchObject({ summary: first.summary, question: first.question });
     expect((await latest(env, d.ann.token)).counts.saved).toBe(4);
+  });
+});
+
+describe("core#42: the language can change while the model writes the second time: a first answer that passes for the set as it is now stands", () => {
+  // QA's case D (core#42 comment 7382321306; Project's ruling 7382416143). Two Chinese analyses and one English one, an English
+  // account, the switch off: the digest is to be in Chinese, and an English first summary is asked about again. While the model
+  // writes the second time one more English analysis lands: two and two, so the language is the account's, English, and the
+  // first summary now has no fault. The first answer is judged first, for the set as it is now; a tie goes to the first.
+  const SECOND = { question: "Second question?", line: "Second line." };
+  const flipping = async (steps: Step[]) => {
+    const d = await day({ account: "en", zh: 2, en: 1 });
+    const calls: any[] = [];
+    const env = makeEnv({
+      ...LLM,
+      OUTBOUND: answering(calls, steps, async (n) => {
+        if (n === 2) await analysed(d.off, d.ann, d.helper, ["One more thought about tea, saved while the digest was being written."], { summary: EN_ANALYSIS });
+      }),
+    });
+    await runMinute(env);
+    // Two requests, one of them the correction, which asked for Chinese: that was the language when it was sent.
+    const asked = calls.filter(isDigest);
+    expect(asked).toHaveLength(2);
+    expect(contentOf(asked[0]).correction).toBeUndefined();
+    expect(contentOf(asked[1]).correction).toContain("Your summary was not written in 简体中文");
+    expect(contentOf(asked[1]).total).toBe(3);
+    // Both answers were paid for and are on record, whichever stands.
+    expect(await paid(env)).toEqual({ calls: 2, input: 240, output: 80 });
+    const row = await stored(env, d.ann.userId);
+    expect(row.status).toBe("done");
+    const got = await latest(env, d.ann.token);
+    expect(got.counts.saved).toBe(4);
+    expect({ summary: got.summary, question: got.question, lines: got.worth.map((w: any) => w.line) }).toEqual({ summary: row.summary, question: row.question, lines: row.lines });
+    // No third ask on later Cron runs.
+    await ticks(env);
+    expect(calls.filter(isDigest)).toHaveLength(2);
+    expect(await stored(env, d.ann.userId)).toEqual(row);
+    return row;
+  };
+
+  it("case D, both answers say the same sentence: the first stands with its own question and its three worth lines", async () => {
+    const same = "Cooler water changes how green tea tastes.";
+    expect(builtinCorrection(same, 4)).toBeNull();
+    expect([writtenIn("zh", same), writtenIn("en", same)]).toEqual([false, true]);
+    const row = await flipping([{ ...en(3), summary: same }, { ...SECOND, summary: same }]);
+    expect(row).toMatchObject({ summary: same, question: en(3).question });
+    expect(row.lines).toEqual([en(3).line, en(3).line, en(3).line]);
+  });
+
+  it("case D′, two different summaries that both pass: the first one's summary, question and worth stand (it is not the sameness that decides)", async () => {
+    const one = "Cooler water changes how green tea tastes.";
+    const two = "A shorter steep keeps green tea from turning bitter.";
+    for (const text of [one, two]) {
+      expect(builtinCorrection(text, 4)).toBeNull();
+      expect(judgedIn("en", text)).toBe(true);
+    }
+    const row = await flipping([{ ...en(3), summary: one }, { ...SECOND, summary: two }]);
+    expect(row).toMatchObject({ summary: one, question: en(3).question });
+    expect(row.lines).toEqual([en(3).line, en(3).line, en(3).line]);
+  });
+
+  // The other two steps of the order, on the same day. Here the first still has a fault for the set as it is now: its number.
+  it("the first is now in the language but states the number as it was: a second answer in the language with the number as it is now takes its place whole", async () => {
+    const row = await flipping([en(3), { ...SECOND, summary: en(4).summary }]);
+    expect(row).toMatchObject({ summary: en(4).summary, question: SECOND.question });
+    expect(row.lines).toEqual([SECOND.line, SECOND.line, SECOND.line]);
+  });
+
+  it("the first states the number as it was and the second is in Chinese, as it was asked: neither is stored, the summary is the core's own sentence in English with the first answer's question and worth", async () => {
+    const row = await flipping([en(3), zh(4)]);
+    expect(row).toMatchObject({ summary: "This daily digest covers 4 analyses.", question: en(3).question });
+    expect(row.lines).toEqual([en(3).line, en(3).line, en(3).line]);
   });
 });
 
