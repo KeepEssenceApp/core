@@ -207,7 +207,9 @@ describe("internal-qa #27: a summary that agrees with the digest is not refused 
 
   for (const [lang, summary] of FINE) {
     it(`the built-in assistant, ${lang}: one call, and "${summary}" is stored as the model wrote it (no second ask, no fallback sentence)`, async () => {
-      const { ann } = await dayOf(16, lang);
+      const { off, ann } = await dayOf(16, lang);
+      // The day's analyses are English, so a Chinese summary is this digest's language only with the switch on (core#42: one in another language is asked for again).
+      if (lang === "zh") expect((await call(off, "PATCH", "/v1/settings", { token: ann.token, body: { always_my_language: true } })).status).toBe(200);
       const calls: any[] = [];
       const env = makeEnv({ ...LLM, OUTBOUND: builtinModel(calls, { digest: () => ({ summary, worth: [], question: "What would you brew tomorrow?" }) }) });
       await runMinute(env);
@@ -649,7 +651,11 @@ describe("core#24: the built-in assistant's summary does not give the digest's c
     ["今天共3条记录。", 3],
   ] as const) {
     it(`one call, stored as written: ${summary} (snapshot ${n})`, async () => {
-      const { ann } = await dayOf(n);
+      // Each summary is in the language its digest is written in: the Chinese ones run on a Chinese account with the switch on
+      // (the day's analyses are English; core#42 asks again for a summary in another language, which is not what these cases are about).
+      const zh = /\p{Script=Han}/u.test(summary);
+      const { off, ann } = await dayOf(n, zh ? "zh" : undefined);
+      if (zh) expect((await call(off, "PATCH", "/v1/settings", { token: ann.token, body: { always_my_language: true } })).status).toBe(200);
       const calls: any[] = [];
       const env = makeEnv({ ...LLM, OUTBOUND: answering(calls, [summary]) });
       await runMinute(env);
