@@ -36,7 +36,14 @@ export const CONTRACT: Contract = {
     "notify_max_wait_seconds": 600,
     "text_max_chars": 200000,
     "feedback_per_user_per_day": 20,
-    "connect_credentials_per_user_per_day": 10
+    "connect_credentials_per_user_per_day": 10,
+    "ask_per_user_per_day": 50,
+    "ask_question_max_chars": 2000,
+    "ask_history_max_messages": 20,
+    "ask_history_message_max_chars": 8000,
+    "made_assistants_max": 10,
+    "assistant_instructions_max_chars": 4000,
+    "document_max_messages": 40
   },
   "sharedRules": {
     "secret_like": {
@@ -1049,6 +1056,135 @@ export const CONTRACT: Contract = {
       "body": null
     },
     {
+      "operationId": "askAboutItem",
+      "method": "POST",
+      "path": "/v1/items/{id}/ask",
+      "auth": "device",
+      "tier": "read",
+      "tool": null,
+      "readOnly": false,
+      "idempotent": false,
+      "params": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "bodyType": "application/json",
+      "bodyRequired": true,
+      "body": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "question"
+        ],
+        "properties": {
+          "question": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000,
+            "description": "What the user asks now."
+          },
+          "assistant": {
+            "type": "string",
+            "description": "Whom to ask: the id of the worker assistant, or of an assistant the user made (`createAssistant`), which is then given the user's `instructions` for it. Absent: the worker assistant. 404 when it is not one of the user's assistants that answer in the product."
+          },
+          "history": {
+            "type": "array",
+            "maxItems": 20,
+            "description": "The earlier turns of this conversation, oldest first, as the client kept them: a question, its answer, the next question, and so on. It begins with a `user` turn, the roles alternate and it ends with an `assistant` turn. A longer conversation drops its oldest pairs.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "role",
+                "text"
+              ],
+              "properties": {
+                "role": {
+                  "type": "string",
+                  "enum": [
+                    "user",
+                    "assistant"
+                  ]
+                },
+                "text": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 8000
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "operationId": "writeItemDocument",
+      "method": "POST",
+      "path": "/v1/items/{id}/document",
+      "auth": "device",
+      "tier": "read",
+      "tool": null,
+      "readOnly": false,
+      "idempotent": false,
+      "params": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "bodyType": "application/json",
+      "bodyRequired": true,
+      "body": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Which conversation the document is written from. With `turns`, the one the client holds and sends here; the core writes none of it down. Without `turns`, the one the core keeps for this item and this assistant; a core that keeps none, or has none for them, answers `conflict`.",
+        "properties": {
+          "assistant": {
+            "type": "string",
+            "description": "The assistant that answered in the conversation. Its name stands beside each answer in the file. Absent: with `turns`, the worker assistant the core runs; without, the assistant last asked about this item. An assistant that is not one of this user's that answer in the product (the worker assistant the core runs, or one the user made) answers `not_found`."
+          },
+          "turns": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 40,
+            "description": "The conversation the document is written from, oldest first, as the client holds it: a question, its answer, the next question, and so on. It begins with a `user` turn, the roles alternate and it ends with an `assistant` turn. A client with a longer conversation sends its latest `document_max_messages` messages and tells the user so; more than that is refused, not cut.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "role",
+                "text"
+              ],
+              "properties": {
+                "role": {
+                  "type": "string",
+                  "enum": [
+                    "user",
+                    "assistant"
+                  ]
+                },
+                "text": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 8000
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
       "operationId": "listDigests",
       "method": "GET",
       "path": "/v1/digests",
@@ -1742,6 +1878,39 @@ export const CONTRACT: Contract = {
       "body": null
     },
     {
+      "operationId": "createAssistant",
+      "method": "POST",
+      "path": "/v1/assistants",
+      "auth": "device",
+      "tier": "manage",
+      "tool": null,
+      "readOnly": false,
+      "idempotent": false,
+      "params": [],
+      "bodyType": "application/json",
+      "bodyRequired": true,
+      "body": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "instructions"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 40
+          },
+          "instructions": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4000
+          }
+        }
+      }
+    },
+    {
       "operationId": "createConnectCredential",
       "method": "POST",
       "path": "/v1/assistants/credentials",
@@ -1835,6 +2004,12 @@ export const CONTRACT: Contract = {
                 "deep_dive"
               ]
             }
+          },
+          "instructions": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4000,
+            "description": "Only for an assistant the user made; 409 for any other."
           }
         }
       }

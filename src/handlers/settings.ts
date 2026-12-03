@@ -97,11 +97,13 @@ export function assistantView(a: AssistantRow) {
     name: a.name,
     kind: a.kind,
     steps: stepsOf(a),
-    built_in: a.built_in !== null,
+    // An assistant the user made is theirs, not one of ours: it is told apart by its instructions.
+    built_in: a.built_in !== null && a.built_in !== "made",
     connected_at: iso(a.connected_at),
     last_seen_at: iso(a.last_seen_at),
     runs_at: a.runs_at,
     fixed_credential: hasConnectCredential(a),
+    instructions: a.built_in === "made" ? (a.instructions ?? "") : null,
   };
 }
 
@@ -179,6 +181,35 @@ export const createConnectCredential: Handler = async (cx) => {
   return { status: 201, body: { credential, assistant: assistantView(row) }, headers: { "cache-control": "no-store" } };
 };
 
+const NAME_TAKEN = () => err("conflict", "已经有一只助手叫这个名字。", "Another assistant already has this name.");
+
+/**
+ * The user makes an assistant of their own that answers in the product with the core's model: a name and their
+ * instructions for it. Nothing is connected: no credential, no steps, no work to fetch (so D9 and B8 do not come into it).
+ */
+export const createAssistant: Handler = async (cx) => {
+  const user = cx.user!;
+  const name = String(cx.body.name).trim();
+  const instructions = String(cx.body.instructions).trim();
+  if (!name) throw err("bad_request", "名字是空的。", "The name is empty.");
+  if (!instructions) throw err("bad_request", "说明是空的。", "The instructions are empty.");
+  const made = await cx.env.DB.prepare("SELECT COUNT(*) AS n FROM assistants WHERE user_id = ? AND built_in = 'made' AND revoked_at IS NULL").bind(user.id).first<{ n: number }>();
+  if ((made?.n ?? 0) >= LIMITS.made_assistants_max) {
+    throw err("conflict", `最多建 ${LIMITS.made_assistants_max} 只助手，先删掉一只。`, `At most ${LIMITS.made_assistants_max} assistants can be made. Remove one first.`);
+  }
+  const id = newId("ast");
+  try {
+    await cx.env.DB.prepare(
+      "INSERT INTO assistants (id, user_id, name, kind, steps, built_in, instructions, connected_at) VALUES (?, ?, ?, 'chat', '[]', 'made', ?, ?)",
+    ).bind(id, user.id, name, instructions, now()).run();
+  } catch (e) {
+    if (String(e).includes("UNIQUE")) throw NAME_TAKEN();
+    throw e;
+  }
+  const row = await cx.env.DB.prepare("SELECT * FROM assistants WHERE id = ? AND user_id = ?").bind(id, user.id).first<AssistantRow>();
+  return { status: 201, body: assistantView(row!) };
+};
+
 export const listAssistantsHandler: Handler = async (cx) => {
   const assistants = (await listAssistants(cx.env, cx.user!.id)).filter((a) => a.built_in !== "dispatch");
   return ok({ assistants: assistants.map(assistantView), connect_url: `${cx.origin}/mcp` });
@@ -198,6 +229,7 @@ export const updateAssistant: Handler = async (cx) => {
   const statements: D1PreparedStatement[] = [];
   if (cx.body.steps !== undefined) {
     const steps = [...new Set<Step>(cx.body.steps)];
+    if (a.built_in === "made") throw err("conflict", "自己建的助手只在产品里回答，没有可改的步骤。", "An assistant you made only answers in the product. It has no steps to change.");
     if (a.built_in) throw err("conflict", "内置助手干哪几步不能改。", "The steps of the built-in assistant cannot be changed.");
     if (steps.length === 0) throw err("conflict", "至少留一步；不想用它就断开。", "Keep at least one step; disconnect the assistant if it should do nothing.");
     if (a.kind === "chat" && steps.some((s) => s !== "deep_dive")) throw err("conflict", "对话型助手只能深挖。", "A chat assistant can only deep dive.");
@@ -215,11 +247,18 @@ export const updateAssistant: Handler = async (cx) => {
     a.name = cx.body.name.trim();
     statements.push(cx.env.DB.prepare("UPDATE assistants SET name = ? WHERE id = ? AND user_id = ?").bind(a.name, a.id, user.id));
   }
+  if (cx.body.instructions !== undefined) {
+    if (a.built_in !== "made") throw err("conflict", "只有自己建的助手有说明可改。", "Only an assistant you made has instructions to change.");
+    const instructions = String(cx.body.instructions).trim();
+    if (!instructions) throw err("bad_request", "说明是空的。", "The instructions are empty.");
+    a.instructions = instructions;
+    statements.push(cx.env.DB.prepare("UPDATE assistants SET instructions = ? WHERE id = ? AND user_id = ?").bind(instructions, a.id, user.id));
+  }
   if (statements.length > 0) {
     try {
       await cx.env.DB.batch(statements);
     } catch (e) {
-      if (String(e).includes("UNIQUE")) throw err("conflict", "已经有一只助手叫这个名字。", "Another assistant already has this name.");
+      if (String(e).includes("UNIQUE")) throw NAME_TAKEN();
       throw e;
     }
   }

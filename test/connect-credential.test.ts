@@ -113,6 +113,7 @@ describe("K19 connect credential: the fallback for an assistant that can only be
         last_seen_at: null,
         runs_at: null,
         fixed_credential: true,
+        instructions: null,
       });
       const id: string = r.json.assistant.id;
 
@@ -137,7 +138,7 @@ describe("K19 connect credential: the fallback for an assistant that can only be
         expect(answer.text).not.toContain(credential.slice(3));
       }
       const mine = (await listed(env, ann)).find((a) => a.id === id);
-      expect(Object.keys(mine).sort()).toEqual(["built_in", "connected_at", "fixed_credential", "id", "kind", "last_seen_at", "name", "runs_at", "steps"]);
+      expect(Object.keys(mine).sort()).toEqual(["built_in", "connected_at", "fixed_credential", "id", "instructions", "kind", "last_seen_at", "name", "runs_at", "steps"]);
       // There is no operation that gives it again: the address answers only POST, and that makes another one.
       expect((await call(env, "GET", "/v1/assistants/credentials", { token: ann.token })).status).toBe(405);
       expect((await call(env, "GET", `/v1/assistants/${id}`, { token: ann.token })).status).toBe(405);
@@ -221,9 +222,10 @@ describe("K19 connect credential: the fallback for an assistant that can only be
     // The assistant connected through the allow page keeps its own hourly credential next to it.
     const hourly = await db(env, "SELECT expires_at FROM oauth_access WHERE assistant_id = ?", helper.assistantId);
     expect(hourly).toEqual([{ expires_at: T0 + HOUR }]);
-    // The tables are the ones of the migrations already applied in production: the newest file is 0009.
+    // The connect credential brought no migration of its own: after 0009, the newest one in production when it
+    // was added, the only file is 0011 (project#4), which adds the instructions of an assistant made in the product.
     const applied = (await db(env, "SELECT name FROM d1_migrations ORDER BY id")).map((m) => m.name);
-    expect(applied[applied.length - 1]).toBe("0009_always_my_language.sql");
+    expect(applied.filter((name) => name > "0009_always_my_language.sql")).toEqual(["0011_custom_assistants.sql"]);
   });
 
   it("K19 connect credential: every assistant says whether it has one — false for the built-in and the allow-page ones, true for this one", async () => {

@@ -264,11 +264,19 @@ describe("K19 connecting an assistant", () => {
   it("K19 oauth: the only fixed credential is the connect credential; an allow-page assistant gets nothing outside the flow and its access lasts one hour", async () => {
     const env = makeEnv();
     const ann = await signIn(env);
-    // The contract has one operation that hands out a credential outside the flow, for the manage tier (test/connect-credential.test.ts).
+    // The contract has two operations under /v1/assistants that take a POST, both for the manage tier. One hands out a
+    // credential outside the flow (the connect credential, test/connect-credential.test.ts). The other (createAssistant,
+    // project#4) makes an assistant that answers in the product: it needs the user's instructions, connects nothing and returns no credential.
     const outside = CONTRACT.operations.filter((o) => o.method === "POST" && o.path.startsWith("/v1/assistants"));
-    expect(outside.map((o) => `${o.operationId} ${o.path} ${o.auth} ${o.tier}`)).toEqual(["createConnectCredential /v1/assistants/credentials device manage"]);
-    expect(CONTRACT.operations.some((o) => o.method === "POST" && o.path === "/v1/assistants")).toBe(false);
-    expect((await call(env, "POST", "/v1/assistants", { token: ann.token, body: { name: "Keyed" } })).status).toBe(405);
+    expect(outside.map((o) => `${o.operationId} ${o.path} ${o.auth} ${o.tier}`).sort()).toEqual(["createAssistant /v1/assistants device manage", "createConnectCredential /v1/assistants/credentials device manage"]);
+    expect((await call(env, "POST", "/v1/assistants", { token: ann.token, body: { name: "Keyed" } })).status).toBe(400);
+    const made = await call(env, "POST", "/v1/assistants", { token: ann.token, body: { name: "Keyed", instructions: "Be brief." } });
+    expect(made.status).toBe(201);
+    expect(Object.keys(made.json).sort()).toEqual(["built_in", "connected_at", "fixed_credential", "id", "instructions", "kind", "last_seen_at", "name", "runs_at", "steps"]);
+    expect(made.json.fixed_credential).toBe(false);
+    for (const table of ["oauth_access", "oauth_refresh", "oauth_codes"]) expect(await db(env, `SELECT COUNT(*) AS n FROM ${table}`)).toEqual([{ n: 0 }]);
+    // Its id is not a credential either.
+    expect((await call(env, "GET", "/v1/assistant/work", { token: made.json.id })).status).toBe(401);
     // A device credential, the admin secret or an invented value do not work as an assistant credential.
     for (const token of [ann.token, "test-admin-secret", "sk-fixed-key", ""]) {
       expect((await call(env, "GET", "/v1/assistant/work", { token })).status).toBe(401);

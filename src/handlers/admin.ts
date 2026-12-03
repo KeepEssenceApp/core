@@ -620,7 +620,7 @@ const getUserDetail: AdminHandler = async (env, _request, params) => {
       id: a.id,
       name: a.name,
       kind: a.kind,
-      built_in: a.built_in !== null,
+      built_in: a.built_in !== null && a.built_in !== "made",
       steps: parseJson<string[]>(a.steps, []),
       connected_at: iso(a.connected_at),
       last_seen_at: iso(a.last_seen_at),
@@ -629,7 +629,7 @@ const getUserDetail: AdminHandler = async (env, _request, params) => {
     usage: usage.results.map((r: any) => ({
       assistant_id: r.assistant_id,
       name: r.name ?? "",
-      built_in: r.built_in !== null && r.built_in !== undefined,
+      built_in: r.built_in !== null && r.built_in !== undefined && r.built_in !== "made",
       calls: r.calls,
       input_tokens: r.input_tokens,
       output_tokens: r.output_tokens,
