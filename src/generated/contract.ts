@@ -1271,7 +1271,7 @@ export const CONTRACT: Contract = {
             "type": "string",
             "minLength": 1
           },
-          "description": "Only the notes that came out of this item: those whose `origin.item_id` is this id. Newest first, paged like the whole list; with `q` as well, a note must match both. An item of another user, or an id that names nothing, gives an empty list and not 404, so the filter tells nothing about what exists."
+          "description": "Only the notes that came out of this item: this user's notes whose `origin.item_id` is this id, paged like the whole list; with `q` as well, a note must match both. A note keeps the id of the item it came out of after that item is gone, so these notes are given whether the item is still there, has expired, or was deleted by the user. An id that no note of this user came out of gives an empty list and not 404: an item with no note yet, an item of another user, an id that was never an item. An item saved again after it was deleted is a new item with a new id, and the notes of the old one are found by the old id only. Notes of another user are never given."
         },
         {
           "name": "cursor",

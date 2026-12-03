@@ -125,6 +125,11 @@ export function leaveQueueStatements(env: Env, userId: string, itemId: string): 
 /**
  * Quick find: notes whose title or body contain the words. FTS5 first, LIKE when that is not possible.
  * With `itemId`, only among the notes that came out of that item.
+ *
+ * Both reads order as the list without `q` does (`listNotes`): newest first, and notes created at the same
+ * moment by id. The pages are cut by OFFSET, and one page may come from the index and the next from LIKE,
+ * so the two must agree on every row's place: with `created_at` alone they gave same-moment notes in
+ * opposite orders, and a reader lost one note and got another twice (core#45).
  */
 export async function findNotes(env: Env, userId: string, q: string, limit: number, offset: number, itemId?: string): Promise<NoteRow[]> {
   const words = q.trim();
@@ -139,7 +144,7 @@ export async function findNotes(env: Env, userId: string, q: string, limit: numb
       if (match && match.split(" AND ").length === words.split(/\s+/).length) {
         const rows = await env.DB.prepare(
           `SELECT n.* FROM notes_fts f JOIN notes n ON n.id = f.note_id AND n.user_id = f.user_id
-           WHERE notes_fts MATCH ? AND f.user_id = ?${itemId === undefined ? "" : " AND n.item_id = ?"} ORDER BY n.created_at DESC LIMIT ? OFFSET ?`,
+           WHERE notes_fts MATCH ? AND f.user_id = ?${itemId === undefined ? "" : " AND n.item_id = ?"} ORDER BY n.created_at DESC, n.id LIMIT ? OFFSET ?`,
         )
           .bind(match, userId, ...ofItem, limit, offset)
           .all<NoteRow>();
@@ -151,7 +156,7 @@ export async function findNotes(env: Env, userId: string, q: string, limit: numb
   }
   const like = likePattern(words);
   const rows = await env.DB.prepare(
-    `SELECT * FROM notes WHERE user_id = ?${itemId === undefined ? "" : " AND item_id = ?"} AND (title LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\') ORDER BY created_at DESC LIMIT ? OFFSET ?`,
+    `SELECT * FROM notes WHERE user_id = ?${itemId === undefined ? "" : " AND item_id = ?"} AND (title LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\') ORDER BY created_at DESC, id LIMIT ? OFFSET ?`,
   )
     .bind(userId, ...ofItem, like, like, limit, offset)
     .all<NoteRow>();
