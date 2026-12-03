@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { advance, MINUTE } from "../src/clock";
 import { builtinActor } from "../src/services/accounts";
 import { claimWork } from "../src/services/work";
-import { analysed, analysis, call, claim, coreTriage, db, idem, makeEnv, saveText, signIn, submit, withHelper } from "./helpers";
+import { analysed, analysis, call, claim, coreTriage, db, idem, makeEnv, saveText, signIn, submit, T0, withHelper } from "./helpers";
 
 async function seed(env: any, ann: any, n: number): Promise<string[]> {
   const ids: string[] = [];
@@ -37,6 +37,36 @@ describe("K21 work question", () => {
 });
 
 describe("K9 claims", () => {
+  it("K9 claims: status reads only live claims for the requested user", async () => {
+    const { DB } = makeEnv();
+    await DB.batch([
+      DB.prepare(`
+        WITH RECURSIVE history(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM history WHERE n < 512)
+        INSERT INTO claims (id, user_id, assistant_id, kind, refs, expires_at, status, created_at)
+        SELECT 'old-' || n, 'reader', 'stale', 'analysis', '[]', ?1 - 1, 'active', ?1 - 2 FROM history
+        UNION ALL SELECT 'other-' || n, 'other', 'unrelated', 'analysis', '[]', ?1 + 1, 'active', ?1 FROM history
+      `).bind(T0),
+      DB.prepare(`
+        INSERT INTO claims (id, user_id, assistant_id, kind, refs, expires_at, status, created_at) VALUES
+          ('boundary', 'reader', 'at-expiry', 'analysis', '[]', ?1, 'active', ?1 - 1),
+          ('released', 'reader', 'released', 'analysis', '[]', ?1 + 1, 'released', ?1),
+          ('live-1', 'reader', 'busy', 'analysis', '[]', ?1 + 1, 'active', ?1),
+          ('live-2', 'reader', 'busy', 'analysis', '[]', ?1 + 2, 'active', ?1)
+      `).bind(T0),
+    ]);
+
+    // The claims query from GET /v1/status, measured against the migrated local D1 database.
+    const status = (at: number) => DB.prepare(
+      "SELECT DISTINCT assistant_id FROM claims WHERE user_id = ? AND status = 'active' AND expires_at > ?",
+    ).bind("reader", at).all<{ assistant_id: string }>();
+    const live = await status(T0);
+    const empty = await status(T0 + 2);
+    expect(live.results).toEqual([{ assistant_id: "busy" }]);
+    expect(empty.results).toEqual([]);
+    expect(live.meta.rows_read).toBeLessThan(16);
+    expect(empty.meta.rows_read).toBeLessThan(16);
+  });
+
   it("K9 claims: two assistants cannot hold the same item", async () => {
     const env = makeEnv();
     const ann = await signIn(env);
