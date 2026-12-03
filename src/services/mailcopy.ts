@@ -94,7 +94,7 @@ function inviteContent(lang: Lang, cx: MailContext): Content {
           title: "接下来：",
           // The button names are the web app's own words (its i18n `inbox.paste`, `nav.digest`): when they change there, they change here.
           items: [
-            ["用电脑或手机浏览器打开 ", home, "，在「今天」点底部的「从剪贴板存入」，存入你复制好的链接、文字或图片；想自己输入，点旁边的圆形按钮。每晚 21:00 之后看「每日摘要」。"],
+            ["用电脑或手机浏览器打开 ", home, "，在「今天」点底部的「从剪贴板存入」，存入你复制好的链接、文字或图片；想自己输入，点旁边的铅笔。每晚 21:00 之后看「每日摘要」。"],
             [cx.sender ? `登录验证码由 ${cx.sender} 发出；没收到请看一下垃圾邮件。` : "没收到登录验证码请看一下垃圾邮件。"],
           ],
         },
@@ -118,7 +118,7 @@ function inviteContent(lang: Lang, cx: MailContext): Content {
           [
             "Open ",
             home,
-            " in a browser on your computer or phone. On Today, press “Save from clipboard” at the bottom to save a link, text or picture you copied; to type instead, press the round button beside it. After 21:00 each evening, read your Daily digest.",
+            " in a browser on your computer or phone. On Today, press “Save from clipboard” at the bottom to save a link, text or picture you copied; to type instead, press the pencil beside it. After 21:00 each evening, read your Daily digest.",
           ],
           [cx.sender ? `Sign-in codes come from ${cx.sender}; if one doesn't arrive, check your spam folder.` : "If a sign-in code doesn't arrive, check your spam folder."],
         ],
