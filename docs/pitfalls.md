@@ -211,6 +211,15 @@
 
 ## 设计上要记住的
 
+**「这个账户存入过没有」不看月历，看 `daily_counts`（internal-qa#105 F06）**
+状态里的 `ever_saved` 是给读的客户端判断「从没存入过」用的。三样看起来能用、其实不能用的东西：
+- 月历的 `previous_month`：只按建号的月份算（`getCalendar` 里的 `firstMonth`），说的是「能不能翻到上个月」。上个月建号、一条没存的账号，和上个月存过、这个月没存的账号，读到的一模一样。
+- 这个月的存入数、今天的存入数：换个月就归零。
+- `items` 表：删掉、过期清理之后就没有了，而「存过又删光」要算存过。
+能用的只有 `daily_counts`：每次成功存入给当天的 `saved` 加一（`services/items.ts` 的 `countStatement`），之后从不减。所以判据是这个用户有没有一行 `saved > 0`。注意同一行里还有 `notes` 等别的列：只写了笔记的那一天有一行，但 `saved` 是 0，不能只看有没有行。重复存入被吞掉时不加（没有新条目）。
+验证方式：本机自动测试（`test/ever-saved.test.ts`，6 条，含跨月的三个账号）。没有在线上验过。
+
+
 **接入凭据和每小时的访问凭据放在同一张表里（core#43）**
 接入凭据（给自己运行、只能粘贴固定请求头的助手）没有新表、新列，所以不用迁移：助手是 `assistants` 里普通的一行，凭据的哈希放在 `oauth_access` 里。动这两张表时要记住的：
 - 「撤销前一直有效」是靠 `expires_at` 写成 9999 年年底做到的（`handlers/settings.ts` 的 `CONNECT_CREDENTIAL_EXPIRES_AT`）。`authAssistant` 的 `expires_at > now` 和每小时清理的 `DELETE FROM oauth_access WHERE expires_at <= ?` 都不会碰到它。以后要是有人给 `oauth_access` 加「最长多久」的清理，或者按「没有刷新凭据」去清，会把它一起清掉。
