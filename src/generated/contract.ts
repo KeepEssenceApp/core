@@ -1148,6 +1148,29 @@ export const CONTRACT: Contract = {
       "body": null
     },
     {
+      "operationId": "getQueueEntry",
+      "method": "GET",
+      "path": "/v1/deep-read-queue/{item_id}",
+      "auth": "device",
+      "tier": "read",
+      "tool": null,
+      "readOnly": false,
+      "idempotent": false,
+      "params": [
+        {
+          "name": "item_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "bodyType": null,
+      "bodyRequired": false,
+      "body": null
+    },
+    {
       "operationId": "addToQueue",
       "method": "PUT",
       "path": "/v1/deep-read-queue/{item_id}",
@@ -1239,6 +1262,16 @@ export const CONTRACT: Contract = {
             "type": "string",
             "maxLength": 100
           }
+        },
+        {
+          "name": "item_id",
+          "in": "query",
+          "required": false,
+          "schema": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Only the notes that came out of this item: those whose `origin.item_id` is this id. Newest first, paged like the whole list; with `q` as well, a note must match both. An item of another user, or an id that names nothing, gives an empty list and not 404, so the filter tells nothing about what exists."
         },
         {
           "name": "cursor",

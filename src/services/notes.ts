@@ -122,9 +122,13 @@ export function leaveQueueStatements(env: Env, userId: string, itemId: string): 
   ];
 }
 
-/** Quick find: notes whose title or body contain the words. FTS5 first, LIKE when that is not possible. */
-export async function findNotes(env: Env, userId: string, q: string, limit: number, offset: number): Promise<NoteRow[]> {
+/**
+ * Quick find: notes whose title or body contain the words. FTS5 first, LIKE when that is not possible.
+ * With `itemId`, only among the notes that came out of that item.
+ */
+export async function findNotes(env: Env, userId: string, q: string, limit: number, offset: number, itemId?: string): Promise<NoteRow[]> {
   const words = q.trim();
+  const ofItem = itemId === undefined ? [] : [itemId];
   if ([...words].length >= 3) {
     try {
       const match = words
@@ -135,9 +139,9 @@ export async function findNotes(env: Env, userId: string, q: string, limit: numb
       if (match && match.split(" AND ").length === words.split(/\s+/).length) {
         const rows = await env.DB.prepare(
           `SELECT n.* FROM notes_fts f JOIN notes n ON n.id = f.note_id AND n.user_id = f.user_id
-           WHERE notes_fts MATCH ? AND f.user_id = ? ORDER BY n.created_at DESC LIMIT ? OFFSET ?`,
+           WHERE notes_fts MATCH ? AND f.user_id = ?${itemId === undefined ? "" : " AND n.item_id = ?"} ORDER BY n.created_at DESC LIMIT ? OFFSET ?`,
         )
-          .bind(match, userId, limit, offset)
+          .bind(match, userId, ...ofItem, limit, offset)
           .all<NoteRow>();
         return rows.results;
       }
@@ -147,13 +151,15 @@ export async function findNotes(env: Env, userId: string, q: string, limit: numb
   }
   const like = likePattern(words);
   const rows = await env.DB.prepare(
-    `SELECT * FROM notes WHERE user_id = ? AND (title LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\') ORDER BY created_at DESC LIMIT ? OFFSET ?`,
+    `SELECT * FROM notes WHERE user_id = ?${itemId === undefined ? "" : " AND item_id = ?"} AND (title LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\') ORDER BY created_at DESC LIMIT ? OFFSET ?`,
   )
-    .bind(userId, like, like, limit, offset)
+    .bind(userId, ...ofItem, like, like, limit, offset)
     .all<NoteRow>();
   return rows.results;
 }
 
 export function noteSummary(n: NoteRow) {
-  return { id: n.id, title: n.title, excerpt: truncate(n.body.replace(/\s+/g, " ").trim(), 160), created_at: iso(n.created_at) };
+  // `item_id` is always there, null when the note came out of no item: a client can then tell the note of the
+  // item it asked for from a list a core without the `item_id` filter would have given it.
+  return { id: n.id, title: n.title, excerpt: truncate(n.body.replace(/\s+/g, " ").trim(), 160), created_at: iso(n.created_at), item_id: n.item_id };
 }

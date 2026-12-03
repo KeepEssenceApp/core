@@ -719,6 +719,23 @@ paths:
   /v1/deep-read-queue/{item_id}:
     parameters:
       - { name: item_id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [read]
+      operationId: getQueueEntry
+      summary: One item's entry in the queue, the same as its row in the list, with `deep_read` as it is at the moment of the read.
+      description: |
+        The list (`listQueue`) is not paged and returns the newest entries only; this reads the entry
+        of one item wherever it stands in the queue. It only reads: it adds nothing to the queue and
+        changes nothing. 404 when the item is not in this user's queue, whether it was never added,
+        was taken out, belongs to another user, or does not exist.
+      x-tier: read
+      responses:
+        "200":
+          description: The entry
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/QueueEntry" }
+        "404": { $ref: "#/components/responses/Error" }
     put:
       tags: [read]
       operationId: addToQueue
@@ -766,10 +783,14 @@ paths:
     get:
       tags: [read]
       operationId: listNotes
-      summary: Notes, newest first. With `q`, only notes whose title or body contain the words.
+      summary: Notes, newest first. With `q`, only notes whose title or body contain the words. With `item_id`, only the notes that came out of that item.
       x-tier: read
       parameters:
         - { name: q, in: query, schema: { type: string, maxLength: 100 } }
+        - name: item_id
+          in: query
+          schema: { type: string, minLength: 1 }
+          description: "Only the notes that came out of this item: those whose `origin.item_id` is this id. Newest first, paged like the whole list; with `q` as well, a note must match both. An item of another user, or an id that names nothing, gives an empty list and not 404, so the filter tells nothing about what exists."
         - { $ref: "#/components/parameters/Cursor" }
         - { $ref: "#/components/parameters/Limit" }
       responses:
@@ -2060,6 +2081,7 @@ components:
         title: { type: string }
         excerpt: { type: string }
         created_at: { type: string, format: date-time }
+        item_id: { type: [string, "null"], description: "The item the note came out of, the same as `origin.item_id` of the note. Null when it came out of none." }
 
     Note:
       type: object
