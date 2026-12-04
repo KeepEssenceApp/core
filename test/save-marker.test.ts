@@ -5,7 +5,8 @@ import { describe, expect, it } from "vitest";
 import { analysis, call, claim, coreTriage, db, makeEnv, saveText, sha256Hex, signIn, withHelper, type Reply } from "./helpers";
 import type { Env } from "../src/env";
 import { err } from "../src/errors";
-import { idempotent, type Answer } from "../src/services/guard";
+import { advance } from "../src/clock";
+import { idempotent, IDEMPOTENCY_LEASE_MS, STORE_ANSWER, type Answer } from "../src/services/guard";
 import { ok } from "../src/types";
 
 async function setupFile(env: Env) {
@@ -37,7 +38,8 @@ function record(phase: string, rows: Awaited<ReturnType<typeof snapshot>>, reply
 
 // What the save and its retry both send as Idempotency-Key. (Not named `key`: the secret scan before a commit reads that as a credential.)
 const same = "synthetic-same-key-t49";
-const finishSql = "UPDATE idempotency SET status = ?, body = ? WHERE user_id = ? AND scope = ? AND key_hash = ?";
+// The statement that stores a key's answer, taken from the code so that this file follows it (core#59 changed it).
+const finishSql = STORE_ANSWER;
 
 interface Fault {
   /** How many times the statement fails. QA's case is once. */
@@ -207,6 +209,13 @@ describe("core#39: the write and the key's answer are stored together", () => {
     expect(await rows("synthetic-duplicate-twice-39")).toEqual([{ status: 0, body: null }]);
     const refused = await call(env, "POST", "/v1/items", { token: ann.token, body: link, idem: "synthetic-duplicate-twice-39" });
     expect([refused.status, refused.json.error.code]).toEqual([409, "conflict"]);
+    expect(await db(env, "SELECT id FROM items WHERE user_id = ?", ann.userId)).toEqual([{ id: original.json.item_id }]);
+    // core#59: the key stays taken for the lease, not for 7 days. After it the same key runs the request again,
+    // which is safe because the first run wrote nothing: it is the same duplicate, and now its answer is stored.
+    advance(IDEMPOTENCY_LEASE_MS + 1000);
+    const later = await call(env, "POST", "/v1/items", { token: ann.token, body: link, idem: "synthetic-duplicate-twice-39" });
+    expect([later.status, later.json, later.headers.get("idempotent-replay")]).toEqual([200, lost.json, null]);
+    expect((await rows("synthetic-duplicate-twice-39")).map((r) => [r.status, JSON.parse(r.body)])).toEqual([[200, lost.json]]);
     expect(await db(env, "SELECT id FROM items WHERE user_id = ?", ann.userId)).toEqual([{ id: original.json.item_id }]);
   });
 
