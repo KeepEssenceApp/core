@@ -323,9 +323,17 @@ export function openDatabase(path: string): D1Database {
 // that touches the driver.
 
 /**
+ * The number of pages the backup copies per step: more than any database has, so the whole copy is one step.
+ * SQLite's own word for "all of them" is -1, and Node 26.7 passes it on; Node 26.14 refuses it ("The
+ * \"options.rate\" argument must be a positive integer"). Both refuse a number above this one. This one is taken by
+ * both, and the copy is one step on both (measured on 26.7.0 and 26.14.0: no progress callback in between).
+ */
+const ONE_STEP = 2147483647;
+
+/**
  * Copies the database at `source`, which a running service may be writing to, into a new file at `target`.
  *
- * This is SQLite's online backup, taken in one step (`rate: -1`). The copy is the database as of one read
+ * This is SQLite's online backup, taken in one step (`rate: ONE_STEP`). The copy is the database as of one read
  * transaction: every commit before it, none after, never half of one. The source is in WAL mode, so the service keeps
  * writing while the copy is made. Why not the other ways:
  *   - copying core.sqlite and its -wal with `cp` can catch the two at different moments;
@@ -342,7 +350,7 @@ export async function snapshotDatabase(source: string, target: string): Promise<
   const wake = setInterval(() => {}, 10);
   try {
     db.exec("PRAGMA busy_timeout = 5000");
-    await backup(db, target, { rate: -1 });
+    await backup(db, target, { rate: ONE_STEP });
   } finally {
     clearInterval(wake);
     db.close();
