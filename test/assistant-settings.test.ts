@@ -45,6 +45,8 @@ describe("assistant settings: where a number comes from", () => {
     expect(view.analysis_batch).toMatchObject({ value: 3, source: "env", without_runtime: 3, default: 2 });
     expect(view.analysis_budget_ms).toMatchObject({ value: 700, source: "env" });
     expect(view.digest_per_user_per_day).toMatchObject({ value: 1, source: "default" });
+    // Set, but not a number: the variable is not what is used, so the source is not "env".
+    expect(view.analysis_per_user_per_day).toMatchObject({ value: 200, source: "default", without_runtime: 200 });
     await runMinute(env);
     expect(await analyses(env)).toBe(3);
   });
@@ -132,6 +134,94 @@ describe("assistant settings: changing them", () => {
     expect(await values(env)).toMatchObject({ analysis_batch: 3, triage_batch: 6 });
     await db(env, "UPDATE core_state SET value = 'not json' WHERE key = ?", SETTINGS_KEY);
     expect((await admin(env, "GET")).json.settings.triage_batch).toMatchObject({ value: 5, source: "default" });
+  });
+});
+
+/**
+ * `env` on a database where, the first `times` times the settings row is read, somebody else's save lands right
+ * after the read: what a second request does between this request's read and its write.
+ */
+function withSavesInBetween(env: any, times: number, save: (n: number) => Promise<unknown>) {
+  let n = 0;
+  const statement = (st: any): any => new Proxy(st, {
+    get(target, property) {
+      const value = Reflect.get(target, property, target);
+      if (typeof value !== "function") return value;
+      if (property === "bind") return (...args: unknown[]) => statement(value.apply(target, args));
+      if (property === "first") {
+        return async (...args: unknown[]) => {
+          const row = await value.apply(target, args);
+          if (n < times) await save(n++);
+          return row;
+        };
+      }
+      return value.bind(target);
+    },
+  });
+  const DB = new Proxy(env.DB, {
+    get(target, property) {
+      const value = Reflect.get(target, property, target);
+      if (typeof value !== "function") return value;
+      if (property !== "prepare") return value.bind(target);
+      return (sql: string) => (/SELECT value FROM core_state/.test(sql) ? statement(target.prepare(sql)) : target.prepare(sql));
+    },
+  });
+  return { ...env, DB };
+}
+
+describe("assistant settings: two saves at the same moment", () => {
+  it("two requests that change different numbers at once: both are stored, each with its audit entry", async () => {
+    const env = makeEnv(NONE);
+    for (let round = 0; round < 5; round++) {
+      const [a, b] = await Promise.all([admin(env, "PUT", { analysis_batch: 3 + round }), admin(env, "PUT", { triage_batch: 4 + round })]);
+      expect([a.status, b.status]).toEqual([200, 200]);
+      expect(JSON.parse((await stored(env))!)).toEqual({ analysis_batch: 3 + round, triage_batch: 4 + round });
+      expect((await admin(env, "GET")).json.settings).toMatchObject({ analysis_batch: { value: 3 + round, source: "runtime" }, triage_batch: { value: 4 + round, source: "runtime" } });
+    }
+    expect((await audit(env)).length).toBe(10);
+  });
+
+  it("another save lands between this request's read and its write: the row is read again and the other save is kept", async () => {
+    const env = makeEnv(NONE);
+    expect((await admin(env, "PUT", { analysis_batch: 4 })).status).toBe(200);
+    const other = withSavesInBetween(env, 1, () => admin(env, "PUT", { triage_batch: 7, analysis_batch: 6 }));
+    const put = await admin(other, "PUT", { analysis_batch: 5, digest_per_user_per_day: 2 });
+    expect(put.status).toBe(200);
+    expect(put.json.settings).toMatchObject({ analysis_batch: { value: 5 }, triage_batch: { value: 7, source: "runtime" }, digest_per_user_per_day: { value: 2 } });
+    expect(JSON.parse((await stored(env))!)).toEqual({ analysis_batch: 5, triage_batch: 7, digest_per_user_per_day: 2 });
+    // The entry says what this save changed on the row it was applied to (6 -> 5, not 4 -> 5), and there is one
+    // entry for it, not two.
+    expect((await audit(env)).map((e) => e.detail)).toEqual([
+      "analysis_batch unset -> 4",
+      "triage_batch unset -> 7; analysis_batch 4 -> 6",
+      "analysis_batch 6 -> 5; digest_per_user_per_day unset -> 2",
+    ]);
+    expect(await values(other)).toMatchObject({ analysis_batch: 5, triage_batch: 7, digest_per_user_per_day: 2 });
+  });
+
+  it("it happens again on the second try: 409, nothing of this request is stored or recorded", async () => {
+    const env = makeEnv(NONE);
+    const other = withSavesInBetween(env, 2, (n) => admin(env, "PUT", { triage_batch: 7 + n }));
+    const put = await admin(other, "PUT", { analysis_batch: 5 });
+    expect(put.status).toBe(409);
+    expect(put.json.error.code).toBe("conflict");
+    expect(JSON.parse((await stored(env))!)).toEqual({ triage_batch: 8 });
+    expect((await audit(env)).map((e) => e.detail)).toEqual(["triage_batch unset -> 7", "triage_batch 7 -> 8"]);
+    // The process that answered 409 did not keep the numbers it failed to store.
+    expect(await setting(other, "analysis_batch")).toBe(2);
+    // Asked again, with nobody in between, it goes through.
+    expect((await admin(other, "PUT", { analysis_batch: 5 })).status).toBe(200);
+    expect(JSON.parse((await stored(env))!)).toEqual({ triage_batch: 8, analysis_batch: 5 });
+  });
+
+  it("a row that is not JSON is replaced by the next save, and a save that changes nothing does not touch the row", async () => {
+    const env = makeEnv(NONE);
+    await db(env, "INSERT INTO core_state (key, value, updated_at) VALUES (?, 'not json', 0)", SETTINGS_KEY);
+    expect((await admin(env, "PUT", { analysis_batch: null })).status).toBe(200);
+    expect(await stored(env)).toBe("not json");
+    expect((await admin(env, "PUT", { analysis_batch: 4 })).status).toBe(200);
+    expect(JSON.parse((await stored(env))!)).toEqual({ analysis_batch: 4 });
+    expect((await audit(env)).map((e) => e.detail)).toEqual(["analysis_batch unset -> 4"]);
   });
 });
 

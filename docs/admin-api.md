@@ -210,14 +210,19 @@ runtime setting stored, every number is what the environment and the code give.
     "…": {} } }
 ```
 
-  `source` is `runtime`, `env` or `default`; `without_runtime` is what the number would be with the
-  runtime setting taken away. Read from the database on every call.
+  `source` is where the value in force comes from: `runtime`, `env` or `default`. An environment
+  variable that is set to something that is not a number is not used, so the source is then
+  `default`. `without_runtime` is what the number would be with the runtime setting taken away.
+  Read from the database on every call.
 - `PUT /admin/assistants/settings` with any of the five names → 200 with the same body as the GET.
   A whole number inside the range sets the runtime setting; `null` takes it away; a name left out
   is kept. A value outside its range, not a whole number, or a name that is not one of the five →
   400, and nothing of that request is stored. Recorded as `assistants.settings` (target
   `assistants`) with what changed, for example `analysis_batch 3 -> 4; triage_batch 6 -> unset`; a
-  request that changes nothing is not recorded.
+  request that changes nothing is not recorded. Two saves at the same moment are both kept: a save
+  only goes through on the row it read, and when another save came in between it reads the row
+  again and applies itself to that, once. If that happens twice → 409 `conflict`, nothing of the
+  request is stored or recorded; send it again.
 
 The process that handles the PUT uses the new numbers at once. Every process remembers what it read
 for 30 seconds, so another process on the same database (the other colour during an upgrade) follows

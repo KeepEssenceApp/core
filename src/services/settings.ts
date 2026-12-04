@@ -58,18 +58,32 @@ export function resetSettingsCache(): void {
   cache = new WeakMap();
 }
 
-/** The stored row, read now. Anything in it that is not a known name with a value in range is left out. */
-export async function loadStoredSettings(env: Env): Promise<StoredSettings> {
-  const row = await env.DB.prepare("SELECT value FROM core_state WHERE key = ?").bind(SETTINGS_KEY).first<{ value: string }>();
+/** What a stored row holds: anything in it that is not a known name with a value in range is left out. */
+function parseStored(value: string | null): StoredSettings {
   const stored: StoredSettings = {};
-  if (!row) return stored;
+  if (value === null) return stored;
   try {
-    const v = JSON.parse(row.value) as Record<string, unknown> | null;
+    const v = JSON.parse(value) as Record<string, unknown> | null;
     if (v && typeof v === "object") for (const name of SETTING_NAMES) if (validSetting(name, v[name])) stored[name] = v[name];
   } catch {
     // A row that is not JSON counts as nothing stored.
   }
   return stored;
+}
+
+/**
+ * The stored row, read now, with its text as it is in the database (`null`: there is no row). A save names that
+ * text as its condition (saveSettingsStatements), so it only goes through if nobody saved in between.
+ */
+export async function loadSettingsRow(env: Env): Promise<{ raw: string | null; stored: StoredSettings }> {
+  const row = await env.DB.prepare("SELECT value FROM core_state WHERE key = ?").bind(SETTINGS_KEY).first<{ value: string | null }>();
+  const raw = row ? row.value : null;
+  return { raw, stored: parseStored(raw) };
+}
+
+/** The stored settings, read now. */
+export async function loadStoredSettings(env: Env): Promise<StoredSettings> {
+  return (await loadSettingsRow(env)).stored;
 }
 
 async function storedSettings(env: Env): Promise<StoredSettings> {
@@ -88,19 +102,44 @@ export function settingWithoutRuntime(env: Env, name: SettingName): number {
   return num(env[def.env] as string | undefined, def.fallback);
 }
 
+/**
+ * Where the number comes from when no runtime setting gives it: "env" only when the environment variable is what
+ * `num` actually takes. A variable that is set to something that is not a number is not used, so it is "default".
+ */
+export function settingSourceWithoutRuntime(env: Env, name: SettingName): "env" | "default" {
+  const def: SettingDef = SETTINGS[name];
+  const value = env[def.env] as string | undefined;
+  return value !== undefined && value.trim() !== "" && Number.isFinite(Number(value)) ? "env" : "default";
+}
+
 /** The number in force. */
 export async function setting(env: Env, name: SettingName): Promise<number> {
   const stored = await storedSettings(env);
   return stored[name] ?? settingWithoutRuntime(env, name);
 }
 
+// True while the row's text is still `?N` (`raw` of loadSettingsRow; no row and `null` are the same).
+const UNCHANGED = (n: number) => `(SELECT value FROM core_state WHERE key = '${SETTINGS_KEY}') IS ?${n}`;
+
 /**
- * The statement that stores `stored` as the whole row, for the caller's batch. Call `settingsSaved` after the batch
- * committed, so that this process uses the new values at once.
+ * The statements of one save, for one batch (one transaction): the audit entry, then the row. Both carry the same
+ * condition, that the row is still the text the caller read (`raw`), so that a save made in between is not
+ * overwritten with numbers computed from the older row: then neither statement does anything. `settingsWereSaved`
+ * reads from the batch's result which of the two happened. The row is always written whole.
  */
-export function saveSettingsStatement(env: Env, stored: StoredSettings): D1PreparedStatement {
-  return env.DB.prepare("INSERT INTO core_state (key, value, updated_at) VALUES (?1, ?2, ?3) ON CONFLICT (key) DO UPDATE SET value = ?2, updated_at = ?3")
-    .bind(SETTINGS_KEY, JSON.stringify(stored), now());
+export function saveSettingsStatements(env: Env, raw: string | null, stored: StoredSettings, audit: { id: string; action: string; target: string; detail: string }): D1PreparedStatement[] {
+  const t = now();
+  return [
+    env.DB.prepare(`INSERT INTO admin_audit (id, at, action, target, detail, source) SELECT ?1, ?2, ?3, ?4, ?5, 'core' WHERE ${UNCHANGED(6)}`)
+      .bind(audit.id, t, audit.action, audit.target, audit.detail, raw),
+    env.DB.prepare(`INSERT INTO core_state (key, value, updated_at) SELECT ?1, ?2, ?3 WHERE ${UNCHANGED(4)} ON CONFLICT (key) DO UPDATE SET value = ?2, updated_at = ?3`)
+      .bind(SETTINGS_KEY, JSON.stringify(stored), t, raw),
+  ];
+}
+
+/** Whether the batch of saveSettingsStatements stored the row (false: somebody else saved since the row was read). */
+export function settingsWereSaved(results: D1Result[]): boolean {
+  return (results[1]?.meta.changes ?? 0) > 0;
 }
 
 export function settingsSaved(env: Env, stored: StoredSettings): void {

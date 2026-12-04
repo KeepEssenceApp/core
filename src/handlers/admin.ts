@@ -15,7 +15,7 @@ import type { Env } from "../env";
 import { err } from "../errors";
 import { releaseAllClaimsStatements } from "../services/accounts";
 import { modelFor } from "../services/model";
-import { loadStoredSettings, saveSettingsStatement, SETTING_NAMES, SETTINGS, settingsSaved, settingWithoutRuntime, validSetting, type SettingDef, type SettingName, type StoredSettings } from "../services/settings";
+import { loadSettingsRow, loadStoredSettings, saveSettingsStatements, SETTING_NAMES, SETTINGS, settingSourceWithoutRuntime, settingsSaved, settingsWereSaved, settingWithoutRuntime, validSetting, type SettingDef, type SettingName, type StoredSettings } from "../services/settings";
 import { likePattern } from "../services/work";
 import { addDays, localDay } from "../time";
 import { b64url, fromB64url, iso, newId, parseJson, safeEqual } from "../util";
@@ -252,10 +252,9 @@ function assistantSettingsView(env: Env, stored: StoredSettings) {
   for (const name of SETTING_NAMES) {
     const def: SettingDef = SETTINGS[name];
     const without = settingWithoutRuntime(env, name);
-    const fromEnv = ((env[def.env] as string | undefined) ?? "").trim() !== "";
     settings[name] = {
       value: stored[name] ?? without,
-      source: stored[name] !== undefined ? "runtime" : fromEnv ? "env" : "default",
+      source: stored[name] !== undefined ? "runtime" : settingSourceWithoutRuntime(env, name),
       without_runtime: without,
       default: def.fallback,
       min: def.min,
@@ -272,31 +271,46 @@ const getAssistantSettings: AdminHandler = async (env) => json(assistantSettings
  * Any of the numbers: a whole number inside its range sets it, `null` takes the runtime setting away (the
  * environment or the default applies again), a name left out is kept. One bad value and nothing is stored.
  * This process uses the new numbers at once, another one on the same database within 30 seconds.
+ *
+ * The row is stored whole, so two saves at the same moment must not both start from the row as it was: the save
+ * names the row it read as its condition. When somebody else saved in between, the row is read again and the
+ * request applied to that, once; if that happens a second time the answer is 409 and nothing of this request is
+ * stored.
  */
 const putAssistantSettings: AdminHandler = async (env, request) => {
   const b = await readBody(request);
-  const stored = await loadStoredSettings(env);
-  const next: StoredSettings = { ...stored };
-  const changed: string[] = [];
+  const asked: [SettingName, number | null][] = [];
   for (const [key, value] of Object.entries(b)) {
     if (!SETTING_NAMES.includes(key as SettingName)) throw err("bad_request", `没有 ${key} 这一项。`, `There is no setting named ${key}.`);
     const name = key as SettingName;
     const def: SettingDef = SETTINGS[name];
-    if (value === null) {
-      if (stored[name] !== undefined) changed.push(`${name} ${stored[name]} -> unset`);
-      delete next[name];
-    } else if (validSetting(name, value)) {
-      if (stored[name] !== value) changed.push(`${name} ${stored[name] ?? "unset"} -> ${value}`);
-      next[name] = value;
-    } else {
+    if (value !== null && !validSetting(name, value)) {
       throw err("bad_request", `${name} 要是 ${def.min} 到 ${def.max} 之间的整数，或 null。`, `${name} must be a whole number from ${def.min} to ${def.max}, or null.`);
     }
+    asked.push([name, value]);
   }
-  if (changed.length) {
-    await env.DB.batch([saveSettingsStatement(env, next), auditStatement(env, "assistants.settings", "assistants", changed.join("; "))]);
-    settingsSaved(env, next);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const { raw, stored } = await loadSettingsRow(env);
+    const next: StoredSettings = { ...stored };
+    const changed: string[] = [];
+    for (const [name, value] of asked) {
+      if (value === null) {
+        if (stored[name] !== undefined) changed.push(`${name} ${stored[name]} -> unset`);
+        delete next[name];
+      } else {
+        if (stored[name] !== value) changed.push(`${name} ${stored[name] ?? "unset"} -> ${value}`);
+        next[name] = value;
+      }
+    }
+    if (changed.length === 0) return json(assistantSettingsView(env, next));
+    const action: AuditAction = "assistants.settings";
+    const results = await env.DB.batch(saveSettingsStatements(env, raw, next, { id: newId("aud"), action, target: "assistants", detail: changed.join("; ") }));
+    if (settingsWereSaved(results)) {
+      settingsSaved(env, next);
+      return json(assistantSettingsView(env, next));
+    }
   }
-  return json(assistantSettingsView(env, next));
+  throw err("conflict", "这些设置刚被别的请求改过，请重试。", "The settings were changed by another request just now. Try again.");
 };
 
 /** Reads one address with one way, now, and remembers how it went (never what it read). */
