@@ -18,7 +18,9 @@
     "build:node": "npm run gen && node scripts/build-node.mjs",
     "start:node": "node --enable-source-maps dist/server.mjs",
     "import:d1": "node --enable-source-maps dist/import-d1.mjs",
-    "import:files": "node --enable-source-maps dist/import-files.mjs"
+    "import:files": "node --enable-source-maps dist/import-files.mjs",
+    "backup:node": "node dist/backup.mjs",
+    "restore:node": "node dist/restore.mjs"
   },
   "dependencies": {
     "@hono/node-server": "^2.1.11",
