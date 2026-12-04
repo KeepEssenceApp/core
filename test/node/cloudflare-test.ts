@@ -2,9 +2,10 @@
 // The tests are not changed: they import `env`, `reset`, `applyD1Migrations`, `createExecutionContext` and
 // `waitOnExecutionContext` from here, and get the Node database and file store behind the same interfaces.
 import "../../src/node/globals";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { afterAll } from "vitest";
 import { NodeD1Database } from "../../src/node/d1";
 import { LocalFiles } from "../../src/node/files";
 import { applyMigrations, readMigrations, type Migration } from "../../src/node/migrate";
@@ -35,10 +36,13 @@ const files = {
   list: (options?: { prefix?: string; limit?: number }) => store.list(options),
 };
 function clearFiles(): void {
-  for (const name of readdirSync(dir)) rmSync(join(dir, name), { recursive: true, force: true });
+  rmSync(dir, { recursive: true, force: true });
   store = new LocalFiles(dir);
 }
-process.on("exit", () => rmSync(dir, { recursive: true, force: true }));
+// The directory goes when the tests of the file are done. Not on the process's "exit": vitest ends each of its
+// forked workers with SIGTERM, and a process ended by a signal never emits it. This module is first loaded by
+// test/setup.ts, so the hook is one of the test file's own.
+afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 export const env: Record<string, unknown> = {
   ...wranglerVars("wrangler.test.toml"),

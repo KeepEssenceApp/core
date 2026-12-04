@@ -7,6 +7,10 @@
   // Node's in (`/// <reference types="node" />` in vite), so a `node:` import type-checks there whatever `types`
   // says. Nothing here imports vitest, so in shared code a `node:` import or a `NodeJS.*` type is an error.
   // Not caught: the bare globals `process` and `Buffer`, which @cloudflare/workers-types declares as `any`.
+  //
+  // test/file-store.d.ts depends on this file too: it lets the tests call `FILES.put(key, "x")`, and only this
+  // separate check keeps that form out of src/. It must be deleted together with this file, and the two lines of
+  // test/admin.test.ts that use it (601 and 602) changed to pass a stream.
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "types": ["@cloudflare/workers-types"]
