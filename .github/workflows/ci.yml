@@ -7,6 +7,17 @@ on:
 jobs:
   check:
     runs-on: ubuntu-latest
+    # A real Valkey for the tests of test-node/ that need one, the version the deployment pins.
+    services:
+      valkey:
+        image: valkey/valkey:9.2.1
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -21,7 +32,11 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       # V2: the same tests on Node with SQLite, plus the tests of the Node adapters (test-node/).
+      # KE_VALKEY_REQUIRED=1: no Valkey, or a test that needs it skipped, fails the run instead.
       - run: npm run test:node
+        env:
+          KE_VALKEY_URL: redis://127.0.0.1:6379
+          KE_VALKEY_REQUIRED: "1"
       - run: npm run build:node
 
   # The page runner (runner/): its own dependencies, and a real headless Chromium for its tests.
