@@ -1,0 +1,68 @@
+# KeepEssence core (V2) on Node. A template: one unit file, one instance per environment.
+#
+#   keepessence-core@prod   settings in /etc/keepessence/prod.env, data in /var/lib/keepessence/prod
+#   keepessence-core@test   settings in /etc/keepessence/test.env, data in /var/lib/keepessence/test
+#
+# Installed as /etc/systemd/system/keepessence-core@.service. See deploy/README.md.
+
+[Unit]
+Description=KeepEssence core (%i)
+Documentation=https://github.com/KeepEssenceApp/core
+After=network-online.target
+Wants=network-online.target
+# A setting that stops the start (a misspelt OUTBOUND, a WEB_DIR without index.html) must not loop forever:
+# after 5 failed starts within a minute the unit stays failed until someone looks.
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=keepessence
+Group=keepessence
+
+# The release in use is whatever `current` points to when the service starts. `migrations/` is found from here.
+WorkingDirectory=/opt/keepessence/core/current
+# Names and meanings: deploy/core.env.example. Holds secrets: owned by root, readable by the group only (0640).
+EnvironmentFile=/etc/keepessence/%i.env
+# Not left to the settings file: where the data is (the directory below).
+Environment=DATA_DIR=/var/lib/keepessence/%i
+Environment=NODE_ENV=production
+ExecStart=/opt/node/current/bin/node --enable-source-maps dist/server.mjs
+
+# /var/lib/keepessence/%i, made by systemd when it is not there, owned by the service's user, closed to everyone
+# else. The database (core.sqlite) and the files (files/) are in it.
+StateDirectory=keepessence/%i
+StateDirectoryMode=0700
+UMask=0077
+
+# The server stops on SIGTERM: it closes the listener, waits for work in flight, closes the database.
+KillSignal=SIGTERM
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=2
+
+# The service needs: its release (read), its data directory (write), outgoing connections, one listening port.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+# Not set: MemoryDenyWriteExecute. Node compiles JavaScript to machine code as it runs.
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
