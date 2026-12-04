@@ -188,6 +188,43 @@ were not (no speech, too long, not to be had, the runner did not know the job, o
 The way that read the page (`jina`, …) is counted as before, so one saved video post is in two rows.
 The settings, keys included, are stored in D1 (`core_state`, key `fetch.settings`).
 
+### The built-in assistants' numbers
+
+Five numbers of the built-in assistants can be changed while the server runs. Each is read in this
+order: the runtime setting, then the environment variable, then the default in the code. With no
+runtime setting stored, every number is what the environment and the code give.
+
+| name | environment variable | default in the code | a runtime setting is a whole number from … to … |
+|---|---|---|---|
+| `triage_batch` | `TRIAGE_BATCH` | 5 | 1 – 10 |
+| `analysis_batch` | `ANALYSIS_BATCH` | 2 | 1 – 10 |
+| `analysis_budget_ms` | `ANALYSIS_BUDGET_MS` | 40000 | 8000 – 120000 |
+| `analysis_per_user_per_day` | `ANALYSIS_PER_USER_PER_DAY` | 200 | 0 – 10000 |
+| `digest_per_user_per_day` | `DIGEST_PER_USER_PER_DAY` | 1 | 0 – 10 |
+
+- `GET /admin/assistants/settings` →
+
+```json
+{ "settings": {
+    "analysis_batch": { "value": 3, "source": "env", "without_runtime": 3, "default": 2, "min": 1, "max": 10 },
+    "…": {} } }
+```
+
+  `source` is `runtime`, `env` or `default`; `without_runtime` is what the number would be with the
+  runtime setting taken away. Read from the database on every call.
+- `PUT /admin/assistants/settings` with any of the five names → 200 with the same body as the GET.
+  A whole number inside the range sets the runtime setting; `null` takes it away; a name left out
+  is kept. A value outside its range, not a whole number, or a name that is not one of the five →
+  400, and nothing of that request is stored. Recorded as `assistants.settings` (target
+  `assistants`) with what changed, for example `analysis_batch 3 -> 4; triage_batch 6 -> unset`; a
+  request that changes nothing is not recorded.
+
+The process that handles the PUT uses the new numbers at once. Every process remembers what it read
+for 30 seconds, so another process on the same database (the other colour during an upgrade) follows
+within 30 seconds. The model, its effort, the credential and the gateway address are not here: they
+stay in the environment. The settings are one row of `core_state` (key `assistants.settings`); they
+are in the backup with the rest of the database.
+
 ### Videos (#103)
 
 The words of a video are read by the runner, in the `jina` slot (the other ways never see a video:

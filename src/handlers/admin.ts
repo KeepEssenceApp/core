@@ -15,6 +15,7 @@ import type { Env } from "../env";
 import { err } from "../errors";
 import { releaseAllClaimsStatements } from "../services/accounts";
 import { modelFor } from "../services/model";
+import { loadStoredSettings, saveSettingsStatement, SETTING_NAMES, SETTINGS, settingsSaved, settingWithoutRuntime, validSetting, type SettingDef, type SettingName, type StoredSettings } from "../services/settings";
 import { likePattern } from "../services/work";
 import { addDays, localDay } from "../time";
 import { b64url, fromB64url, iso, newId, parseJson, safeEqual } from "../util";
@@ -128,7 +129,8 @@ type AuditAction =
   | "user.device_revoke"
   | "user.delete"
   | "user.delete_self"
-  | "fetch.settings";
+  | "fetch.settings"
+  | "assistants.settings";
 
 /** One audit entry written by the core. `detail` is built here from names and counts only: never a code or a credential. */
 function auditStatement(env: Env, action: AuditAction, target: string, detail = ""): D1PreparedStatement {
@@ -240,6 +242,61 @@ const putFetch: AdminHandler = async (env, request) => {
   await saveFetchSettings(env, s);
   if (changed.length) await auditStatement(env, "fetch.settings", "fetch", changed.join("; ")).run();
   return json(await fetchView(env, s));
+};
+
+// ---------------------------------------------------------------- the built-in assistants' numbers
+
+/** Every number with the value in force, where it comes from, and what it would be without the runtime setting. */
+function assistantSettingsView(env: Env, stored: StoredSettings) {
+  const settings: Record<string, { value: number; source: "runtime" | "env" | "default"; without_runtime: number; default: number; min: number; max: number }> = {};
+  for (const name of SETTING_NAMES) {
+    const def: SettingDef = SETTINGS[name];
+    const without = settingWithoutRuntime(env, name);
+    const fromEnv = ((env[def.env] as string | undefined) ?? "").trim() !== "";
+    settings[name] = {
+      value: stored[name] ?? without,
+      source: stored[name] !== undefined ? "runtime" : fromEnv ? "env" : "default",
+      without_runtime: without,
+      default: def.fallback,
+      min: def.min,
+      max: def.max,
+    };
+  }
+  return { settings };
+}
+
+/** Read from the database, not from this process's 30 seconds: the operator sees what is stored. */
+const getAssistantSettings: AdminHandler = async (env) => json(assistantSettingsView(env, await loadStoredSettings(env)));
+
+/**
+ * Any of the numbers: a whole number inside its range sets it, `null` takes the runtime setting away (the
+ * environment or the default applies again), a name left out is kept. One bad value and nothing is stored.
+ * This process uses the new numbers at once, another one on the same database within 30 seconds.
+ */
+const putAssistantSettings: AdminHandler = async (env, request) => {
+  const b = await readBody(request);
+  const stored = await loadStoredSettings(env);
+  const next: StoredSettings = { ...stored };
+  const changed: string[] = [];
+  for (const [key, value] of Object.entries(b)) {
+    if (!SETTING_NAMES.includes(key as SettingName)) throw err("bad_request", `没有 ${key} 这一项。`, `There is no setting named ${key}.`);
+    const name = key as SettingName;
+    const def: SettingDef = SETTINGS[name];
+    if (value === null) {
+      if (stored[name] !== undefined) changed.push(`${name} ${stored[name]} -> unset`);
+      delete next[name];
+    } else if (validSetting(name, value)) {
+      if (stored[name] !== value) changed.push(`${name} ${stored[name] ?? "unset"} -> ${value}`);
+      next[name] = value;
+    } else {
+      throw err("bad_request", `${name} 要是 ${def.min} 到 ${def.max} 之间的整数，或 null。`, `${name} must be a whole number from ${def.min} to ${def.max}, or null.`);
+    }
+  }
+  if (changed.length) {
+    await env.DB.batch([saveSettingsStatement(env, next), auditStatement(env, "assistants.settings", "assistants", changed.join("; "))]);
+    settingsSaved(env, next);
+  }
+  return json(assistantSettingsView(env, next));
 };
 
 /** Reads one address with one way, now, and remembers how it went (never what it read). */
@@ -823,6 +880,8 @@ export const ADMIN_ROUTES: AdminRoute[] = [
   { method: "GET", path: "/admin/fetch", why: "operator: how saved links are read, and how it went", handler: getFetch },
   { method: "PUT", path: "/admin/fetch", why: "operator: turn the ways of reading links on and off, and order them", handler: putFetch },
   { method: "POST", path: "/admin/fetch/test", why: "operator: read one address with one way, now", handler: testFetch },
+  { method: "GET", path: "/admin/assistants/settings", why: "operator: the numbers of the built-in assistants, and where each comes from", handler: getAssistantSettings },
+  { method: "PUT", path: "/admin/assistants/settings", why: "operator: change the numbers of the built-in assistants while the server runs", handler: putAssistantSettings },
   { method: "GET", path: "/admin/feedback", why: "operator: what users wrote to the operator", handler: listFeedback },
   { method: "GET", path: "/admin/audit", why: "operator: the audit log", handler: listAudit },
   { method: "POST", path: "/admin/audit", why: "operator: an audit entry for something the portal did itself", handler: addAudit },
