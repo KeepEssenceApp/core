@@ -55,11 +55,12 @@ const files = readdirSync(dir, { recursive: true, withFileTypes: true })
   .filter((e) => e.isFile())
   .map((e) => "/" + relative(dir, join(e.parentPath, e.name)).split(sep).map(encodeURIComponent).join("/"))
   .sort();
+const GONE = "/assets/gone-123.js";
 const first = files.find((f) => f !== "/index.html") ?? "/index.html";
 const cases = [
   ...files.map((f) => ["GET", f]),
   ...files.map((f) => ["HEAD", f]),
-  ...["/", "/index", "/index.html?a=1", "/today", "/a/b/c?x=1", "/assets/gone-123.js", "/authorize?request=req_1", "/share", "/calendar",
+  ...["/", "/index", "/index.html?a=1", "/today", "/a/b/c?x=1", GONE, "/authorize?request=req_1", "/share", "/calendar",
     "/v2/items", "//today", `/${first}`, first.replace(/\/([^/]*)$/, "//$1"), first + "/", first.toUpperCase(), first + "?v=1",
     first.replace(/\.([^.]*)$/, "%2E$1"), "/[x]", "/%5Bx%5D", "/a%2Fb", "/%E0%A4%A", "/caf%C3%A9", "/../x", "/a/../b", "/a/./b", "/a/", "/a.html",
     "/a/index.html", "/a/index", "/.well-known/x", "/robots.txt", "/favicon.ico"].map((p) => ["GET", p]),
@@ -108,7 +109,16 @@ try {
     console.log(`DIFFERENT ${label}\n  workers ${x}\n  node    ${y}`);
   };
   for (const [method, path, headers] of cases) {
-    check(`${method} ${path}${headers ? " " + JSON.stringify(headers) : ""}`, await ask(PORT_WORKERS, method, path, headers), await ask(PORT_NODE, method, path, headers));
+    const [workers, here] = [await ask(PORT_WORKERS, method, path, headers), await ask(PORT_NODE, method, path, headers)];
+    // The one answer that differs on purpose (src/node/web.ts): under /assets/, a path that names no file is 404
+    // here and the page on Workers.
+    if (path === GONE) {
+      if (here.status === 404 && workers.status === 200) continue;
+      different++;
+      console.log(`DIFFERENT ${method} ${path}: expected 200 from workers and 404 from node\n  workers ${shown(workers)}\n  node    ${shown(here)}`);
+      continue;
+    }
+    check(`${method} ${path}${headers ? " " + JSON.stringify(headers) : ""}`, workers, here);
   }
   // Conditional requests, each side with its own ETag.
   for (const path of [first, "/", "/today"]) {
@@ -119,7 +129,7 @@ try {
       cases.push([]);
     }
   }
-  console.log(`${files.length} files in ${dir}; ${cases.length} requests asked of both; ${different} answered differently; ${meant} with a type only here, as meant`);
+  console.log(`${files.length} files in ${dir}; ${cases.length} requests asked of both; ${different} answered differently; ${meant} with a type only here, as meant (not counted either: ${GONE}, 404 here on purpose)`);
 } finally {
   wrangler.kill("SIGTERM");
   node.close();

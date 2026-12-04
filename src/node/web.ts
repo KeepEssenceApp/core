@@ -9,6 +9,7 @@
 //   html_handling "auto-trailing-slash"   /index.html and /index go to / (307); /foo.html goes to /foo; a folder
 //                                         with an index.html is served at /foo/ and /foo goes there
 //   not_found_handling "single-page-..."  a path that names no file is answered with /index.html, status 200
+//                                         (not under /assets/: see below)
 //   paths                                 decoded, runs of "/" made one, then encoded again; when that differs
 //                                         from what was asked, a 307 to the encoded form (query kept)
 //   methods                               GET and HEAD; anything else 405 with no body
@@ -19,6 +20,14 @@
 //
 // The directory is read once, when the server starts, and kept in memory: like a deploy of the Worker, what is
 // served is one version of the app as a whole. Files changed on disk afterwards are not seen until a restart.
+//
+// One thing is not the same as on Workers, on purpose:
+//   /assets/…        a path under /assets/ that names no file is answered 404, with no body and `Cache-Control:
+//                    no-store`, not with /index.html. Every file there has the hash of its content in its name, so
+//                    such a path is a file of another version of the app, never a page: an answer of 200 and
+//                    text/html made a missing file look served to whoever checked a release. The web app's own
+//                    page treats both answers alike (it asks for the page again, once). no-store, because a cache
+//                    in front may otherwise keep a 404 for a file name that the next version does have.
 //
 // Three things are not the same as on Workers, by necessity:
 //   ETag             the platform's is its own hash of the file (BLAKE3 of the content and the extension, 32 hex
@@ -36,6 +45,9 @@ import mime from "mime";
 
 const CACHE_CONTROL = "public, max-age=0, must-revalidate";
 
+/** Under it, a path that names no file is 404: the files there are named after their content. */
+const HASHED_FILES = "/assets/";
+
 /** What a version in version.json may look like: 1.12.15, 1.13.0-beta.2, 0.0.0-development. */
 const VERSION = /^[0-9A-Za-z][0-9A-Za-z.+-]{0,63}$/;
 
@@ -52,7 +64,7 @@ interface Asset {
   content: Uint8Array<ArrayBuffer>;
 }
 
-type Intent = { asset: { eTag: string }; redirect: null } | { asset: null; redirect: string } | null;
+type Intent = { asset: { eTag: string }; redirect: null; fallback?: true } | { asset: null; redirect: string } | null;
 
 /** What a file is sent as when the table has no type for its name: a browser stores it, it does not show it. */
 const NO_KNOWN_TYPE = "application/octet-stream";
@@ -183,7 +195,7 @@ export class WebApp {
     if ((eTag = this.exists(`${pathname}.html`))) return serve(eTag);
     if ((found = redirect(`${pathname}/index.html`, `${pathname}/`))) return found;
     // not_found_handling "single-page-application". The constructor made sure there is an /index.html.
-    return serve(this.exists("/index.html")!);
+    return { asset: { eTag: this.exists("/index.html")! }, redirect: null, fallback: true };
   }
 
   fetch(request: Request): Response {
@@ -196,6 +208,9 @@ export class WebApp {
     const destination = encodePath(intent.redirect ?? decoded);
     if (intent.redirect || destination !== pathname) {
       return new Response(null, { status: 307, headers: { location: destination + url.search } });
+    }
+    if (intent.asset && intent.fallback && decoded.startsWith(HASHED_FILES)) {
+      return new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
     }
     const asset = this.byETag.get(intent.asset!.eTag)!;
     const strong = `"${asset.eTag}"`;
