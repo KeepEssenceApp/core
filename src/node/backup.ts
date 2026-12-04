@@ -15,10 +15,11 @@
 //
 // Directories are 0700 and files 0600, as in the data directory. Nothing here prints or returns a row, a file's
 // content or a key: only counts, sizes, table names, paths of directories, and times.
-import { constants } from "node:fs";
-import { chmod, copyFile, mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { databaseInUse, inspectDatabase, snapshotDatabase } from "./d1";
+import { createHash } from "node:crypto";
+import { constants, createReadStream } from "node:fs";
+import { chmod, copyFile, mkdir, mkdtemp, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { databaseInUse, inspectDatabase, settleDatabase, snapshotDatabase } from "./d1";
 
 const DATABASE = "core.sqlite";
 const FILES = "files";
@@ -122,6 +123,36 @@ async function copyTree(from: string, to: string): Promise<{ count: number; byte
   return totals;
 }
 
+/** A file the service wrote is named by the SHA-256 of its content: `u/{user id}/{sha256}`. */
+const NAMED_BY_HASH = /^[0-9a-f]{64}$/;
+
+async function sha256(path: string): Promise<string> {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(path)) hash.update(chunk as Buffer);
+  return hash.digest("hex");
+}
+
+/**
+ * Reads every file under `dir` whose name is a SHA-256 and says how many hold something else than their name says.
+ * A file with another name cannot be checked this way and is counted apart.
+ */
+async function checkContents(dir: string): Promise<{ checked: number; wrong: number; unnamed: number }> {
+  const totals = { checked: 0, wrong: 0, unnamed: 0 };
+  async function walk(at: string): Promise<void> {
+    for (const entry of await readdir(at, { withFileTypes: true })) {
+      const path = join(at, entry.name);
+      if (entry.isDirectory()) await walk(path);
+      else if (!NAMED_BY_HASH.test(entry.name)) totals.unnamed++;
+      else {
+        totals.checked++;
+        if ((await sha256(path)) !== entry.name) totals.wrong++;
+      }
+    }
+  }
+  await walk(dir);
+  return totals;
+}
+
 function timestamp(at: Date): string {
   return at.toISOString().replace(/\.\d+Z$/, "Z").replace(/[-:]/g, "");
 }
@@ -216,13 +247,29 @@ export interface RestoreOptions {
   dataDir: string;
   /** Replace the database and files already in `dataDir`. Without it, a data directory that holds anything is refused. */
   force?: boolean;
+  /** For tests: called before each step of the replacement, with its name; throwing stands for the process dying there. */
+  step?: (name: string) => void;
 }
+
+/** What a restore leaves in the data directory while it works, and for good when it dies half way. */
+const STAGE = ".restore-";
+const REPLACED = ".replaced-";
 
 /**
  * Makes a data directory the service can start on from a backup. The copy is checked against the manifest (rows per
- * table, number and size of the files, integrity) before anything in `dataDir` is touched.
+ * table, number and size of the files, integrity) and each file against its name, the SHA-256 of its content, before
+ * anything in `dataDir` is touched.
+ *
+ * Replacing (`force`): the new database and files are whole and checked in `.restore-…` inside the data directory
+ * first. Then, in this order: the old database's log is folded into it and removed; the new database takes the old
+ * one's place in one rename; the old files move to `.replaced-…` and the new ones in, two renames; only then is
+ * anything old deleted. So at every moment `core.sqlite` is a whole database, the old or the new, never one with the
+ * other's log, and no file of either is gone before the new ones are in place. A restore that dies in between leaves
+ * `.restore-…` (and `.replaced-…`) there: the same command again finishes the job and removes them.
  */
-export async function restoreData(options: RestoreOptions): Promise<{ dataDir: string; manifest: Manifest; replaced: boolean }> {
+export async function restoreData(
+  options: RestoreOptions,
+): Promise<{ dataDir: string; manifest: Manifest; replaced: boolean; files: { checked: number; unnamed: number } }> {
   const from = resolve(options.from);
   const dataDir = resolve(options.dataDir);
   const manifest = await readManifest(from);
@@ -249,8 +296,11 @@ export async function restoreData(options: RestoreOptions): Promise<{ dataDir: s
     await chmod(dataDir, 0o700);
   }
 
-  const stage = join(dataDir, `.restore-${timestamp(new Date())}-${process.pid}`);
-  await mkdir(stage, { mode: 0o700 });
+  // A name no earlier restore has used, also one that died in this very second (0700, as mkdtemp makes it).
+  const stage = await mkdtemp(join(dataDir, `${STAGE}${timestamp(new Date())}-`));
+  const aside = join(dataDir, basename(stage).replace(STAGE, REPLACED));
+  const step = options.step ?? (() => {});
+  let replacing = false;
   try {
     const database = join(stage, DATABASE);
     await copyFile(join(from, DATABASE), database, constants.COPYFILE_EXCL);
@@ -270,20 +320,47 @@ export async function restoreData(options: RestoreOptions): Promise<{ dataDir: s
     if (tree.count !== manifest.files.count || tree.bytes !== manifest.files.bytes) {
       problems.push(`files: ${tree.count} (${tree.bytes} bytes), the manifest says ${manifest.files.count} (${manifest.files.bytes} bytes)`);
     }
+    const contents = await checkContents(join(stage, FILES));
+    if (contents.wrong > 0) {
+      problems.push(`files: ${contents.wrong} of ${contents.checked} hold something else than their name, the SHA-256 of the content, says`);
+    }
     if (problems.length > 0) throw new Error(`the backup does not match its manifest; nothing was changed:\n${problems.join("\n")}`);
 
-    // From here the old data goes. The -wal and -shm of the old database must not stay beside the new one.
-    for (const old of [DATABASE, `${DATABASE}-wal`, `${DATABASE}-shm`, FILES]) {
-      await rm(join(dataDir, old), { recursive: true, force: true });
-    }
+    await fsync(stage);
+    replacing = true;
+    step("log");
+    // The old database's -wal and -shm must not stay beside the new one: SQLite would read them as the new one's.
+    if (existing?.includes(DATABASE)) settleDatabase(join(dataDir, DATABASE));
+    for (const old of [`${DATABASE}-wal`, `${DATABASE}-shm`]) await rm(join(dataDir, old), { force: true });
+    step("database");
     await rename(database, join(dataDir, DATABASE));
+    step("files out");
+    if (existing?.includes(FILES)) {
+      await mkdir(aside, { mode: 0o700 });
+      await rename(join(dataDir, FILES), join(aside, FILES));
+    }
+    step("files in");
     await rename(join(stage, FILES), join(dataDir, FILES));
+    await fsync(dataDir);
+    step("clean");
+    // The old files, and what an earlier restore that died left: its copy and the files it had moved aside.
+    for (const name of existing ?? []) {
+      if (name.startsWith(STAGE) || name.startsWith(REPLACED)) await rm(join(dataDir, name), { recursive: true, force: true });
+    }
+    await rm(aside, { recursive: true, force: true });
     await rm(stage, { recursive: true });
     await fsync(dataDir);
-    return { dataDir, manifest, replaced };
+    return { dataDir, manifest, replaced, files: { checked: contents.checked, unnamed: contents.unnamed } };
   } catch (e) {
-    await rm(stage, { recursive: true, force: true });
-    throw e;
+    if (!replacing) {
+      await rm(stage, { recursive: true, force: true });
+      throw e;
+    }
+    throw new Error(
+      `${e instanceof Error ? e.message : String(e)}\nthe restore stopped half way: ${join(dataDir, DATABASE)} is a whole database, the old or the new one, ` +
+        `and what was not put in place yet is in ${stage}. Do not start the service: run the same command again${replaced ? "" : " with --force"}`,
+      { cause: e },
+    );
   }
 }
 

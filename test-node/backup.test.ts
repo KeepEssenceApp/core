@@ -1,5 +1,6 @@
 // Backup and restore of the data directory (src/node/backup.ts), and the SQLite side of it in src/node/d1.ts.
 import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -253,6 +254,83 @@ describe("restore", () => {
     // With force too: the data that is there stays when the backup is bad.
     await expect(restoreData({ from: dir, dataDir: data, force: true })).rejects.toThrow(/nothing was changed/);
     expect(inspectDatabase(join(data, "core.sqlite")).tables.items).toBe(3);
+  });
+
+  it("reads every file named by a SHA-256 and refuses a backup where one holds something else of the same size", async () => {
+    seed().close();
+    const content = "what the user uploaded";
+    const key = `u/Ann/${createHash("sha256").update(content).digest("hex")}`;
+    put(key, content);
+    put(KEY, "attachment"); // a name that is no hash: counted, not checked
+    const { dir } = await backupData(options());
+    const result = await restoreData({ from: dir, dataDir: join(root, "restored") });
+    expect(result.files).toEqual({ checked: 1, unnamed: 1 });
+
+    // Same number of files, same number of bytes: only the content tells.
+    writeFileSync(join(dir, "files", key), content.replace("what", "WHAT"));
+    const target = join(root, "again");
+    const refused = restoreData({ from: dir, dataDir: target });
+    await expect(refused).rejects.toThrow(/nothing was changed:\nfiles: 1 of 1 hold something else than their name/);
+    await expect(refused).rejects.not.toThrow(new RegExp(key.slice(6)));
+    expect(readdirSync(target)).toEqual([]);
+    await expect(restoreData({ from: dir, dataDir: data, force: true })).rejects.toThrow(/nothing was changed/);
+    expect(tree(data)).toContain(`files/${key}`);
+    expect(readFileSync(join(data, "files", key), "utf8")).toBe(content);
+  });
+
+  it.each(["log", "database", "files out", "files in", "clean"])(
+    "with force, dying before the step '%s' leaves a whole database and nothing lost, and the same command again finishes",
+    async (at) => {
+      const { dir } = await taken();
+      const db = new NodeD1Database(join(data, "core.sqlite"));
+      db.script("INSERT INTO items (body) VALUES ('after the backup')");
+      db.close();
+      put("u/Ann/cccc3333", "after the backup");
+      writeFileSync(join(data, "server.log"), "kept");
+
+      const died = restoreData({
+        from: dir,
+        dataDir: data,
+        force: true,
+        step: (name) => {
+          if (name === at) throw new Error("killed");
+        },
+      });
+      await expect(died).rejects.toThrow(/killed\nthe restore stopped half way: .*run the same command again/s);
+
+      // A whole database is in place, the old one (4 items) or the new one (3), with no log of the other beside it.
+      const now = inspectDatabase(join(data, "core.sqlite"));
+      expect(now.integrity).toBe("ok");
+      const replacedAlready = !["log", "database"].includes(at);
+      expect(now.tables.items).toBe(replacedAlready ? 3 : 4);
+      expect(existsSync(join(data, "core.sqlite-wal"))).toBe(false);
+      // Every file of the old data and of the backup is still somewhere under the data directory.
+      const left = tree(data);
+      expect(left.filter((path) => path.endsWith("/cccc3333"))).toHaveLength(1);
+      expect(left.filter((path) => path.endsWith("/aaaa1111")).length).toBeGreaterThanOrEqual(1);
+      expect(left.some((path) => path.startsWith(".restore-"))).toBe(true);
+
+      const result = await restoreData({ from: dir, dataDir: data, force: true });
+      expect(result.replaced).toBe(true);
+      expect(tree(data)).toEqual(["core.sqlite", "files/", "files/u/", "files/u/Ann/", "files/u/Ann/aaaa1111", "server.log"]);
+      expect(inspectDatabase(join(data, "core.sqlite"))).toEqual({ integrity: "ok", tables: result.manifest.database.tables });
+    },
+  );
+
+  it("into an empty directory, dying half way says to run it again with --force", async () => {
+    const { dir } = await taken();
+    const target = join(root, "restored");
+    const died = restoreData({
+      from: dir,
+      dataDir: target,
+      step: (name) => {
+        if (name === "files in") throw new Error("killed");
+      },
+    });
+    await expect(died).rejects.toThrow(/run the same command again with --force/);
+    await expect(restoreData({ from: dir, dataDir: target })).rejects.toThrow(/not empty/);
+    await restoreData({ from: dir, dataDir: target, force: true });
+    expect(tree(target)).toEqual(["core.sqlite", "files/", "files/u/", "files/u/Ann/", "files/u/Ann/aaaa1111"]);
   });
 });
 
