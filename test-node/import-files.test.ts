@@ -1,8 +1,9 @@
 // From a copy of the R2 bucket to the file directory of this server (src/node/import-files.ts).
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterAll, describe, expect, it } from "vitest";
 import { NodeD1Database } from "../src/node/d1";
 import { LocalFiles } from "../src/node/files";
@@ -174,6 +175,113 @@ describe("import files: a dry run", () => {
     expect(report.dryRun).toBe(true);
     expect(report.copied).toEqual([key("usr_ann", X)]);
     expect(report.badKey).toEqual([{ key: "stray.txt", why: "not u/{account id}/{sha256}" }]);
+    expect(existsSync(target)).toBe(false);
+  });
+});
+
+describe("import files: the database is only read", () => {
+  const X = "x content";
+  const md5 = (path: string) => createHash("md5").update(readFileSync(path)).digest("hex");
+  const journalMode = (path: string) => {
+    const db = new DatabaseSync(path, { readOnly: true });
+    try {
+      return String(Object.values(db.prepare("PRAGMA journal_mode").get()!)[0]);
+    } finally {
+      db.close();
+    }
+  };
+  /** A database that is not in WAL mode, as `sqlite3 core.sqlite < export.sql` leaves one. */
+  function notWal() {
+    const made = setup({ [key("usr_ann", X)]: X }, [{ user: "usr_ann", content: X }]);
+    const db = new DatabaseSync(made.dbPath);
+    db.exec("PRAGMA journal_mode = DELETE");
+    db.close();
+    return made;
+  }
+
+  it("a dry run leaves a database that is not WAL as it is, byte for byte, and nothing beside it", async () => {
+    const { source, target, dbPath } = notWal();
+    const before = { bytes: md5(dbPath), mtime: statSync(dbPath).mtimeMs, beside: readdirSync(dirname(dbPath)).sort() };
+    expect(journalMode(dbPath)).toBe("delete");
+    const report = await importFiles(source, target, dbPath, { dryRun: true });
+    expect(report.rows).toEqual({ stored: { rows: 1, withFile: 1 } });
+    expect(md5(dbPath)).toBe(before.bytes);
+    expect(statSync(dbPath).mtimeMs).toBe(before.mtime);
+    expect(readdirSync(dirname(dbPath)).sort()).toEqual(before.beside);
+    expect(journalMode(dbPath)).toBe("delete");
+  });
+
+  it("the real run does not change the database either: only the file directory is new", async () => {
+    const { source, target, dbPath } = notWal();
+    const before = { bytes: md5(dbPath), beside: readdirSync(dirname(dbPath)).sort() };
+    expect(clean(await importFiles(source, target, dbPath))).toBe(true);
+    expect(md5(dbPath)).toBe(before.bytes);
+    expect(readdirSync(dirname(dbPath)).sort()).toEqual([...before.beside, "files"].sort());
+    expect(journalMode(dbPath)).toBe("delete");
+  });
+
+  it("a WAL database with no log beside it gets none", async () => {
+    const { source, target, dbPath } = setup({ [key("usr_ann", X)]: X }, [{ user: "usr_ann", content: X }]);
+    expect(journalMode(dbPath)).toBe("wal");
+    for (const f of [`${dbPath}-wal`, `${dbPath}-shm`]) rmSync(f, { force: true }); // what journalMode() above left
+    const before = md5(dbPath);
+    await importFiles(source, target, dbPath, { dryRun: true });
+    expect(existsSync(`${dbPath}-wal`)).toBe(false);
+    expect(existsSync(`${dbPath}-shm`)).toBe(false);
+    expect(md5(dbPath)).toBe(before);
+  });
+
+  it("a database file that is read-only, in a directory that is, is read all the same", async () => {
+    const { source, dbPath } = setup({ [key("usr_ann", X)]: X }, [{ user: "usr_ann", content: X }]);
+    const locked = join(dirname(dbPath), "locked");
+    mkdirSync(locked);
+    const db = join(locked, "core.sqlite");
+    writeFileSync(db, readFileSync(dbPath));
+    chmodSync(db, 0o400);
+    chmodSync(locked, 0o500);
+    try {
+      const lines: string[] = [];
+      expect(await main([source, join(dirname(dbPath), "files"), "--db", db, "--dry-run"], (l) => void lines.push(l))).toBe(0);
+      expect(lines.join("\n")).toMatch(/stored: 1 rows, 1 with their file/);
+      expect(readdirSync(locked)).toEqual(["core.sqlite"]);
+    } finally {
+      chmodSync(locked, 0o700);
+    }
+  });
+
+  it("a database a running service has open is read with what its log holds, and not written to", async () => {
+    const Y = "arrived while the service ran";
+    const { source, target, dbPath } = setup({ [key("usr_ann", X)]: X }, [{ user: "usr_ann", content: X }]);
+    const service = new NodeD1Database(dbPath);
+    try {
+      service.execute("INSERT INTO assets (id, user_id, sha256, r2_key, bytes, content_type, refs, status, created_at) VALUES ('ast_new', 'usr_ann', ?, ?, ?, 'image/png', 1, 'stored', 2)", [sha(Y), key("usr_ann", Y), Y.length]);
+      expect(existsSync(`${dbPath}-wal`)).toBe(true);
+      const before = md5(dbPath);
+      const report = await importFiles(source, target, dbPath, { dryRun: true });
+      expect(report.rows).toEqual({ stored: { rows: 2, withFile: 1 } });
+      expect(report.missingFiles.map((m) => m.id)).toEqual(["ast_new"]);
+      expect(md5(dbPath)).toBe(before);
+      // The service can still write.
+      service.execute("DELETE FROM assets WHERE id = 'ast_new'", []);
+    } finally {
+      service.close();
+    }
+  });
+
+  it("a file that is no database, or a directory: one line and exit status 1, no stack, with and without --dry-run", async () => {
+    const { source, target, dbPath } = setup({}, []);
+    const text = join(dirname(dbPath), "export.sql");
+    writeFileSync(text, "PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\n".repeat(40));
+    for (const [db, why] of [[text, /file is not a database/], [source, /not a file/]] as const) {
+      for (const extra of [[], ["--dry-run"]]) {
+        const lines: string[] = [];
+        expect(await main([source, target, "--db", db, ...extra], (l) => void lines.push(l))).toBe(1);
+        expect(lines).toHaveLength(1);
+        expect(lines[0]).toMatch(/^import failed: /);
+        expect(lines[0]).toMatch(why);
+      }
+    }
+    expect(readFileSync(text, "utf8")).toMatch(/^PRAGMA foreign_keys=OFF;/);
     expect(existsSync(target)).toBe(false);
   });
 });

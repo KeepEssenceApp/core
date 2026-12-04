@@ -26,10 +26,10 @@
 // Running it again is safe and does only what is left: a file that is already in place with the right content
 // is not written again; one that is there with other content (a copy that broke off) is replaced.
 import { createHash } from "node:crypto";
-import { createReadStream, existsSync, lstatSync, readdirSync, realpathSync } from "node:fs";
+import { createReadStream, existsSync, lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
-import { NodeD1Database } from "./d1";
+import { readDatabase } from "./d1";
 import { LocalFiles } from "./files";
 
 /** `u/{account id}/{sha256}` and nothing else. */
@@ -94,7 +94,8 @@ export class FilesImportError extends Error {}
 
 /**
  * Copies the objects under `source` into the file directory `target`, and holds them against the `assets` table
- * of the database at `dbPath`. With `dryRun` nothing is written: the checks and the lists are the same.
+ * of the database at `dbPath`, which is only read. With `dryRun` nothing is written: the checks and the lists are
+ * the same.
  */
 export async function importFiles(source: string, target: string, dbPath: string, options: { dryRun?: boolean } = {}): Promise<FilesReport> {
   const dryRun = options.dryRun === true;
@@ -106,14 +107,13 @@ export async function importFiles(source: string, target: string, dbPath: string
     throw new FilesImportError("the copy of the bucket and the file directory must not be the same directory or lie inside one another");
   }
 
-  const db = new NodeD1Database(dbPath);
+  // Read only: holding the files against the table needs no write, and a dry run must leave the database as it is.
   let rows: AssetRow[];
   try {
-    rows = db.execute<AssetRow>("SELECT id, user_id, sha256, r2_key, bytes, status, refs FROM assets ORDER BY r2_key", []).results;
+    if (!statSync(dbPath).isFile()) throw new Error("not a file");
+    rows = readDatabase<AssetRow>(dbPath, "SELECT id, user_id, sha256, r2_key, bytes, status, refs FROM assets ORDER BY r2_key");
   } catch (e) {
     throw new FilesImportError(`${dbPath}: ${(e as Error).message}`);
-  } finally {
-    db.close();
   }
 
   const report: FilesReport = {
@@ -212,7 +212,8 @@ const USAGE = `usage: node dist/import-files.mjs <copy of the bucket> <file dire
 
   <copy of the bucket>  a directory in which every R2 object lies at its key
   <file directory>      FILES_DIR of the server (DATA_DIR/files). Made when it is not there.
-  --db                  the database import-d1 wrote; its assets table is what the files are held against
+  --db                  the database import-d1 wrote; its assets table is what the files are held against.
+                        Only read: the file is not changed and nothing is written beside it
   --dry-run             check and list only, write nothing
 
 exit status: 0 everything in place and nothing to look at; 3 done, with lists to look at; 1 failed; 2 not started`;

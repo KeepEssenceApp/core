@@ -11,6 +11,7 @@
 //   - foreign keys are on, double-quoted string literals are accepted.
 // Not reproduced: `meta.rows_read`, `meta.rows_written` and `meta.size_after` (SQLite does not report them through
 // this driver).
+import { existsSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { backup, DatabaseSync, type StatementSync, type SQLInputValue } from "node:sqlite";
 
@@ -383,6 +384,27 @@ export function inspectDatabase(path: string): DatabaseSummary {
       tables[name] = Number(db.prepare(`SELECT count(*) AS n FROM "${name.replace(/"/g, '""')}"`).get()?.n);
     }
     return { integrity: lines.join("\n"), tables };
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * The rows of one SELECT over the database at `path`, without writing anything: not to the file (it is not turned
+ * into a WAL database, as opening it through NodeD1Database does) and not beside it.
+ *
+ * A file with no log beside it is opened as immutable. A read-only connection that is not immutable makes a `-wal`
+ * and a `-shm` beside a WAL database that has none and leaves them there, and cannot open one at all in a
+ * directory it may not write to (measured on Node 26.7.0: "attempt to write a readonly database"). With a log
+ * beside it (a service has the database open, or one died) it is opened read-only and not immutable, so that what
+ * the log holds is read too; the files it needs are there already.
+ */
+export function readDatabase<T = Row>(path: string, sql: string): T[] {
+  const url = pathToFileURL(path);
+  if (!existsSync(`${path}-wal`) && !existsSync(`${path}-journal`)) url.searchParams.set("immutable", "1");
+  const db = new DatabaseSync(url, { readOnly: true });
+  try {
+    return db.prepare(sql).all() as T[];
   } finally {
     db.close();
   }
