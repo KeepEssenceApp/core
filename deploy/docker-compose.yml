@@ -1,0 +1,107 @@
+# KeepEssence V2 on one machine. Run from the repository root, always with both flags:
+#
+#   docker compose -f deploy/docker-compose.yml --env-file deploy/.env <command>
+#
+# deploy/README.md has every step. Three files next to this one hold the deployment's own settings and are never
+# in the repository (examples: *.example):
+#   .env              read by compose itself: which image, which uid, which directories of the host, the limits
+#   app.env           the application's settings and secrets
+#   cloudflared.env   the tunnel's token
+name: keepessence
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+services:
+  app:
+    image: keepessence-core:${KE_TAG:?set KE_TAG in deploy/.env}
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args:
+        CORE_VERSION: ${KE_TAG}
+    # The uid and gid that own the mounted directories on the host. The file store refuses to start as anyone else.
+    user: "${KE_UID:?set KE_UID in deploy/.env}:${KE_GID:?set KE_GID in deploy/.env}"
+    env_file:
+      - app.env
+    # Fixed by this file; a value in app.env does not change them. DB_PATH and FILES_DIR are pinned to the default
+    # layout under /data because that is the layout the restore command writes.
+    environment:
+      HOST: 0.0.0.0
+      PORT: "8801"
+      DATA_DIR: /data
+      DB_PATH: /data/core.sqlite
+      FILES_DIR: /data/files
+      MIGRATIONS_DIR: /app/migrations
+      WEB_DIR: /web
+      BACKUP_DIR: /backups
+    # Only this machine can connect. The public way in is the tunnel below, over the compose network.
+    ports:
+      - "127.0.0.1:${KE_PORT:-8801}:8801"
+    volumes:
+      # The database (core.sqlite, with its -wal and -shm) and files/. On the host's disk, never in the container.
+      - type: bind
+        source: ${KE_DATA_DIR:?set KE_DATA_DIR in deploy/.env}
+        target: /data
+        bind:
+          create_host_path: false
+      # The built web app. Read once at start, never written.
+      - type: bind
+        source: ${KE_WEB_DIR:?set KE_WEB_DIR in deploy/.env}
+        target: /web
+        read_only: true
+        bind:
+          create_host_path: false
+      # Where the backup command writes, and the restore command reads.
+      - type: bind
+        source: ${KE_BACKUP_DIR:?set KE_BACKUP_DIR in deploy/.env}
+        target: /backups
+        bind:
+          create_host_path: false
+    # Nothing is written outside the mounts: a database in the container's own layer cannot happen by mistake.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    init: true
+    mem_limit: ${KE_APP_MEMORY:-2g}
+    cpus: ${KE_APP_CPUS:-1.5}
+    pids_limit: 512
+    restart: unless-stopped
+    # The server finishes the requests and the background work it has before it exits.
+    stop_grace_period: 40s
+    logging: *logging
+
+  # Cloudflare's tunnel: the public way in. Not started by `up`; only with `--profile tunnel`, at the switch-over.
+  # The tunnel is one that is managed from Cloudflare's side (a token, no config file here): its public hostname
+  # points at the service `http://app:8801`.
+  cloudflared:
+    image: cloudflare/cloudflared:2026.12.0
+    profiles:
+      - tunnel
+    command: tunnel --no-autoupdate run
+    # TUNNEL_TOKEN, and nothing else. Not `required`, so that the other commands work before the file exists.
+    env_file:
+      - path: cloudflared.env
+        required: false
+    depends_on:
+      app:
+        condition: service_healthy
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: ${KE_TUNNEL_MEMORY:-256m}
+    cpus: ${KE_TUNNEL_CPUS:-0.5}
+    pids_limit: 256
+    restart: unless-stopped
+    logging: *logging
+
+  # valkey: added in M3 (queue and short-lived data). Its own volume, no published port, reachable by `app` only.

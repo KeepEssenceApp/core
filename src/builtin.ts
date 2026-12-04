@@ -179,6 +179,16 @@ export function writtenIn(lang: Lang, text: string): boolean {
   return lang === "zh" ? han / letters >= 0.3 && foreign / letters < 0.2 : (han + foreign) / letters < 0.3;
 }
 
+/**
+ * Can this text be shown to be in the language? `writtenIn`, less its pass for a text too short to judge: the same letters
+ * counted the same way (`scriptsOf`), the same floor (`MIN_JUDGED_LETTERS`), the same thresholds. `writtenIn` answers "is
+ * there a fault to ask about", where a text that cannot be judged has none; this answers "may it take the place of another
+ * text", where a text that cannot be judged has shown nothing ("OK." is not a summary in 简体中文).
+ */
+export function judgedIn(lang: Lang, text: string): boolean {
+  return scriptsOf(text).letters >= MIN_JUDGED_LETTERS && writtenIn(lang, text);
+}
+
 /** The text fields of an analysis, by name. */
 const fieldsOf = (x: any): [string, string][] => [
   ["summary", x?.summary],
@@ -421,9 +431,19 @@ const DIGEST_SYSTEM = (target: Target) =>
   ` "question": one question to sleep on, at most 160 characters}`;
 
 /**
+ * What the model is told when its digest agrees with the snapshot and only the language of its summary is wrong (core#42, K26):
+ * the one correction the language gets. It says the language the way the prompt did, so the two never disagree.
+ */
+const digestLanguageCorrection = (target: Target): string =>
+  target.from === "account"
+    ? `Your summary was not written in ${target.name}. Write the digest again in ${target.name}, whatever language the analyses are in: the summary, every line in "worth" and the question, translating what you report. Names and short quotations may stay as they are.`
+    : `Your summary was not written in ${target.name} (most of the analyses are in it). Write the digest again in that language: the summary, every line in "worth" and the question. Do not translate it into another language. Names and short quotations may stay as they are.`;
+
+/**
  * How many answers the model is paid for one digest, in all: the first, and one more when its summary does not agree with
- * the snapshot (core#3). The count is kept across Cron runs (a run that finds the answer unusable gives the claim back, and
- * the next run must not begin again), from what the calls were recorded as costing.
+ * the snapshot (core#3) or, when it does agree, is not in the language the digest is written in (core#42, K26). Never one for
+ * each: a digest with both faults is asked again for the count only. The count is kept across Cron runs (a run that finds the
+ * answer unusable gives the claim back, and the next run must not begin again), from what the calls were recorded as costing.
  */
 const DIGEST_ASKS = 2;
 
@@ -461,9 +481,13 @@ export async function digestForUser(env: Env, user: UserRow): Promise<boolean> {
     const targetOf = (c: typeof ctx) => digestTarget(user.lang, user.always_my_language === 1, c.analyses.filter((a) => !a.unavailable).map((a) => a.summary));
     let correction: string | undefined;
     let first: { summary: string; question: string; worth: unknown } | null = null;
+    // The answer to the language's correction, when it came and could be used (it had a summary and a question).
+    let second: { summary: string; question: string; worth: unknown } | null = null;
     let summary: string | undefined;
     let question: string | undefined;
     let worthRaw: unknown;
+    // The second ask is the language's (core#42, K26): the first answer agreed with the snapshot, only its summary was not in the language.
+    let languageAsk = false;
     for (let ask = 1; ask <= asksLeft; ask++) {
       const answer = await askModel(env, {
         role: "worker",
@@ -498,12 +522,29 @@ export async function digestForUser(env: Env, user: UserRow): Promise<boolean> {
       question = asked;
       worthRaw = x.worth;
       first ??= { summary: said, question: asked, worth: x.worth };
+      // The answer to the language's correction: which of the two stands is settled after the loop. There is no further round.
+      if (languageAsk) {
+        second = { summary: said, question: asked, worth: x.worth };
+        break;
+      }
       // The set can have grown while the model wrote (an analysis landing before midnight): what is checked against is what is there now.
       const fresh = await getDigestContext(env, actor, day);
       // Two faults send it back: a number that is not the digest's, and the digest's number said as how many were saved (core#24).
       const fix = builtinCorrection(said, fresh.analyses.length);
       ctx = fresh;
-      if (fix === null) break;
+      if (fix === null) {
+        // It agrees with the snapshot. A summary that is not in the language the digest is written in is asked for once more
+        // (core#42, K26), by the same script check an analysis gets (`writtenIn`: a heuristic; fewer than five letters are not
+        // judged). Only with an ask left of the digest's two, and never after the count's correction: a digest with both faults
+        // is the count's, and what the count's second answer is like in language is not judged.
+        const target = targetOf(ctx);
+        if (correction === undefined && ask < asksLeft && !writtenIn(target.check, said)) {
+          languageAsk = true;
+          correction = digestLanguageCorrection(target);
+          continue;
+        }
+        break;
+      }
       correction = fix;
       summary = undefined;
     }
@@ -511,6 +552,33 @@ export async function digestForUser(env: Env, user: UserRow): Promise<boolean> {
       await recordSpent();
       await releaseClaim(env, actor, claim.claim_id);
       return false;
+    }
+    if (languageAsk) {
+      // Which of the two answers stands, settled in this order (core#42 comments 7382292226 and 7382416143). The set can have
+      // grown while the model wrote the second time too, and with it the language most of the day is in, so the snapshot is read
+      // again and both answers are judged against what is there now: its number, and the language it gives.
+      // 1. The first answer, by the check that sent it back: it agrees with the snapshot and its summary is in the language
+      //    (`writtenIn`). If it passes now, it stands whole (summary, question and worth), whatever the second is like: there is
+      //    nothing left for the second to put right, and a tie goes to the first.
+      // 2. Only when the first still has a fault: the second takes its place, whole, when it could be used, its summary agrees
+      //    with the snapshot, and its summary has enough letters to be judged and is in the language (`judgedIn`). `writtenIn`
+      //    alone is not that test: it passes a text of fewer than five letters because it cannot be judged, which is right for
+      //    deciding whether to ask again and wrong for deciding what to keep (a second answer of "OK." would replace a full
+      //    first summary, its question and its worth lines). Nothing else about the second is judged (it may have no worth
+      //    lines): "better" means it puts right the fault the first still has, and replacement is whole, as on the count path.
+      // 3. Otherwise the first stands whole: no usable second answer, a number that does not agree, still not in the language,
+      //    too short to judge. Either way the second answer was paid for and is on record.
+      ctx = await getDigestContext(env, actor, day);
+      const total = ctx.analyses.length;
+      const target = targetOf(ctx);
+      const firstPasses = builtinCorrection(first.summary, total) === null && writtenIn(target.check, first.summary);
+      const replaces = !firstPasses && second !== null && builtinCorrection(second.summary, total) === null && judgedIn(target.check, second.summary);
+      if (!replaces) {
+        // A first summary that no longer agrees (an analysis landed meanwhile) is not stored either: then it is the snapshot's own sentence, below.
+        summary = builtinCorrection(first.summary, total) === null ? first.summary : undefined;
+        question = first.question;
+        worthRaw = first.worth;
+      }
     }
     // Still not in agreement after the second ask (or the second ask failed): the summary is the snapshot's own sentence, never the model's number.
     // It is in the language the digest was to be written in (the same target as the prompt: the day's majority, or the account's), not always the account's.

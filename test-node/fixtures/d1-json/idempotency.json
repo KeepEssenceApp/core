@@ -1,0 +1,66 @@
+[
+  {
+    "results": [
+      {
+        "user_id": "usr_zlw2pofvq8PMGPPI",
+        "scope": "saveItem",
+        "key_hash": "97372a83d617aa2dfe537ce2d59fff7a98953548733fb4f310a401d0d6591b6d",
+        "status": 201,
+        "body": "{\"status\":\"saved\",\"item_id\":\"itm_qCF61Wdey1JJGc_D\",\"message_key\":\"saved\",\"message\":\"Saved.\"}",
+        "created_at": 1796356584971
+      },
+      {
+        "user_id": "usr_zlw2pofvq8PMGPPI",
+        "scope": "saveItem",
+        "key_hash": "c03cbcc1568b6f8bd72d4a99e9bcd657170b3c38578a3f0b0d8c77a879e261ee",
+        "status": 201,
+        "body": "{\"status\":\"saved\",\"item_id\":\"itm_PFqGwXwXp5mz2OZG\",\"message_key\":\"saved\",\"message\":\"Saved.\"}",
+        "created_at": 1796356584988
+      },
+      {
+        "user_id": "usr_zlw2pofvq8PMGPPI",
+        "scope": "saveItem",
+        "key_hash": "db15361af7286e485bf7e53fe9f8cf5eae4c02bbf462d82353352aad917ca80a",
+        "status": 201,
+        "body": "{\"status\":\"saved\",\"item_id\":\"itm_40_j2ES3jq3LGPHb\",\"message_key\":\"saved\",\"message\":\"Saved.\",\"image_stored\":true}",
+        "created_at": 1796356585074
+      },
+      {
+        "user_id": "usr_zlw2pofvq8PMGPPI",
+        "scope": "saveItem",
+        "key_hash": "b7414c8e8ad5968be9fcb2109254eeb731b52709e59e78472126df6823f67ac0",
+        "status": 201,
+        "body": "{\"status\":\"saved\",\"item_id\":\"itm_Rk17qbtXIgwrsmho\",\"message_key\":\"saved\",\"message\":\"Saved.\",\"image_stored\":true}",
+        "created_at": 1796356585144
+      },
+      {
+        "user_id": "usr_rLKrbb_qoGw7Wcsy",
+        "scope": "saveItem",
+        "key_hash": "fb935b96d2cf6fc827efed5b04a08c3f9a500f76548b1da34b551c8c499cb110",
+        "status": 201,
+        "body": "{\"status\":\"saved\",\"item_id\":\"itm_4AhrtrARCMt90KxO\",\"message_key\":\"saved\",\"message\":\"Saved.\"}",
+        "created_at": 1796356585159
+      },
+      {
+        "user_id": "usr_rLKrbb_qoGw7Wcsy",
+        "scope": "saveItem",
+        "key_hash": "0f6dc0a3d8021cfad1f4e61fb04c6121190ee7f2e7c291e898f48b61414c18a5",
+        "status": 201,
+        "body": "{\"status\":\"saved\",\"item_id\":\"itm_p7HHI4ManUaY_KsI\",\"message_key\":\"saved\",\"message\":\"Saved.\",\"image_stored\":true}",
+        "created_at": 1796356585220
+      },
+      {
+        "user_id": "usr_zlw2pofvq8PMGPPI",
+        "scope": "pasteNote",
+        "key_hash": "5380b2dedf7c2f5d6c5efb4e9a08c10f20d788c5f090ccbf2d753badcb04ce53",
+        "status": 201,
+        "body": "{\"id\":\"note_qW03vu5_D0LeJ6u3\",\"title\":\"A note; with 'quotes'\",\"body\":\"# 标题\\n\\nsearchable-word-zebra and more.\\n\",\"created_at\":\"2026-12-04T03:56:25.233Z\",\"assistant\":{\"id\":\"\",\"name\":\"\",\"submitted_by_user\":true},\"origin\":null,\"sources\":[],\"asset_ids\":[]}",
+        "created_at": 1796356585232
+      }
+    ],
+    "success": true,
+    "meta": {
+      "duration": 0
+    }
+  }
+]

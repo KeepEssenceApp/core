@@ -13,5 +13,6 @@
     "isolatedModules": true,
     "allowImportingTsExtensions": false
   },
-  "include": ["src", "test", "vitest.config.ts"]
+  "include": ["src", "test", "vitest.config.ts"],
+  "exclude": ["src/node", "test/node"]
 }

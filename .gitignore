@@ -4,3 +4,6 @@ node_modules/
 .env*
 !.dev.vars.example
 dist/
+data/
+# The deployment's own files (deploy/README.md): never in the repository.
+deploy/*.env

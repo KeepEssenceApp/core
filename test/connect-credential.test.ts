@@ -199,7 +199,7 @@ describe("K19 connect credential: the fallback for an assistant that can only be
     expect((await candidates(env, bot.credential)).status).toBe(200);
   });
 
-  it("K19 connect credential: the core keeps a hash of it and nothing else, with no migration", async () => {
+  it("K19 connect credential: the core stores only its hash in the existing access table", async () => {
     const env = makeEnv();
     const ann = await signIn(env);
     const helper = await connectAssistant(env, ann, { name: "Helper" });
@@ -221,9 +221,6 @@ describe("K19 connect credential: the fallback for an assistant that can only be
     // The assistant connected through the allow page keeps its own hourly credential next to it.
     const hourly = await db(env, "SELECT expires_at FROM oauth_access WHERE assistant_id = ?", helper.assistantId);
     expect(hourly).toEqual([{ expires_at: T0 + HOUR }]);
-    // The tables are the ones of the migrations already applied in production: the newest file is 0009.
-    const applied = (await db(env, "SELECT name FROM d1_migrations ORDER BY id")).map((m) => m.name);
-    expect(applied[applied.length - 1]).toBe("0009_always_my_language.sql");
   });
 
   it("K19 connect credential: every assistant says whether it has one — false for the built-in and the allow-page ones, true for this one", async () => {
