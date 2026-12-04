@@ -98,7 +98,46 @@ keepessence core listening on http://0.0.0.0:8801 (data in /data)
 
 ## 从空库起步
 
-`KE_DATA_DIR` 是空目录时就是新库：第一次启动自动建 `core.sqlite` 并跑全部迁移，日志里 `migrations applied:` 一行列出从 `0001_init.sql` 起的每一个文件；`/admin/overview` 里用户、条目的数量都是 0。之后加邀请（`POST /admin/invites`）、取登录验证码（`POST /admin/login-codes`）都用管理接口，见仓库 README 的“管理接口”和 `docs/admin-api.md`。
+V2 不带 V1 的数据上线时（数据迁不过来，测试用户重新注册）就是这样起步的，不需要任何额外的命令。
+
+**库是怎么建的。** `KE_DATA_DIR` 是空目录（里面没有 `core.sqlite`）时，第一次启动自动建库：建 `core.sqlite`，按文件名顺序跑镜像里 `/app/migrations` 下的全部迁移，每个文件记进 `d1_migrations` 表。启动日志的第一行列出这次跑的每一个文件（现在是 10 个：`0001`–`0009` 和 `0013`）；以后每次启动只补跑表里没有的文件名，没有新的就没有这一行。启动时还把数据目录收成 0700、库文件（连同 `-wal`、`-shm`）收成 0600，不管目录原来是什么权限、进程的 umask 是什么。
+
+不要自己预先放一个库文件进去：`core.sqlite` 已经存在但里面没有 `d1_migrations` 表时（比如只灌了各张表的数据），服务会从 `0001` 重跑，在 `table users already exists` 上启动失败。带数据起步见下一节“带着 V1 的数据启动”。
+
+**怎么确认是一个干净的新库。** 启动后，下面几条都要对得上：
+
+```sh
+BASE=http://127.0.0.1:8801                                  # deploy/.env 里改过 KE_PORT 的话换成它
+ADMIN=$(grep '^ADMIN_SECRET=' deploy/app.env | cut -d= -f2-)
+
+$C logs app | grep '^migrations applied'                    # 恰好一行，从 0001_init.sql 列到最后一个文件
+$C exec -T app sh -c 'ls /app/migrations/*.sql | wc -l'     # 镜像里的迁移文件数 ……
+$C exec -T app node -e 'const {DatabaseSync}=require("node:sqlite");const d=new DatabaseSync("/data/core.sqlite",{readOnly:true});
+  console.log(d.prepare("SELECT (SELECT count(*) FROM d1_migrations) AS migrations,(SELECT count(*) FROM users) AS users,(SELECT count(*) FROM invites) AS invites,(SELECT count(*) FROM items) AS items,(SELECT count(*) FROM devices) AS devices,(SELECT count(*) FROM assets) AS assets,(SELECT count(*) FROM login_codes) AS login_codes").get(),
+  d.prepare("PRAGMA integrity_check").get())'               # …… 等于 migrations；其余全是 0；integrity_check 是 ok
+curl -fsS $BASE/admin/overview -H "authorization: Bearer $ADMIN"    # users.total、invites.total、items.live 都是 0；config.version 是 KE_TAG
+sudo ls -la /srv/keepessence/data                            # 目录 drwx------，core.sqlite、-wal、-shm 都是 -rw-------，属主是 KE_UID；files/ 里只有空的 .tmp
+```
+
+`/admin/overview` 回 401 是 `ADMIN_SECRET` 不对；回 404 是 `app.env` 里根本没设它。
+
+**第一个管理动作：用管理密钥加邀请。** 新库里没有任何账号，也没有任何邀请；没被邀请的地址申请登录验证码时，接口照样回 202，但不生成验证码、不发信，所以在加邀请之前谁也登录不了。
+
+```sh
+curl -fsS -X POST $BASE/admin/invites -H "authorization: Bearer $ADMIN" -H 'content-type: application/json' \
+  -d '{"emails":["<第一个地址>","<第二个地址>"]}'                      # 201
+```
+
+被邀请的地址之后在网页上用邮箱登录，第一次登录时建账号。`app.env` 里没填发信的设置（`RESEND_API_KEY` 加 `EMAIL_FROM`）时验证码生成了但发不出去，由管理接口取出来交给对方；填了就不需要这一步：
+
+```sh
+curl -fsS -X POST $BASE/admin/login-codes -H "authorization: Bearer $ADMIN" -H 'content-type: application/json' \
+  -d '{"email":"<地址>"}'                                             # 201，code 是六位数字，有期限
+```
+
+再看一次 `/admin/overview`：`invites.total` 是邀请的个数，第一个人登录后 `users.total` 变成 1。管理接口的其余部分见 `docs/admin-api.md`。
+
+从空库上线之后，这个库就是唯一的一份数据：上线当天就做第一次备份（见“备份”），并安排好定时。
 
 ## 带着 V1 的数据启动
 
@@ -111,7 +150,7 @@ keepessence core listening on http://0.0.0.0:8801 (data in /data)
 | 库文件 | 宿主机的 `KE_DATA_DIR/core.sqlite`，容器里是 `/data/core.sqlite`。`docker-compose.yml` 把 `DB_PATH` 固定在这里，名字不能换 |
 | 上传的文件 | 宿主机的 `KE_DATA_DIR/files/`，每个对象在它的 key 这个相对路径上（`files/u/{账户 ID}/{sha256}`）。用 `dist/import-files.mjs` 放进去，见下面“数据迁移和文件迁移” |
 | 属主 | `KE_UID:KE_GID`，容器就是以它运行的 |
-| 权限 | `KE_DATA_DIR` 0700，`core.sqlite` 0600（服务启动时不会替你改库文件的权限） |
+| 权限 | `KE_DATA_DIR` 0700，`core.sqlite` 0600。放进去时不是这样也行：服务每次启动都把数据目录收成 0700、库文件连同 `-wal`、`-shm` 收成 0600；属主不是 `KE_UID` 时它改不了，启动失败 |
 | 旁边不能有 | 别的库留下的 `core.sqlite-wal`、`core.sqlite-shm`、`core.sqlite-journal`。放新库之前数据目录里不应当有这几个文件 |
 
 **从导出的 SQL 做出库文件。** 输入是 `wrangler d1 export … --compatibility sqlite3_cli_only` 写出的整库 SQL（等同 `sqlite3 .dump` 的输出）。镜像里**没有** `sqlite3` 命令行，有的是 Node 自带的 SQLite（Node 26.14.0 里是 3.54.1），也就是 V2 运行时用的那一个。用它在一次性的容器里把 SQL 执行成库文件，不用别的镜像，不用联网，写出来的文件直接归 `KE_UID`：
@@ -148,9 +187,9 @@ docker run --rm -v /srv/keepessence/data:/data -v /srv/keepessence/import:/impor
 
 **V2 启动时对这个库做什么**（`src/node/server.ts`、`d1.ts`、`migrate.ts`、`files.ts`）：
 
-1. 打开库，设 `journal_mode = WAL`、`synchronous = NORMAL`、`busy_timeout = 5000`。`sqlite3` 做出来的库是 `delete` 模式，第一次启动改成 WAL，旁边出现 `core.sqlite-wal` 和 `core.sqlite-shm`，所以数据目录对 `KE_UID` 必须可写。
+1. 把数据目录收成 0700、库文件（连同已有的 `-wal`、`-shm`）收成 0600（`data-dir.ts`），然后打开库，设 `journal_mode = WAL`、`synchronous = NORMAL`、`busy_timeout = 5000`。`sqlite3` 做出来的库是 `delete` 模式，第一次启动改成 WAL，旁边出现 `core.sqlite-wal` 和 `core.sqlite-shm`，所以数据目录对 `KE_UID` 必须可写。
 2. 迁移：`d1_migrations` 表没有就建；读出里面记的文件名；镜像的 `/app/migrations` 里没记过的文件按名字顺序逐个执行并记进去（按“哪些没跑过”判断，不按最大编号）。有执行的，日志里有 `migrations applied: …` 一行；一个都不用跑就没有这一行。线上是 0001–0009 加 0013，镜像里也是这十个，所以应当没有这一行。**导出里必须带着 `d1_migrations`**：没有的话 V2 把它当空库从 `0001_init.sql` 跑起，撞上已有的表（`table users already exists`），启动失败。
-3. 不做的事：不做完整性检查（上面导入时查）；不重建 `notes_fts`（导出里带着它和它的影子表）；不动 `_cf_METADATA` 这类 D1 自己的表（留在库里，V2 不读）；不改库文件的权限。
+3. 不做的事：不做完整性检查（上面导入时查）；不重建 `notes_fts`（导出里带着它和它的影子表）；不动 `_cf_METADATA` 这类 D1 自己的表（留在库里，V2 不读）。
 4. 打开文件目录 `/data/files`：没有就建（0700），连同 `.tmp`；目录不属于 `KE_UID` 就启动失败。
 5. 读网页目录，开始监听。之后每分钟和每整点的定时任务照常跑，接着做库里等着的事（待读的链接、待解读的条目、待转发的反馈、到点的通知）；哪个出口的密钥填了就真的往外发，见上面“这一版没有对外调用的总开关”。要先看一眼再放行，可以先带着 `CRON=0` 启动。
 
@@ -316,6 +355,8 @@ $C --profile tunnel stop cloudflared                      # 关掉对外的入�
 在 x86_64 的开发机上实际走过（记录在项目目录的 `m6a-report/docker-walk.txt` 和 `docker-walk-2.txt`）：构建；以一个哪里都没有账号的 uid（12345）运行；登录、存入、上传、下载；网页和接口同一个端口；`down` 再 `up` 后数据还在；停和起；健康检查在两种设置下的结果；服务运行中备份、恢复到新目录、服务在恢复出的目录上启动。
 
 合进 `v2` 之后，在 Node 26.14.0 的镜像上又整个走了一遍（`m6a-report/integration-walk.txt`）：`app.env` 照样例写（20 个普通设置、`TRUSTED_PROXY=1`、`ALLOW_HTTP=0`，请求带 `x-forwarded-proto: https`）；从空库起步；登录、存入、上传、下载；服务运行中备份、恢复；`down` 再 `up`；带着 V1 的数据启动（用上面那条命令做出库文件，原有的账户登录，全文检索查得到带过来的笔记，新写的笔记也查得到）。`npm run test:node` 在镜像的构建段里通过；部署用的 env 文件放在 `deploy/` 里构建，镜像里没有它们。
+
+从空库起步另外走了一遍（`m6a-report/emptydb-walk.sh`、`emptydb-walk.txt`）：空的数据目录（故意设成 0755）上第一次启动，10 个迁移文件全部跑过并记进 `d1_migrations`，各表行数为 0，`integrity_check` 是 ok，`/admin/overview` 全是 0；启动后目录 0700，`core.sqlite`、`-wal`、`-shm` 都是 0600；没被邀请的地址申请验证码不生成验证码；加邀请、取验证码、登录之后 `users.total` 是 1；再启动一次不跑迁移。“怎么确认是一个干净的新库”里的命令就是这次用的。
 
 没有核对过的：
 
