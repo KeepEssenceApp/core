@@ -8,7 +8,7 @@
 //   fixtures/d1-json/          one file for each table, written by wrangler itself:
 //                              `wrangler d1 execute DB --local --json --command "SELECT * FROM <table>"`, on a local
 //                              D1 that d1-export.sql was loaded into. The 33 tables and `sqlite_sequence`.
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -205,6 +205,81 @@ describe("import: the sqlite3 dump of the same database", () => {
       "virtual table registered through sqlite_schema": 1,
     });
     expect(cli.report.schemaDifferences).toEqual([]);
+  });
+});
+
+describe("import: the whole database as `wrangler d1 export --compatibility sqlite3_cli_only` writes it", () => {
+  // What V1's export of production looked like (2026-12-04): the format of `sqlite3 .dump`, every index and
+  // d1_migrations in it, and at the end PRAGMA writable_schema=ON with an INSERT INTO sqlite_schema for notes_fts.
+  it("the fixture has that shape: indexes, d1_migrations, the virtual table through sqlite_schema, its shadow tables", () => {
+    const kinds = splitStatements(CLI).map((s) => classify(s.sql));
+    expect(kinds.filter((k) => k.kind === "create-other").length).toBeGreaterThan(20);
+    expect(kinds.some((k) => k.kind === "create-table" && k.name === "d1_migrations")).toBe(true);
+    expect(kinds.some((k) => k.kind === "insert" && k.name === "sqlite_schema")).toBe(true);
+    expect(kinds.filter((k) => k.kind === "create-table" && /^notes_fts_/.test(k.name!)).map((k) => k.name).sort()).toEqual([
+      "notes_fts_config", "notes_fts_content", "notes_fts_data", "notes_fts_docsize", "notes_fts_idx",
+    ]);
+    expect(CLI).toMatch(/^PRAGMA writable_schema=ON;$/m);
+  });
+
+  it("of all of it only the INSERTs of the ordinary tables run: every row the export has is there, and no more", () => {
+    const { report, out } = run(CLI);
+    const ordinary = new Map<string, number>();
+    let passedOver = 0;
+    for (const s of splitStatements(CLI)) {
+      const k = classify(s.sql);
+      if (k.kind !== "insert") continue;
+      if (/^(notes_fts|sqlite_)/.test(k.name!)) passedOver++;
+      else ordinary.set(k.name!, (ordinary.get(k.name!) ?? 0) + 1);
+    }
+    expect(passedOver).toBeGreaterThan(5);
+    for (const [table, n] of ordinary) {
+      // d1_migrations also gets a row for each migration the import applies on top.
+      expect([table, report.rows[table]]).toEqual([table, n + (table === "d1_migrations" ? report.appliedNow.length : 0)]);
+    }
+    for (const [table, n] of Object.entries(report.rows)) if (!ordinary.has(table) && table !== "notes_fts") expect([table, n]).toEqual([table, 0]);
+    // The shadow tables hold what the full-text table written from the notes made, not the export's copy: the
+    // export's notes_fts_data row 137438953473 came from production's index and is not carried over as it was.
+    expect(report.rebuilt).toEqual({ notes_fts: report.rows.notes });
+    expect(query(out, "SELECT note_id FROM notes_fts WHERE notes_fts MATCH 'zebra'")).toHaveLength(1);
+    expect(query<{ integrity_check: string }>(out, "PRAGMA integrity_check")[0]!.integrity_check).toBe("ok");
+    expect(query(out, "INSERT INTO notes_fts(notes_fts) VALUES('integrity-check')")).toEqual([]);
+  });
+
+  it("the indexes are the migrations', each held against the export's; one that production does not have is said", () => {
+    const line = CLI.split("\n").find((l) => /^CREATE (UNIQUE )?INDEX /.test(l))!;
+    const { sql, out } = place(CLI.replace(`${line}\n`, ""));
+    // An index the export lacks is not a reason to stop: the migrations make it, and the import says nothing of it.
+    const report = importD1(sql, out, MIGRATIONS);
+    expect(report.schemaDifferences).toEqual([]);
+    const name = classify(line).name!;
+    expect(query(out, `SELECT name FROM sqlite_schema WHERE type = 'index' AND name = '${name}'`)).toHaveLength(1);
+    // One that is not as the migrations make it stops the import.
+    const changed = place(CLI.replace(line, line.replace(/\)\s*;$/, ", id);")));
+    expect(changed.sql).not.toBe(sql);
+    expect(() => importD1(changed.sql, changed.out, MIGRATIONS)).toThrow(new RegExp(`${name} is not as the migrations make it`));
+    expect(existsSync(changed.out)).toBe(false);
+  });
+});
+
+describe("import: the file it writes is for its owner only", () => {
+  const mode = (path: string) => (statSync(path).mode & 0o777).toString(8);
+  it("0600 whatever the umask, for both forms, and again when an existing file is replaced", () => {
+    const before = process.umask(0o022);
+    try {
+      const a = run(D1);
+      expect(mode(a.out)).toBe("600");
+      const b = place(CLI);
+      writeFileSync(b.out, "x", { mode: 0o644 });
+      importD1(b.sql, b.out, MIGRATIONS, { overwrite: true });
+      expect(mode(b.out)).toBe("600");
+      const out = join(dir, `out-json-mode-${++seq}.sqlite`);
+      importD1("test-node/fixtures/d1-json", out, MIGRATIONS);
+      expect(mode(out)).toBe("600");
+      expect(leftovers()).toEqual([]);
+    } finally {
+      process.umask(before);
+    }
   });
 });
 

@@ -58,9 +58,13 @@
 //                                    four columns the core writes when a note is saved (services/notes.ts).
 //   INSERT INTO sqlite_schema        how the sqlite3 format registers a virtual table. Same reason.
 //
+// So the whole database as `--compatibility sqlite3_cli_only` writes it (every table, every index, `d1_migrations`,
+// and at the end `PRAGMA writable_schema=ON` with an `INSERT INTO sqlite_schema` for `notes_fts`) is read like any
+// other SQL file: of all of it, the INSERTs of the ordinary tables are what runs.
+//
 // Anything else that is not an INSERT (UPDATE, DELETE, DROP, ALTER, ATTACH ...) is not something an export
 // contains: the import stops and names the line.
-import { closeSync, existsSync, fsyncSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fsyncSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { NodeD1Database } from "./d1";
 import { MIGRATIONS_TABLE, applyMigrations, readMigrations, type Migration } from "./migrate";
@@ -598,6 +602,10 @@ export function importD1(exportPath: string, outPath: string, migrations: Migrat
   // 3. The new database, in a file of its own until it is whole.
   const work = `${outPath}.importing`;
   for (const p of [work, `${work}-wal`, `${work}-shm`]) rmSync(p, { force: true });
+  // The file holds what the export holds: for its owner only, from its first byte, whatever the umask is. SQLite
+  // gives the write-ahead log beside it the mode of the file.
+  closeSync(openSync(work, "wx", 0o600));
+  chmodSync(work, 0o600);
   const db = new NodeD1Database(work);
   try {
     db.script(MIGRATIONS_TABLE);
@@ -697,6 +705,7 @@ const USAGE = `usage: node dist/import-d1.mjs <export> <out.sqlite> [--migration
                  or a directory with one file <table>.json for each table, each the output of
                  \`wrangler d1 execute <db> --remote --json --command "SELECT * FROM <table>"\`
   <out.sqlite>   the database file to write (core.sqlite of the data directory). Refused when it is already there.
+                 Written with mode 0600.
   --migrations   the migrations directory (default: ./migrations)
   --overwrite    replace <out.sqlite>. The server must not be running on it.
   --allow-schema-difference
