@@ -114,8 +114,9 @@ describe("SIGTERM while requests keep coming", () => {
       }
     };
     const callers = Array.from({ length: 6 }, (_, c) => caller(c));
-    await new Promise((r) => setTimeout(r, 700));
-    expect(answered).toBeGreaterThan(50);
+    // Until the callers are well under way, however slow the machine.
+    for (let waited = 0; answered < 120 && waited < 15_000; waited += 50) await new Promise((r) => setTimeout(r, 50));
+    expect(answered).toBeGreaterThanOrEqual(120);
     signalled = Date.now();
     s.server.kill("SIGTERM");
     const exit = await s.exited;
