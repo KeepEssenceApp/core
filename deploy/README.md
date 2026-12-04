@@ -369,7 +369,7 @@ $C ps
 3. 起 `core-blue`（新镜像，启动时补跑迁移），等它应答；被按住的请求放行。
 4. 把 `deploy/.env` 里的 `KE_TAG` 改成新标签，加上 `COMPOSE_PROFILES=blue`；隧道的容器在的话是 `blue,tunnel`。
 
-- **中断的这几秒里**没有东西在听 `app:8801`：隧道那边连不上，调用方看到的是 Cloudflare 的 502；宿主机上 `127.0.0.1:8801` 是连接被拒。本机走的那一遍是 3 秒左右（见“核对过和没核对过的”）。
+- **中断分两段。** 第 1 步到第 2 步之间没有东西在听 `app:8801`：隧道那边连不上，调用方看到的是 Cloudflare 的 502；宿主机上 `127.0.0.1:8801` 是连接被拒；旧容器停下的那一刻正发到它的少数请求会被断开。第 2 步之后到的请求不报错，被按住到 `core-blue` 应答。本机走的那一遍（每秒约 200 个请求不停地发）：连不上的那一段 1.3 秒，这期间 477 个请求没有得到应答，没有一个 5xx；之后被按住的请求最长等了 4.2 秒（见“核对过和没核对过的”）。服务器上这两个数取决于旧容器停得多快、代理的镜像是不是已经拉好、迁移跑多久。
 - **`cloudflared` 不用动**：它一直连 `app:8801`，这个名字换成代理之后它下一次连接就连到代理。
 - 第 3 步新镜像起不来：脚本在 `core-blue` 上把**原来的镜像**起起来（旧镜像在代理后面照常跑），由它答掉被按住的请求；退出码 1，`KE_TAG` 没变，`COMPOSE_PROFILES=blue`。这时布局已经是新的，只是镜像还是旧的：查清原因后再 `deploy/upgrade.sh --stop-first <新标签>`。
 - **迁过来之后改三件事。** (1) 定时备份的命令：`run --rm --no-deps app node dist/backup.mjs` 改成 `run --rm --no-deps core node dist/backup.mjs`（`app` 现在是代理，它的镜像里没有 Node）。(2) 不再用 `--profile tunnel`：`COMPOSE_PROFILES` 里已经有 `tunnel`，带着这个参数反而会让 compose 看不见应用。(3) 看应用的日志、进应用的容器，服务名是 `$LIVE`，不是 `app`。
@@ -433,8 +433,9 @@ $C run --rm --no-deps core node dist/backup.mjs
 sudo install -d -o 10001 -g 10001 -m 700 /srv/keepessence/data-restored
 $C run --rm --no-deps -v /srv/keepessence/data-restored:/restore core \
   node dist/restore.mjs /backups/<备份目录名> --to /restore
+$C down                                                   # 代理和应用都停：这几秒里连不上
 sed -i "s#^KE_DATA_DIR=.*#KE_DATA_DIR=/srv/keepessence/data-restored#" deploy/.env
-deploy/upgrade.sh --stop-first                            # 旧的（在原来的目录上）停下，同一个镜像在恢复出的目录上起来；代理按住这几秒的请求
+$C up -d                                                  # 代理，和 COMPOSE_PROFILES 里那个颜色，在恢复出的目录上起来
 ```
 
 - 目标目录里已经有东西时拒绝，什么都不改。要原地覆盖现在的数据目录：先 `$C stop $LIVE`（只停应用；代理留着，把请求按住，最多 90 秒，恢复要更久就连代理一起 `$C stop`），再 `$C run --rm --no-deps core node dist/restore.mjs /backups/<备份目录名> --to /data --force`，然后 `$C start $LIVE`（或 `$C start`）。服务没停时带 `--force` 也拒绝。
@@ -503,8 +504,25 @@ $C stop cloudflared                                       # 关掉对外的入�
 
 从空库起步另外走了一遍（`m6a-report/emptydb-walk.sh`、`emptydb-walk.txt`）：空的数据目录（故意设成 0755）上第一次启动，10 个迁移文件全部跑过并记进 `d1_migrations`，各表行数为 0，`integrity_check` 是 ok，`/admin/overview` 全是 0；启动后目录 0700，`core.sqlite`、`-wal`、`-shm` 都是 0600；没被邀请的地址申请验证码不生成验证码；加邀请、取验证码、登录之后 `users.total` 是 1；再启动一次不跑迁移。“怎么确认是一个干净的新库”里的命令就是这次用的。
 
+不停机升级这一套（代理、两个颜色、`upgrade.sh`、定时任务认领）在 `cda1f80` 上另外走了一遍（项目目录的 `r1-report/zero-downtime-walk.sh`、`zero-downtime-walk.txt`、`load.mjs`）：一个检出目录，先在 `baf1e5c`（单容器的布局）上起服务、登录、存入，然后全程由 6 个调用方不停地发请求（轮流 `GET /v1/meta`、`GET /v1/items/…`、`POST /v1/items`，每秒两三百个），每一步之后数 5xx、数没得到应答的、并把答了 201 的条数和库里的条数对一遍：
+
+| 步骤 | 请求 | 5xx | 没得到应答 | 最慢的一个 | 201 的条数 = 库里的条数 |
+|---|---|---|---|---|---|
+| 从单容器的布局迁过来（`upgrade.sh <新标签>`） | 1880 | 0 | 477（连不上的 1.3 秒里） | 4.2 秒（被按住） | 是 |
+| 重叠切换（`upgrade.sh <标签>`），同时有一个 3 MB、限速 300 kB/s、持续 9 秒的上传跨过切换 | 4472 | 0 | 0 | 49 毫秒 | 是；上传 204，下载回来逐字节相同 |
+| 先停旧再起新（`--stop-first`） | 1493 | 0 | 0 | 4.0 秒（被按住） | 是 |
+| 同一个镜像再起一遍（改了 `app.env` 里的一项，新容器里读到了新值） | 3068 | 0 | 0 | 53 毫秒 | 是 |
+| 新镜像起不来，两种各一次（`KE_UPGRADE_WAIT=12`）：重叠的那次旧的照常服务；`--stop-first` 的那次原来的镜像在新颜色上接手 | 6517 | 0 | 0 | 20.3 秒（被按住） | 是；两次退出码都是 1，`KE_TAG` 没变 |
+| 重叠 25 秒、跨过一分钟的开头（`KE_UPGRADE_DRAIN=25`） | 10414 | 0 | 0 | 204 毫秒 | 是；`cron.minute_claimed` 是这一分钟，认领只占一行 |
+| 退回单容器的布局（上面那几条命令） | 1865 | 0 | 521（连不上的 1.4 秒里） | 1.1 秒 | 是 |
+
+另外核对了：应用的两个容器没有发布任何宿主机端口，宿主机上只有代理的 `127.0.0.1:<端口>`；经代理的响应头和应用自己的一样（没有多出 `Via`）；不带 `x-forwarded-proto: https` 时照旧是 308；`$C run --rm --no-deps core node dist/backup.mjs` 用的是现成的镜像、不重新构建；`$C stop $LIVE` 之后发的请求被按住，`$C start $LIVE` 后 200（等了 6.8 秒）；`$C down` 再 `$C up -d` 回到同一个颜色，数据都在，之后还能接着升级。代理“只有没连上才重试”是单独验的：一个收下请求就断开连接的后端，`GET` 和 `POST` 各只收到一次，调用方得到 502。定时任务认领的测试在 `test-node/cron-claim.test.ts`：同一个库上两个连接、两个真的进程，每一分钟、每一小时恰好跑一遍，认领的行数不随时间增长。
+
 没有核对过的：
 
+- **不停机升级在服务器上的样子。** 上面是在 x86_64 的开发机上、没有隧道的情况下走的。没有核对：`caddy:2.11.9-alpine` 在 arm64 上跑（镜像有 arm64 版本）；`cloudflared` 连着的时候把 `app` 换成代理，它是不是下一次连接就连到代理、中间会不会被 compose 连带重启（脚本用的是 `--no-deps`，按文档不会）；`upgrade.sh` 发现隧道的容器在、往 `COMPOSE_PROFILES` 里加 `tunnel` 的那一步；隧道发来的 `cf-connecting-ip` 经代理后原样到达应用（代理不改请求头，本机只验了 `x-forwarded-proto`）。第一次在服务器上做之前，先 `$C config -q` 看配置能解析，做完按“看日志、进容器、停和起”里的命令看一遍。
+- **跨过整点的重叠切换**（整点的认领）只在测试里验过，没有在容器里等到一个真的整点。
+- **带着真的迁移的升级。** 走的几次新旧镜像的迁移文件相同。重叠切换时新进程跑新增的迁移、旧进程同时在写，以及 `--stop-first` 时迁移跑得久、请求被按住接近 90 秒，都没有实际跑过。
 - linux/arm64 上的构建和运行（基础镜像有 arm64 版本；`npm run test:node` 要在 arm64 上跑一次）。
 - `cloudflared` 没有启动过（没有令牌，也不该从开发机连 Cloudflare）：只核对了 compose 配置能解析、`cloudflare/cloudflared:2026.12.0` 有 arm64 版本。隧道发给 `app` 的请求是否带 `x-forwarded-proto: https` 和 `cf-connecting-ip`，要在经过正式反向代理的那次登录回跳里验。
 - 数据迁移和文件迁移的两条命令在这个镜像里是对着仓库里的测试数据跑的（见上一段）；用线上的真实导出和桶的拷贝在容器里跑一遍，是迁移演练的事。
