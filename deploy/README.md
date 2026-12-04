@@ -394,7 +394,7 @@ $C --profile tunnel stop cloudflared                      # 关掉对外的入�
 
 在 x86_64 的开发机上实际走过（记录在项目目录的 `m6a-report/docker-walk.txt` 和 `docker-walk-2.txt`）：构建；以一个哪里都没有账号的 uid（12345）运行；登录、存入、上传、下载；网页和接口同一个端口；`down` 再 `up` 后数据还在；停和起；健康检查在两种设置下的结果；服务运行中备份、恢复到新目录、服务在恢复出的目录上启动。
 
-合进 `v2` 之后，在 Node 26.14.0 的镜像上又整个走了一遍（`m6a-report/integration-walk.txt`）：`app.env` 照样例写（20 个普通设置、`TRUSTED_PROXY=1`、`ALLOW_HTTP=0`，请求带 `x-forwarded-proto: https`）；从空库起步；登录、存入、上传、下载；服务运行中备份、恢复；`down` 再 `up`；带着 V1 的数据启动（用上面那条命令做出库文件，原有的账户登录，全文检索查得到带过来的笔记，新写的笔记也查得到）。`npm run test:node` 在镜像的构建段里通过；部署用的 env 文件放在 `deploy/` 里构建，镜像里没有它们。
+合进 `v2` 之后，在 Node 26.14.0 的镜像上又整个走了一遍（`m6a-report/integration-walk.sh`、`integration-walk.txt`）：容器以 `10001:10001` 运行，三个目录属于它；`app.env` 照样例写（20 个普通设置、`TRUSTED_PROXY=1`、`ALLOW_HTTP=0`，请求带 `x-forwarded-proto: https`）；从空库起步；登录、存入、上传、下载；服务运行中备份、恢复到新目录、`--force` 原地恢复；`down` 再 `up`；带着 V1 的数据启动，用的就是那一节里的命令：`import-d1` 做出库文件、`import-files` 放进一个文件、启动后那条核对命令，然后原有的账户登录，全文检索查得到带过来的笔记，新写的笔记也查得到；备选的那条（Node 自带的 SQLite 直接执行）也做了一遍并在它上面起了服务。`npm run test:node` 在镜像的构建段里通过；部署用的 env 文件放在 `deploy/` 里构建，镜像里没有它们。
 
 从空库起步另外走了一遍（`m6a-report/emptydb-walk.sh`、`emptydb-walk.txt`）：空的数据目录（故意设成 0755）上第一次启动，10 个迁移文件全部跑过并记进 `d1_migrations`，各表行数为 0，`integrity_check` 是 ok，`/admin/overview` 全是 0；启动后目录 0700，`core.sqlite`、`-wal`、`-shm` 都是 0600；没被邀请的地址申请验证码不生成验证码；加邀请、取验证码、登录之后 `users.total` 是 1；再启动一次不跑迁移。“怎么确认是一个干净的新库”里的命令就是这次用的。
 
