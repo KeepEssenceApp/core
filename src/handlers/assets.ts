@@ -69,11 +69,24 @@ export const completeUpload: Handler = async (cx) => {
   if (bytes.byteLength !== asset.bytes) throw await discard(err("conflict", "收到的大小和申请时说的不一样。", "The size received differs from the size announced."));
   if ((await sha256Hex(bytes)) !== asset.sha256) throw await discard(err("conflict", "收到的内容和申请时给的 SHA-256 不一致。", "The bytes received do not match the SHA-256 announced."));
   if (!headerMatches(bytes, asset.content_type)) throw await discard(err("unsupported_type"));
-  await cx.env.DB.batch([
-    cx.env.DB.prepare("UPDATE assets SET status = 'stored' WHERE id = ? AND user_id = ? AND status = 'pending'").bind(asset.id, user.id),
-    cx.env.DB.prepare("UPDATE users SET storage_bytes = storage_bytes + ? WHERE id = ?").bind(asset.bytes, user.id),
+  // The row was read before the file was fetched and hashed, and it may have changed since: completed by another
+  // request, removed, or announced again as something else. Both statements look at it as it is now, in one batch:
+  // the bytes are those of a row that is still pending and still what was checked above, and nothing when there is
+  // no such row (the second statement then marks nothing either). So of two completes of one file only the one that
+  // turns the row to "stored" counts it, and a row that is gone is not counted at all.
+  const checked = "id = ? AND user_id = ? AND status = 'pending' AND bytes = ? AND content_type = ?";
+  const row = [asset.id, user.id, asset.bytes, asset.content_type];
+  const [, marked] = await cx.env.DB.batch([
+    cx.env.DB.prepare(`UPDATE users SET storage_bytes = storage_bytes + COALESCE((SELECT bytes FROM assets WHERE ${checked}), 0) WHERE id = ?`).bind(...row, user.id),
+    cx.env.DB.prepare(`UPDATE assets SET status = 'stored' WHERE ${checked}`).bind(...row),
   ]);
-  return NO_CONTENT;
+  if (marked.meta.changes) return NO_CONTENT;
+  // Nothing was marked, so nothing was counted. The answer follows what the row is now.
+  const current = await cx.env.DB.prepare("SELECT status FROM assets WHERE id = ? AND user_id = ?").bind(asset.id, user.id).first<Pick<AssetRow, "status">>();
+  if (!current) throw err("not_found");
+  if (current.status === "stored") return NO_CONTENT;
+  if (current.status === "over_quota") throw err("conflict", "超出存储配额，这个文件没有上传。", "Storage quota exceeded; this file was not uploaded.");
+  throw err("conflict", "这个文件在核对期间被重新申请了上传，请再完成一次。", "This file was announced again while it was being checked; complete it again.");
 };
 
 export const getAsset: Handler = async (cx) => {
