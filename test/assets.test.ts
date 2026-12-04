@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { advance, HOUR, MINUTE } from "../src/clock";
 import { runHourly } from "../src/cron";
+import { deleteIfUnreferenced } from "../src/services/assets";
+import type { Env } from "../src/env";
 import { call, connectDevice, db, idem, makeEnv, signIn } from "./helpers";
 
 const PNG = (extra: number[] = [1, 2, 3]) => new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, ...extra]);
@@ -248,5 +250,108 @@ describe("K7 attachments: the storage quota sentence follows the kind of the ite
     const skipped = await saveAs(env, short.token, "en", { kind: "file", asset_id: up.json.asset_id });
     expect(skipped.json).toMatchObject({ message_key: "saved_file_skipped_quota", image_stored: false });
     expect((await db(env, "SELECT storage_bytes FROM users WHERE id = ?", short.userId))[0].storage_bytes).toBe(QUOTA - bytes.byteLength + 1);
+  });
+});
+
+describe("K7 attachments: a removal and another request at the same time", () => {
+  // What another request does while a removal is under way. `afterRead` runs once, when the removal has read the
+  // row and is about to make its first change (a batch, or a file taken away); `afterBatch` runs once, when its
+  // first batch is committed.
+  function meanwhile(env: Env, at: { afterRead?: () => Promise<unknown>; afterBatch?: () => Promise<unknown> }): Env {
+    const once = async (when: "afterRead" | "afterBatch") => {
+      const step = at[when];
+      at[when] = undefined;
+      if (step) await step();
+    };
+    return {
+      ...env,
+      FILES: {
+        get: (key: string) => env.FILES.get(key),
+        put: (key: string, value: any, options?: any) => env.FILES.put(key, value, options),
+        delete: async (key: string) => {
+          await once("afterRead");
+          return env.FILES.delete(key);
+        },
+      },
+      DB: {
+        prepare: (sql: string) => env.DB.prepare(sql),
+        batch: async (statements: any[]) => {
+          await once("afterRead");
+          const results = await env.DB.batch(statements);
+          await once("afterBatch");
+          return results;
+        },
+      },
+    } as unknown as Env;
+  }
+
+  it("K7 attachments: a file removed twice at the same time leaves the quota once", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const gone = PNG([1, 2, 3]);
+    const kept = PNG([4, 5, 6, 7, 8, 9]);
+    const first = await upload(env, ann.token, gone);
+    await upload(env, ann.token, kept);
+    expect((await db(env, "SELECT storage_bytes FROM users WHERE id = ?", ann.userId))[0].storage_bytes).toBe(gone.byteLength + kept.byteLength);
+    // Two removals of one file that nothing refers to (the hourly job and the deletion of its last item, say): the
+    // second has read the row when the first removes it.
+    await deleteIfUnreferenced(meanwhile(env, { afterRead: () => deleteIfUnreferenced(env, ann.userId, first.id) }), ann.userId, first.id);
+    expect(await db(env, "SELECT id FROM assets WHERE id = ?", first.id)).toEqual([]);
+    expect(await env.FILES.get(`u/${ann.userId}/${await sha(gone)}`)).toBeNull();
+    expect((await db(env, "SELECT storage_bytes FROM users WHERE id = ?", ann.userId))[0].storage_bytes).toBe(kept.byteLength);
+    // And side by side, without a fixed order.
+    const again = await upload(env, ann.token, gone);
+    await Promise.all([deleteIfUnreferenced(env, ann.userId, again.id), deleteIfUnreferenced(env, ann.userId, again.id)]);
+    expect((await db(env, "SELECT storage_bytes FROM users WHERE id = ?", ann.userId))[0].storage_bytes).toBe(kept.byteLength);
+  });
+
+  it("K7 attachments: a file an item takes up while it is being removed stays, with its row and its bytes", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const bytes = PNG();
+    const file = await upload(env, ann.token, bytes);
+    let saved: any;
+    // The removal has read `refs = 0`; before it changes anything an item is saved with the file.
+    const racing = meanwhile(env, {
+      afterRead: async () => {
+        saved = await call(env, "POST", "/v1/items", { token: ann.token, body: { kind: "image", asset_id: file.id }, idem: idem() });
+      },
+    });
+    await deleteIfUnreferenced(racing, ann.userId, file.id);
+    expect(saved.json.image_stored).toBe(true);
+    expect(await db(env, "SELECT refs, status FROM assets WHERE id = ?", file.id)).toEqual([{ refs: 1, status: "stored" }]);
+    const stored = await env.FILES.get(`u/${ann.userId}/${await sha(bytes)}`);
+    expect(stored).not.toBeNull();
+    expect(new Uint8Array(await stored!.arrayBuffer())).toEqual(bytes);
+    expect((await db(env, "SELECT storage_bytes FROM users WHERE id = ?", ann.userId))[0].storage_bytes).toBe(bytes.byteLength);
+    const dl = await call(env, "GET", `/v1/assets/${file.id}`, { token: ann.token });
+    expect((await call(env, "GET", dl.json.download_url)).status).toBe(200);
+    // The hourly job a day later does not take it either, and takes it once the item is gone.
+    advance(25 * HOUR);
+    await runHourly(env);
+    expect(await env.FILES.get(`u/${ann.userId}/${await sha(bytes)}`)).not.toBeNull();
+    await call(env, "DELETE", `/v1/items/${saved.json.item_id}`, { token: ann.token });
+    expect(await env.FILES.get(`u/${ann.userId}/${await sha(bytes)}`)).toBeNull();
+    expect((await db(env, "SELECT storage_bytes FROM users WHERE id = ?", ann.userId))[0].storage_bytes).toBe(0);
+  });
+
+  it("K7 attachments: the same file uploaded again between the row going and the object going keeps its object", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const bytes = PNG();
+    const file = await upload(env, ann.token, bytes);
+    let again: { id: string; done: any } | undefined;
+    // The row is gone and committed, the object not yet: the same bytes come in again, under the same key.
+    const racing = meanwhile(env, {
+      afterBatch: async () => {
+        again = await upload(env, ann.token, bytes);
+      },
+    });
+    await deleteIfUnreferenced(racing, ann.userId, file.id);
+    expect(again!.done.status).toBe(204);
+    expect(again!.id).not.toBe(file.id);
+    expect(await db(env, "SELECT id, status FROM assets WHERE user_id = ?", ann.userId)).toEqual([{ id: again!.id, status: "stored" }]);
+    expect(await env.FILES.get(`u/${ann.userId}/${await sha(bytes)}`)).not.toBeNull();
+    expect((await db(env, "SELECT storage_bytes FROM users WHERE id = ?", ann.userId))[0].storage_bytes).toBe(bytes.byteLength);
   });
 });
