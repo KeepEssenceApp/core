@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmdirSync, rmSync, 
 import fsPromises from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { FileStore } from "../src/files";
 import { LocalFiles } from "../src/node/files";
@@ -186,6 +186,36 @@ describe("local file driver: write and read", () => {
   });
 });
 
+// A known difference from R2, kept: the file is opened at the first read, not by get(), so that an object nobody
+// reads holds no file open. An object deleted after get() and before its first read is therefore gone for that
+// reader too, where R2 would still give the whole of it. Once the first read has opened the file, a delete no
+// longer touches what that reader gets.
+describe("local file driver: an object deleted after get()", () => {
+  const big = new Uint8Array(200_000).map((_, i) => i % 251); // more than one 64 KB chunk
+
+  it("a body that has begun to be read is read to its end, with the bytes that were written", async () => {
+    await files.put("u/usr_A/big", new Blob([big]).stream() as ReadableStream<Uint8Array>, OPTIONS);
+    const reader = (await files.get("u/usr_A/big"))!.body.getReader();
+    const first = await reader.read();
+    expect(first.done).toBe(false);
+    expect(first.value!.byteLength).toBeLessThan(big.byteLength);
+    await files.delete("u/usr_A/big");
+    expect(await files.get("u/usr_A/big")).toBeNull();
+    expect(tree(root)).toEqual([".tmp/"]);
+    const chunks = [first.value!];
+    for (let r = await reader.read(); !r.done; r = await reader.read()) chunks.push(r.value);
+    expect(Buffer.concat(chunks).equals(Buffer.from(big))).toBe(true);
+  });
+
+  it("one not yet read fails with ENOENT, by body and by arrayBuffer(), and does not hang", async () => {
+    await files.put("u/usr_A/big", new Blob([big]).stream() as ReadableStream<Uint8Array>, OPTIONS);
+    const object = (await files.get("u/usr_A/big"))!;
+    await files.delete("u/usr_A/big");
+    await expect(object.body.getReader().read()).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(object.arrayBuffer()).rejects.toMatchObject({ code: "ENOENT" });
+  });
+});
+
 describe("local file driver: keys", () => {
   const BAD = ["../x", "/x", "u//x", "u/./x", "u/../x", "a.b", "", "u\\x", "u/\0x", "u/x\0", "u/x/", ".", "..", ".tmp/x", "u/x y", "u/é", "a/".repeat(256) + "a"];
 
@@ -336,5 +366,21 @@ describe("local file driver: temporary files", () => {
     const again = new LocalFiles(root);
     expect(text(await (await again.get("u/usr_A/1"))!.arrayBuffer())).toBe("kept");
     expect(existsSync(join(root, ".tmp"))).toBe(true);
+  });
+});
+
+// test/file-store.d.ts lets the tests call `FILES.put(key, "x")`. What keeps that form out of the application is
+// the separate type check of src/ by tsconfig.src.json; without it the declaration would widen the interface for
+// src/ as well, unnoticed. This check lives here and not in shared-code.test.ts because that file is deleted with
+// tsconfig.src.json. When test/file-store.d.ts is deleted, delete this check with it.
+describe("the string form of put, declared for the tests alone", () => {
+  it("test/file-store.d.ts is not kept once tsconfig.src.json is gone", () => {
+    const there = (path: string) => existsSync(resolve(import.meta.dirname, "..", path));
+    expect(there("test/file-store.d.ts") && !there("tsconfig.src.json")).toBe(false);
+    // And while it is there, it still checks src/ on its own, with the tests left out.
+    if (there("tsconfig.src.json")) {
+      const config = readFileSync(resolve(import.meta.dirname, "../tsconfig.src.json"), "utf8");
+      expect(config).toMatch(/"include":\s*\["src"\]/);
+    }
   });
 });
