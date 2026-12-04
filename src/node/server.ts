@@ -5,7 +5,8 @@
 //   PORT            default 8801
 //   HOST            default 127.0.0.1: only this machine can connect. Listening on any other address has to be
 //                   asked for here.
-//   DATA_DIR        default ./data; holds core.sqlite and files/ unless DB_PATH or FILES_DIR say otherwise
+//   DATA_DIR        default ./data; holds core.sqlite and files/ unless DB_PATH or FILES_DIR say otherwise. Made 0700
+//                   at every start, and the database file 0600 (data-dir.ts).
 //   MIGRATIONS_DIR  default ./migrations; applied at start
 //   CRON            "0" turns the scheduled work off (default: on)
 //   WEB_DIR         the built web app (the `dist` of the web repository). Set: every request that is not the core's
@@ -16,13 +17,13 @@
 //                   Otherwise it is always the peer: a client could name any address and slip past the rate limits.
 //                   See request.ts.
 import "./globals";
-import { mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { serve, type HttpBindings } from "@hono/node-server";
 import { runHourly, runMinute } from "../cron";
 import type { Env } from "../env";
 import { handle } from "../index";
 import { NodeD1Database } from "./d1";
+import { closeToOthers } from "./data-dir";
 import { openFiles } from "./files";
 import { applyMigrations, readMigrations } from "./migrate";
 import { incoming } from "./request";
@@ -43,8 +44,10 @@ const SETTINGS = [
 ] as const satisfies readonly (keyof Env)[];
 
 const dataDir = resolve(process.env.DATA_DIR || "data");
-mkdirSync(dataDir, { recursive: true });
-const db = new NodeD1Database(process.env.DB_PATH || join(dataDir, "core.sqlite"));
+const database = process.env.DB_PATH || join(dataDir, "core.sqlite");
+// 0700 and 0600, whatever the umask: the database is every user's content.
+closeToOthers(dataDir, database);
+const db = new NodeD1Database(database);
 const applied = applyMigrations(db, readMigrations(resolve(process.env.MIGRATIONS_DIR || "migrations")));
 if (applied.length > 0) console.log(`migrations applied: ${applied.join(", ")}`);
 
