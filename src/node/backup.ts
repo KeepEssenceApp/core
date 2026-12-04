@@ -21,6 +21,7 @@ import { chmod, copyFile, mkdir, mkdtemp, open, readdir, readFile, rename, rm, s
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { databaseInUse, inspectDatabase, settleDatabase, snapshotDatabase } from "./d1";
 import { RESTORE_STAGE, restoreStages } from "./data-dir";
+import { realPathOf } from "./real-path";
 
 const DATABASE = "core.sqlite";
 const FILES = "files";
@@ -64,9 +65,12 @@ function missing(e: unknown): boolean {
   return (e as NodeJS.ErrnoException).code === "ENOENT";
 }
 
-/** Whether `path` is `dir` or somewhere under it. */
+/**
+ * Whether `path` is `dir` or somewhere under it, by where the two really are: a path through a symbolic link, or
+ * one that is not there yet, is still recognised.
+ */
 function inside(path: string, dir: string): boolean {
-  const rel = relative(dir, path);
+  const rel = relative(realPathOf(dir), realPathOf(path));
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
