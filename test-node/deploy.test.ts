@@ -316,7 +316,7 @@ function stage(): Stage {
   };
 }
 
-const BUILD = { "index.html": "<!doctype html>", "assets/index-abc.js": "1", "version.json": '{"name":"keepessence-web","version":"1.2.3","commit":"abc"}' };
+const BUILD = { "index.html": "<!doctype html>", "assets/index-abc.js": "1", "version.json": `{"name":"keepessence-web","version":"1.2.3","commit":"${"c0ffee".repeat(7).slice(0, 40)}"}` };
 
 describe("deploy/upgrade.sh --web", () => {
   it("writes the web directory where it writes the tag, after the new one serves, and the one before beside it", () => {
@@ -369,6 +369,22 @@ describe("deploy/web.sh", () => {
     expect(commands).toContain("Once: sudo install -d");
   });
 
+  it("neither script calls git or rsync, and the README says how its git steps run on a host that has no git", () => {
+    for (const script of [webScript, upgrade]) {
+      const commands = script.split("\n").filter((line) => !line.trim().startsWith("#")).join("\n");
+      expect(commands).not.toMatch(/(^|[;&|(]|\$\()\s*(git|rsync)\s/m);
+    }
+    const readme = readFileSync("deploy/README.md", "utf8");
+    // One definition; every `git …` line after it is the same text with and without git on the host.
+    expect(readme).toContain('git() { docker run --rm --user "$(stat -c %u:%g .)" -e HOME=/tmp -v "$PWD":"$PWD" -w "$PWD" alpine/git:v2.54.1 "$@"; }');
+    // No step clones into a path given to git: the function sees the current directory only.
+    expect(readme).not.toMatch(/git clone \S+ \//);
+    // rsync is named only to say that it is not used, and what not to do with it.
+    const rsync = readme.split("\n").filter((line) => line.includes("rsync"));
+    expect(rsync.length).toBeGreaterThan(0);
+    for (const line of rsync) expect(line).toMatch(/用不到|不用 git、rsync|需要 rsync|不要往正在用的目录里换文件/);
+  });
+
   it("works inside web-releases only in a container: as the owner of the directory, no network, nothing else writable", () => {
     const run = /\nin_releases\(\) \{\n([\s\S]*?)\n\}\n/.exec(webScript)![1]!;
     for (const part of ["--rm", "--network none", "--read-only", "--cap-drop ALL", '--user "$uid:$gid"', '"type=bind,source=$releases,target=/releases"']) expect(run).toContain(part);
@@ -387,7 +403,7 @@ describe("deploy/web.sh", () => {
     const r = s.run("web.sh", ["fetch", "v1.2.3", `sha256:${sha.toUpperCase()}`]);
     expect([r.status, r.err]).toEqual([0, ""]);
     expect(r.out).toContain(`sha256 matches: ${sha}`);
-    expect(r.out).toContain("3 files, version 1.2.3");
+    expect(r.out).toContain(`3 files, version 1.2.3, commit ${"c0ffee".repeat(7).slice(0, 40)}`);
     expect(r.out).toContain(`ready: ${s.root}/web-releases/v1.2.3`);
     const install = s.calls().filter((c) => c.includes("cp -R /build"));
     expect(install).toHaveLength(1);
@@ -413,6 +429,11 @@ describe("deploy/web.sh", () => {
     refusedFor("v1.2.3", noVersion, /no version\.json/);
     refusedFor("v1.2.4", BUILD, /version\.json says version "1\.2\.3", the tag is v1\.2\.4/);
     refusedFor("v1.2.3", { ...BUILD, "version.json": "{}" }, /version\.json says version ""/);
+    // What the web repository's release writes, and nothing that only resembles it (web#100): the name and a commit's full id.
+    refusedFor("v1.2.3", { ...BUILD, "version.json": '{"name":"something-else","version":"1.2.3","commit":"' + "a".repeat(40) + '"}' }, /version\.json says name "something-else", not "keepessence-web"/);
+    refusedFor("v1.2.3", { ...BUILD, "version.json": '{"version":"1.2.3"}' }, /version\.json says name ""/);
+    refusedFor("v1.2.3", { ...BUILD, "version.json": '{"name":"keepessence-web","version":"1.2.3","commit":"abc1234"}' }, /version\.json says commit "abc1234", which is not a commit's full id/);
+    refusedFor("v1.2.3", { ...BUILD, "version.json": '{"name":"keepessence-web","version":"1.2.3"}' }, /version\.json says commit ""/);
 
     s.release("v1.2.3", BUILD);
     const other = s.run("web.sh", ["fetch", "v1.2.3", "0".repeat(64)]);

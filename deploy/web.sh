@@ -23,12 +23,17 @@
 #
 # fetch, in order; the first thing that is not as it should be ends it, and nothing is left behind:
 #   1. downloads keepessence-web-TAG.tar.gz, an asset of the release TAG of KeepEssenceApp/web, with no credential
-#      (the repository is public), over https only
+#      (the repository is public), over https only. The package is the contents of the build with no folder
+#      around them (the web repository's dev/release-tarball.mjs writes it)
 #   2. its SHA-256 must be SHA256: the one from whoever decided that this version goes out
-#      (gh release view TAG -R KeepEssenceApp/web --json assets -q '.assets[] | "\(.name)  \(.digest)"')
+#      (gh release view TAG -R KeepEssenceApp/web --json assets -q '.assets[] | "\(.name)  \(.digest)"'; the
+#      release's other asset, keepessence-web-TAG.tar.gz.sha256, is one line of sha256sum with the same number.
+#      This script does not download that file: it comes from where the package comes from, so it could not
+#      say more than the package itself)
 #   3. unpacked in a temporary directory, it must have index.html at the top; none of _headers, _redirects,
 #      .assetsignore, _worker.js there (the application refuses to start on those); nothing but files and
-#      folders (no symbolic link); and a version.json whose version is TAG without the v
+#      folders (no symbolic link); and a version.json that says name keepessence-web, version TAG without the
+#      v, and a commit's full id: {"name":"keepessence-web","version":"1.12.15","commit":"<40 hex digits>"}
 #   4. copied to web-releases/TAG as KE_UID:KE_GID, readable by that user alone and writable by nobody, under
 #      another name first: the directory is whole when it has its name
 #
@@ -98,8 +103,10 @@ releases_ready() {
     || die "$releases is not there, or not a directory that $uid:$gid can write. Once: sudo install -d -o $uid -g $gid -m 700 $releases"
 }
 
-# `version` of a version.json, as far as a line of text shows it. Empty: no such file, or it does not say.
-version_in() { [ -f "$1" ] && sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$1" | head -n 1 || true; }
+# What a version.json says for one of its names ($2: name, version, commit), as far as a line of text shows
+# it. Empty: no such file, or it does not say.
+said_in() { [ -f "$1" ] && sed -n 's/.*"'"$2"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$1" | head -n 1 || true; }
+version_in() { said_in "$1" version; }
 
 # Is this directory a build that the application will start on, and the build of this tag?
 check_build() {
@@ -113,6 +120,10 @@ check_build() {
   [ -f "$dir/version.json" ] || die "the build has no version.json: it does not say which version it is"
   says=$(version_in "$dir/version.json")
   [ "$says" = "${tag#v}" ] || die "version.json says version \"$says\", the tag is $tag: this is not the build of that tag"
+  says=$(said_in "$dir/version.json" name)
+  [ "$says" = keepessence-web ] || die "version.json says name \"$says\", not \"keepessence-web\": this is not a package of the web repository's release"
+  says=$(said_in "$dir/version.json" commit)
+  [[ "$says" =~ ^[0-9a-f]{40}$ ]] || die "version.json says commit \"$says\", which is not a commit's full id: this is not a package of the web repository's release"
 }
 
 fetch() {
@@ -140,7 +151,7 @@ fetch() {
   mkdir "$work/build"
   tar -xzf "$work/web.tar.gz" -C "$work/build" --no-same-owner --no-same-permissions || die "the file is not a tar.gz that unpacks"
   check_build "$work/build" "$tag"
-  say "the build is in order: $(find "$work/build" -type f | wc -l) files, version $(version_in "$work/build/version.json")"
+  say "the build is in order: $(find "$work/build" -type f | wc -l) files, version $(version_in "$work/build/version.json"), commit $(said_in "$work/build/version.json" commit)"
 
   releases_ready
   # The container reads the build as another user.
