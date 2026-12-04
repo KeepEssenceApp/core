@@ -11,7 +11,8 @@
 //   - foreign keys are on, double-quoted string literals are accepted.
 // Not reproduced: `meta.rows_read`, `meta.rows_written` and `meta.size_after` (SQLite does not report them through
 // this driver).
-import { DatabaseSync, type StatementSync, type SQLInputValue } from "node:sqlite";
+import { pathToFileURL } from "node:url";
+import { backup, DatabaseSync, type StatementSync, type SQLInputValue } from "node:sqlite";
 
 type Row = Record<string, unknown>;
 
@@ -316,4 +317,79 @@ export class NodeD1Statement {
 
 export function openDatabase(path: string): D1Database {
   return new NodeD1Database(path) as unknown as D1Database;
+}
+
+// What a backup and a restore need of SQLite (src/node/backup.ts). They are here because this file is the only one
+// that touches the driver.
+
+/**
+ * Copies the database at `source`, which a running service may be writing to, into a new file at `target`.
+ *
+ * This is SQLite's online backup, taken in one step (`rate: -1`). The copy is the database as of one read
+ * transaction: every commit before it, none after, never half of one. The source is in WAL mode, so the service keeps
+ * writing while the copy is made. Why not the other ways:
+ *   - copying core.sqlite and its -wal with `cp` can catch the two at different moments;
+ *   - the same backup in batches (the driver's default, 100 pages at a time) starts over each time another connection
+ *     commits, and under steady writes never ends (measured: not done after 10 s, against 0.2 s in one step);
+ *   - `VACUUM INTO` gives the same snapshot but rebuilds the tables, which may renumber the rowid of a table without
+ *     an INTEGER PRIMARY KEY, and the code orders `feedback` and `invites` by rowid.
+ */
+export async function snapshotDatabase(source: string, target: string): Promise<void> {
+  const db = new DatabaseSync(source, { readOnly: true });
+  // Node 26.7 settles the promise of backup() without running what waits on it: the `await` below goes on only when
+  // the event loop next runs some JavaScript, and in a process with nothing else to do that is never (measured, with
+  // and without a writer; test-node/backup.test.ts has the case). This timer is that JavaScript.
+  const wake = setInterval(() => {}, 10);
+  try {
+    db.exec("PRAGMA busy_timeout = 5000");
+    await backup(db, target, { rate: -1 });
+  } finally {
+    clearInterval(wake);
+    db.close();
+  }
+}
+
+export interface DatabaseSummary {
+  /** "ok", or what `PRAGMA integrity_check` said instead (its first lines). */
+  integrity: string;
+  /** Rows of each table, by name. SQLite's own tables (sqlite_*) are left out. */
+  tables: Record<string, number>;
+}
+
+/**
+ * The integrity check and the row counts of a database file nobody is writing to (a backup, or a copy of one).
+ * Opened as immutable: nothing is written beside it, not even the -wal and -shm of a WAL database.
+ */
+export function inspectDatabase(path: string): DatabaseSummary {
+  const url = pathToFileURL(path);
+  url.searchParams.set("immutable", "1");
+  const db = new DatabaseSync(url, { readOnly: true });
+  try {
+    const lines = db.prepare("PRAGMA integrity_check(20)").all().map((row) => String(Object.values(row)[0]));
+    const names = db
+      .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name")
+      .all()
+      .map((row) => String(row.name));
+    const tables: Record<string, number> = {};
+    for (const name of names) {
+      tables[name] = Number(db.prepare(`SELECT count(*) AS n FROM "${name.replace(/"/g, '""')}"`).get()?.n);
+    }
+    return { integrity: lines.join("\n"), tables };
+  } finally {
+    db.close();
+  }
+}
+
+/** Whether another connection, a running service, has the database at `path` open. */
+export function databaseInUse(path: string): boolean {
+  const db = new DatabaseSync(path);
+  try {
+    db.exec("PRAGMA busy_timeout = 0; PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; ROLLBACK");
+    return false;
+  } catch (e) {
+    // SQLITE_BUSY. Anything else (not a database, damaged) is a file no service can be serving from.
+    return (((e as { errcode?: number }).errcode ?? 0) & 0xff) === 5;
+  } finally {
+    db.close();
+  }
 }

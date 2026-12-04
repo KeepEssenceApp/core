@@ -1,9 +1,10 @@
-// Bundles the Node entry point into dist/server.mjs. Packages stay external (they are loaded from node_modules).
+// Bundles the Node entry points into dist/: the server, and the backup and restore commands. Packages stay external (they are loaded from node_modules).
 import { build } from "esbuild";
 
 await build({
-  entryPoints: ["src/node/server.ts"],
-  outfile: "dist/server.mjs",
+  entryPoints: { server: "src/node/server.ts", backup: "src/node/backup-cli.ts", restore: "src/node/restore-cli.ts" },
+  outdir: "dist",
+  outExtension: { ".js": ".mjs" },
   bundle: true,
   platform: "node",
   format: "esm",
