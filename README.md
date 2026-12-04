@@ -122,7 +122,7 @@ npm run build:node                          # 打包成 dist/server.mjs
 ALLOW_HTTP=1 SIGNING_KEY=... ADMIN_SECRET=... npm run start:node   # http://127.0.0.1:8801，数据在 ./data
 ```
 
-- **Node 版本固定在 26 的长期支持线。** 数据库驱动是 Node 自带的 `node:sqlite`，它绑定数字的方式和 D1 一样，换别的大版本前要先重跑 `test-node/` 里对照 D1 的那些测试。
+- **Node 版本固定在 26 的长期支持线。** 部署用的镜像固定在 26.14.0（`deploy/Dockerfile`）；开发机是 26.7.0，CI 用 26 的最新版，代码要在这几个版本上都过。数据库驱动是 Node 自带的 `node:sqlite`，它绑定数字的方式和 D1 一样，换别的大版本前要先重跑 `test-node/` 里对照 D1 的那些测试。
 - 数据库只经过 `src/node/d1.ts` 访问，HTMLRewriter 只在 `src/node/globals.ts` 里引用 `html-rewriter-wasm`；别处不直接引用这两个包。
 - 配置从环境变量读，名字和 `wrangler.toml` 里的 `[vars]`、密钥相同；另外有 `PORT`、`HOST`、`DATA_DIR`、`DB_PATH`、`FILES_DIR`、`MIGRATIONS_DIR`、`WEB_DIR`、`CRON`、`TRUSTED_PROXY`，说明在 `src/node/server.ts` 开头。
 - **只监听本机。** `HOST` 缺省是 `127.0.0.1`，要对外监听必须显式设置。
@@ -279,6 +279,10 @@ DATA_DIR=/path/to/new-data ... node dist/server.mjs        # 其余环境变量�
 - **目标目录里已经有东西时拒绝**，什么都不改。确实要覆盖，加 `--force`：换掉其中的 `core.sqlite`（连同它的 `-wal`、`-shm`）和 `files/`，别的东西不动。覆盖前**先停掉用这个目录的服务**；库还被别的进程开着时，带 `--force` 也拒绝。
 - 签名密钥（`SIGNING_KEY`）等配置不在备份里。恢复后沿用原来的密钥，原有的登录继续有效；换了密钥就要重新登录。
 - 备份目录本身不会被恢复改动，可以反复用。
+
+### 部署
+
+用 Docker Compose：一个镜像，在服务器上从这个仓库的某个提交构建，不在宿主机上装 Node。`Dockerfile`、`docker-compose.yml`、设置文件的样例（密钥没有值），以及第一次部署、从空库起步、带着 V1 的数据启动、测试地址、升级、回退、备份、恢复、迁移、打开隧道的步骤都在 [`deploy/`](deploy/README.md)。
 
 ## 测试
 

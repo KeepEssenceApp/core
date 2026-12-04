@@ -4,10 +4,10 @@
 
 | 文件 | 是什么 |
 |---|---|
-| `Dockerfile` | 镜像：Node 26.7.0（`node:26.7.0-bookworm-slim`，有 linux/arm64 和 linux/amd64），三段构建，运行段只有打包结果（服务和迁移、备份、恢复这几条命令）、运行时的四个包和迁移文件 |
+| `Dockerfile` | 镜像：Node 26.14.0（`node:26.14.0-bookworm-slim`，有 linux/arm64 和 linux/amd64），三段构建，运行段只有打包结果（服务和迁移、备份、恢复这几条命令）、运行时的四个包和迁移文件 |
 | `docker-compose.yml` | `app`（V2）和 `cloudflared`（隧道，在 `tunnel` 这个 profile 里，平时不启动）。`valkey` 到 M3 再加 |
 | `compose.env.example` | 复制成 `deploy/.env`：compose 自己读的设置（镜像标签、uid、宿主机目录、上限），没有密钥 |
-| `app.env.example` | 复制成 `deploy/app.env`：应用的全部设置和密钥 |
+| `app.env.example` | 复制成 `deploy/app.env`：应用的全部设置和密钥。密钥没有值；V1 的 20 个普通设置带着 `wrangler.toml` 现在的值 |
 | `cloudflared.env.example` | 复制成 `deploy/cloudflared.env`：隧道令牌 |
 
 三个真正的 env 文件都不进仓库（`.gitignore` 里的 `.env*` 和 `deploy/*.env`）。
@@ -67,13 +67,111 @@ $C ps                                                     # STATUS 里要看到 
 $C logs app                                               # 头几行：跑了哪些迁移、读了多少个网页文件、监听地址
 ```
 
+第 5 步之前先定数据目录里有什么：空的，见“从空库起步”；要带着 V1 的数据，先按“带着 V1 的数据启动”把库放进去。
+
+启动后日志开头应当有这几行（按顺序）：
+
+```
+migrations applied: 0001_init.sql, …                        只在这次启动跑了新迁移时才有
+web app: N files, N bytes, read from /web
+keepessence core listening on http://0.0.0.0:8801 (data in /data)
+```
+
+（`0.0.0.0` 是容器自己的地址；宿主机上只发布在 `127.0.0.1`，用 `ss -ltn | grep 8801` 核对。）
+
 `app.env` 里要注意的：
 
-- **总开关 `OUTBOUND=off`**：对着真实数据的副本、又不是正式服务的每一次启动都要设。设了以后进程不向外发任何东西（模型、邮件、推送、读网页、反馈转发等）。正式切换时去掉这一行，`$C up -d`。
-- 测试阶段从宿主机的 `127.0.0.1:8801` 访问：设 `ALLOW_HTTP=1`（只对 `localhost`、`127.0.0.1`、`[::1]` 这几个主机名放行明文）。用别的主机名访问（比如内网的测试地址前面有一层自己的代理）：设 `TRUSTED_PROXY=1`，由那层代理带上 `x-forwarded-proto: https`。
-- 正式服务：`TRUSTED_PROXY=1`，不设 `ALLOW_HTTP`。
-- V1 的非密钥设置在仓库的 `wrangler.toml` 的 `[vars]` 里。在 Node 上它们只从 `app.env` 来，没写的用代码里的缺省值，不一定等于 V1 的值：要和 V1 一样，把 `[vars]` 里 V1 设了的每一行都抄过来。
+- **V1 的 20 个普通设置要整段留着，不能靠代码里的缺省。** 在 Node 上设置只从 `app.env` 来，不读 `wrangler.toml`；没写的用代码里的缺省值，而缺省值不都等于 V1 的值。样例里已经把 `wrangler.toml` 的 `[vars]` 20 项全列了，值是那个文件现在的写法；**以线上实际生效的值为准，部署时由管服务器的一方填入。** 特别是这三项，不写的话内置助手每分钟照顾的账户数和条数、调模型的次数都会和 V1 不一样：
+
+  | 变量 | 不写时（代码里的缺省） | V1 的配置 |
+  |---|---|---|
+  | `ANALYSIS_BATCH` | 2 | 3 |
+  | `ANALYSIS_USERS_PER_RUN` | 2 | 1 |
+  | `TRIAGE_USERS_PER_RUN` | 3 | 2 |
+
+  另外三项不写也和 V1 不一样：`LLM_BASE_URL`（缺省是模型厂商自己的接口，V1 走的是网关）、`EMAIL_FROM`（没有缺省，不写就不发登录邮件）、`APP_ORIGIN`（没有缺省）。其余 14 项现在的缺省和配置相同，也照样留着。
+- **`TRUSTED_PROXY` 和 `ALLOW_HTTP`。** 隧道后面（正式服务）和任何别的代理后面（测试地址）：`TRUSTED_PROXY=1`，`ALLOW_HTTP=0`。应用只接受 HTTPS；隧道到本机这一段是明文，`TRUSTED_PROXY=1` 让应用信代理带来的 `x-forwarded-proto`（外面是不是 HTTPS）和 `cf-connecting-ip`（调用方的地址）。`ALLOW_HTTP=1` 是另一回事：前面完全没有代理、从宿主机的 `127.0.0.1:8801` 直接用明文访问时用，只对 `localhost`、`127.0.0.1`、`[::1]` 这几个主机名放行，正式服务上永远不设 1。两个都没设时所有请求都被重定向到 https，容器显示 unhealthy。
+- **这一版没有对外调用的总开关**（没有 `OUTBOUND` 这个设置，写了也不起作用）。哪个出口的密钥填了，哪个出口就真的往外发：模型（`LLM_API_KEY`）、登录邮件（`RESEND_API_KEY` 加 `EMAIL_FROM`）、推送（`VAPID_PUBLIC_KEY`、`VAPID_PRIVATE_KEY`）、反馈转发（`FEEDBACK_GITHUB_TOKEN` 加 `FEEDBACK_GITHUB_REPO`）。测试阶段不想发的，先不填那个密钥；没配发信时登录验证码照常生成，用 `POST /admin/login-codes` 取。读网页没有密钥可以不填：存入链接就会去读，直接读，也经库里 `core_state` 的 `fetch.settings` 配的取页服务读（带着 V1 的数据启动时这份设置跟着库过来）。
+- **正式服务的 `SIGNING_KEY` 和推送那一对**：拿得到 V1 在用的值就沿用。换了 `SIGNING_KEY`，之前发出去的上传、下载地址失效；换了推送那一对，浏览器已有的推送订阅失效，旧设备收不到通知。
+- **`ADMIN_SECRET`** 要和管理后台那边配的一致；没设时 `/admin/*` 全是 404。
 - compose 读 env 文件时，`NAME=`（等号后面是空的）是把它设成空串，不等于没设。可选的变量没有值就保持注释。
+
+## 从空库起步
+
+`KE_DATA_DIR` 是空目录时就是新库：第一次启动自动建 `core.sqlite` 并跑全部迁移，日志里 `migrations applied:` 一行列出从 `0001_init.sql` 起的每一个文件；`/admin/overview` 里用户、条目的数量都是 0。之后加邀请（`POST /admin/invites`）、取登录验证码（`POST /admin/login-codes`）都用管理接口，见仓库 README 的“管理接口”和 `docs/admin-api.md`。
+
+## 带着 V1 的数据启动
+
+和“从空库起步”并列：第一次 `$C up -d` 之前把 V1 的库放进数据目录，V2 直接在它上面启动。
+
+**放在哪、叫什么、归谁。**
+
+| | |
+|---|---|
+| 库文件 | 宿主机的 `KE_DATA_DIR/core.sqlite`，容器里是 `/data/core.sqlite`。`docker-compose.yml` 把 `DB_PATH` 固定在这里，名字不能换 |
+| 上传的文件 | 宿主机的 `KE_DATA_DIR/files/`，每个对象在它的 key 这个相对路径上（`files/u/{账户 ID}/{sha256}`）。用 `dist/import-files.mjs` 放进去，见下面“数据迁移和文件迁移” |
+| 属主 | `KE_UID:KE_GID`，容器就是以它运行的 |
+| 权限 | `KE_DATA_DIR` 0700，`core.sqlite` 0600（服务启动时不会替你改库文件的权限） |
+| 旁边不能有 | 别的库留下的 `core.sqlite-wal`、`core.sqlite-shm`、`core.sqlite-journal`。放新库之前数据目录里不应当有这几个文件 |
+
+**从导出的 SQL 做出库文件。** 输入是 `wrangler d1 export … --compatibility sqlite3_cli_only` 写出的整库 SQL（等同 `sqlite3 .dump` 的输出）。镜像里**没有** `sqlite3` 命令行，有的是 Node 自带的 SQLite（Node 26.14.0 里是 3.54.1），也就是 V2 运行时用的那一个。用它在一次性的容器里把 SQL 执行成库文件，不用别的镜像，不用联网，写出来的文件直接归 `KE_UID`：
+
+```sh
+$C run --rm --no-deps -v /srv/keepessence/import:/import:ro app node -e '
+const { DatabaseSync } = require("node:sqlite"), fs = require("node:fs");
+const out = "/data/core.sqlite";
+for (const f of [out, out + "-wal", out + "-shm", out + "-journal"]) if (fs.existsSync(f)) throw new Error(f + " is already there");
+const db = new DatabaseSync(out, { defensive: false });
+db.exec(fs.readFileSync("/import/<导出文件>.sql", "utf8"));
+console.log("integrity_check:", db.prepare("PRAGMA integrity_check").all().map((r) => Object.values(r)[0]).join("; "));
+console.log("tables:", db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type = ?").get("table").n);
+console.log("migrations:", db.prepare("SELECT name FROM d1_migrations ORDER BY id").all().map((r) => r.name).join(" "));
+db.close();
+fs.chmodSync(out, 0o600);'
+```
+
+- `integrity_check` 必须是 `ok`；`migrations` 列出线上跑过的迁移（0001–0009 和 0013）。
+- `defensive: false` 是必须的：这种 SQL 在末尾用 `PRAGMA writable_schema=ON` 加 `INSERT INTO sqlite_schema` 建 `notes_fts` 虚拟表，Node 的 SQLite 缺省不许这样写（报 `table sqlite_master may not be modified`）。`sqlite3` 命令行缺省就允许。
+- 导出文件里有全部用户内容、登录验证码和取页服务的凭据：用完删除。
+
+要用 `sqlite3` 命令行本身，版本不要低于 V2 自带的 3.54.1。2026-12-04 量到的：`alpine:3`（3.24）装出来的是 3.53.4，低于它；`alpine:edge` 是 3.54.1。`edge` 会变，先看它打印的版本：
+
+```sh
+docker run --rm -v /srv/keepessence/data:/data -v /srv/keepessence/import:/import:ro alpine:edge sh -c '
+  apk add --no-cache sqlite >/dev/null && sqlite3 --version &&
+  sqlite3 /data/core.sqlite < /import/<导出文件>.sql &&
+  sqlite3 /data/core.sqlite "PRAGMA integrity_check" &&
+  chown <KE_UID>:<KE_GID> /data/core.sqlite && chmod 600 /data/core.sqlite'
+```
+
+（容器里是 root，所以最后要改属主；`apk add` 要联网。）两种做法对同一份 `sqlite3 .dump` 文件做出的库，再 `.dump` 出来逐字节相同。第三种是镜像里的 `dist/import-d1.mjs`（见下面“数据迁移和文件迁移”），它不照搬导出里的表结构，而是用迁移文件重建，并跳过 D1 自己的表。
+
+**V2 启动时对这个库做什么**（`src/node/server.ts`、`d1.ts`、`migrate.ts`、`files.ts`）：
+
+1. 打开库，设 `journal_mode = WAL`、`synchronous = NORMAL`、`busy_timeout = 5000`。`sqlite3` 做出来的库是 `delete` 模式，第一次启动改成 WAL，旁边出现 `core.sqlite-wal` 和 `core.sqlite-shm`，所以数据目录对 `KE_UID` 必须可写。
+2. 迁移：`d1_migrations` 表没有就建；读出里面记的文件名；镜像的 `/app/migrations` 里没记过的文件按名字顺序逐个执行并记进去（按“哪些没跑过”判断，不按最大编号）。有执行的，日志里有 `migrations applied: …` 一行；一个都不用跑就没有这一行。线上是 0001–0009 加 0013，镜像里也是这十个，所以应当没有这一行。**导出里必须带着 `d1_migrations`**：没有的话 V2 把它当空库从 `0001_init.sql` 跑起，撞上已有的表（`table users already exists`），启动失败。
+3. 不做的事：不做完整性检查（上面导入时查）；不重建 `notes_fts`（导出里带着它和它的影子表）；不动 `_cf_METADATA` 这类 D1 自己的表（留在库里，V2 不读）；不改库文件的权限。
+4. 打开文件目录 `/data/files`：没有就建（0700），连同 `.tmp`；目录不属于 `KE_UID` 就启动失败。
+5. 读网页目录，开始监听。之后每分钟和每整点的定时任务照常跑，接着做库里等着的事（待读的链接、待解读的条目、待转发的反馈、到点的通知）；哪个出口的密钥填了就真的往外发，见上面“这一版没有对外调用的总开关”。要先看一眼再放行，可以先带着 `CRON=0` 启动。
+
+## 测试地址
+
+正式切换之前，服务先在内网的测试地址上验证（比如宿主机上的 `tailscale serve` 把一个 HTTPS 主机名转到 `127.0.0.1:8801`）。
+
+- **必须设 `TRUSTED_PROXY=1`，`ALLOW_HTTP` 保持 0。** 那层代理到本机是明文，应用信了它带来的 `x-forwarded-proto: https` 才知道外面是 HTTPS；不设的话每个请求都被 308 跳回它自己的 https 地址。`ALLOW_HTTP=1` 只对 `localhost`、`127.0.0.1`、`[::1]` 这几个主机名起作用，对测试主机名没用。
+- **限流共用一份，这是预期的。** `TRUSTED_PROXY=1` 时调用方的地址取 `cf-connecting-ip`；测试地址前面不是 Cloudflare，没有这个头，于是退回连接的对端地址，所有人都是代理那一个地址，按地址的限流（`PUBLIC_RATE_PER_10_MIN`）大家共用一份额度。只有测试地址这样，正式入口（隧道）带 `cf-connecting-ip`。不要为它放宽对转发头的规则。
+- **和域名有关的变量**：
+
+  | 变量 | 用在哪 | 测试地址上 | 正式切换时 |
+  |---|---|---|---|
+  | `APP_ORIGIN` | 授权页和设备批准页的链接指向的网页地址；允许跨域调用接口的网页来源；推送的发送方标识；没设 `PUBLIC_ORIGIN` 时每日摘要里的链接 | `https://<测试主机名>` | 改回正式地址（`wrangler.toml` 里是 `https://keepessence.app`） |
+  | `PUBLIC_ORIGIN` | 核心描述自己用的地址（`/v1/meta`、每日摘要里的链接）；不设时用请求的地址 | 不设 | 不设（网页和接口同域） |
+  | `ALLOWED_ORIGINS` | 另外允许跨域调用接口的来源 | 不设 | 不设（线上的 20 个普通变量里没有它） |
+  | `TRUSTED_PROXY` | 信不信代理带来的头 | `1` | `1` |
+  | `ALLOW_HTTP` | 本机明文访问 | `0` | `0` |
+
+  `EMAIL_FROM` 里的域名是发信的域名，和服务的地址无关，不用改。
+- **切换时要改的是 `APP_ORIGIN` 这一项**：测试主机名改回正式地址，然后 `$C up -d`（`restart` 不重读 env 文件）。测试阶段 `APP_ORIGIN` 对不上访问用的主机名时，授权和设备批准的链接会指到 `APP_ORIGIN` 写的那个地址上去，切换前那里还是 V1。
 
 ## 网页（`KE_WEB_DIR` 的内容）
 
@@ -82,9 +180,9 @@ $C logs app                                               # 头几行：跑了�
 ```sh
 git clone https://github.com/KeepEssenceApp/web.git /srv/keepessence/web-src
 cd /srv/keepessence/web-src
-git checkout --detach <提交>                 # V1 已冻结，以 web 的 main 当前的提交为准
+git checkout --detach b7b87bf4               # v1.12.14，现在固定在这个提交（仓库 README 的“网页怎么来、怎么更新”）
 docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD":/src -w /src \
-  node:26.7.0-bookworm-slim sh -c "npm ci && npm run build"      # 产物在 ./dist
+  node:26.14.0-bookworm-slim sh -c "npm ci && npm run build"     # 产物在 ./dist
 sudo rsync -a --delete --chown=keepessence:keepessence dist/ /srv/keepessence/web/
 ```
 
@@ -104,6 +202,8 @@ $C ps; $C logs --tail 20 app
 ```
 
 跑的是哪个提交：`docker compose ... ps` 的 IMAGE 一列，或者 `/admin/overview` 里的 `version`（构建时写进镜像）。
+
+**避开整点。** 每小时的清理任务（过期、归档等）由进程里的定时器在整点那一分钟开始时触发；那一刻服务没在跑，这一小时的就跳过，不补。所以不要在整点前后一两分钟内 `up -d` 换镜像或重启。错过了不用补，下一个整点会跑。
 
 ## 回退到上一个镜像
 
@@ -132,6 +232,8 @@ $C up -d                           # 建容器并启动
 ```
 
 改了 `deploy/.env` 或 `deploy/app.env` 之后用 `$C up -d`：compose 发现设置变了会重建容器。`restart` 不重读 env 文件。
+
+停、起、重启都避开整点前后一两分钟：整点那一刻服务没在跑，这一小时的清理任务就跳过、不补（见“升级到某个提交”末尾）。错过了不用补，下一个整点会跑。
 
 ## 在同一个镜像里跑一次性的命令
 
@@ -199,7 +301,7 @@ docker image rm keepessence-core:test
 
 ```sh
 cp deploy/cloudflared.env.example deploy/cloudflared.env && chmod 600 deploy/cloudflared.env    # 填 TUNNEL_TOKEN
-# deploy/app.env：TRUSTED_PROXY=1，去掉 ALLOW_HTTP 和 OUTBOUND=off，APP_ORIGIN 是正式地址
+# deploy/app.env：TRUSTED_PROXY=1，ALLOW_HTTP=0，APP_ORIGIN 改回正式地址（见“测试地址”），该发的出口的密钥填上
 $C --profile tunnel up -d                                 # app 健康之后 cloudflared 才启动
 $C --profile tunnel ps
 $C --profile tunnel logs --tail 50 cloudflared
@@ -217,4 +319,5 @@ $C --profile tunnel stop cloudflared                      # 关掉对外的入�
 - linux/arm64 上的构建和运行（基础镜像有 arm64 版本；`npm run test:node` 要在 arm64 上跑一次）。
 - `cloudflared` 没有启动过（没有令牌，也不该从开发机连 Cloudflare）：只核对了 compose 配置能解析、`cloudflare/cloudflared:2026.12.0` 有 arm64 版本。隧道发给 `app` 的请求是否带 `x-forwarded-proto: https` 和 `cf-connecting-ip`，要在经过正式反向代理的那次登录回跳里验。
 - 数据迁移和文件迁移的两条命令在这个镜像里只核对了能启动（`--print-tables`、用法说明）；用真实导出文件在容器里跑一遍，是迁移演练的事。
-- 总开关 `OUTBOUND` 的代码（`src/node/outbound.ts`）在另一个提交里；这个提交只在 `app.env.example` 和步骤里写了它，没有在容器里验过它的效果。
+- “带着 V1 的数据启动”用的是仓库里的 `test-node/fixtures/sqlite3-dump.sql`（本机 V1 测试库的 `sqlite3 .dump`），不是线上的导出：线上导出里有 `_cf_METADATA`，这份里没有。
+- 这一版没有对外调用的总开关（`OUTBOUND`）：今晚切换的这一版不带，切换之后需要时再加。

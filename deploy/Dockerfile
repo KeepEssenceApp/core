@@ -4,10 +4,11 @@
 #   docker compose -f deploy/docker-compose.yml build app          (what deploy/README.md does)
 #   docker build -f deploy/Dockerfile -t keepessence-core:TAG .    (the same by hand)
 #
-# The Node version is pinned to the one the tests ran on. The database driver is Node's own `node:sqlite`; before
-# moving to another version, run `npm run test:node` on it (README.md, "在 Node 上运行"). The tag exists for
-# linux/arm64 and linux/amd64.
-ARG NODE_IMAGE=node:26.7.0-bookworm-slim
+# The Node version is pinned to 26.14.0: the one the server runs, and one `npm run test:node` passes on (it passes
+# on 26.7.0, the development machine's, as well). The database driver is Node's own `node:sqlite`; before moving to
+# another version, run `npm run test:node` on it (README.md, "在 Node 上运行"). The tag exists for linux/arm64 and
+# linux/amd64.
+ARG NODE_IMAGE=node:26.14.0-bookworm-slim
 
 # 1. Everything needed to build and to run the tests. `--target build` gives an image `npm run test:node` runs in.
 FROM ${NODE_IMAGE} AS build

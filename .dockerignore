@@ -8,7 +8,9 @@ data
 .dev.vars
 .env*
 **/*.env
-deploy
+# deploy/ itself is in the context: test-node/deploy.test.ts reads its example files in the build stage. The
+# deployment's own files in it (deploy/.env, deploy/app.env, deploy/cloudflared.env) are kept out by the two
+# patterns above, and nothing of deploy/ is copied into the image that runs.
 runner
 transcriber
 docs
