@@ -17,15 +17,16 @@ export function readMigrations(dir: string): Migration[] {
     .map((name) => ({ name, queries: [readFileSync(join(dir, name), "utf8")] }));
 }
 
-/** Returns the names applied by this call. */
-export function applyMigrations(db: NodeD1Database, migrations: Migration[]): string[] {
-  db.script(
-    `CREATE TABLE IF NOT EXISTS d1_migrations (
+/** wrangler's table, column for column. */
+export const MIGRATIONS_TABLE = `CREATE TABLE IF NOT EXISTS d1_migrations (
        id INTEGER PRIMARY KEY AUTOINCREMENT,
        name TEXT UNIQUE,
        applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL
-     )`,
-  );
+     )`;
+
+/** Returns the names applied by this call. */
+export function applyMigrations(db: NodeD1Database, migrations: Migration[]): string[] {
+  db.script(MIGRATIONS_TABLE);
   const done = new Set(db.execute<{ name: string }>("SELECT name FROM d1_migrations", []).results.map((r) => r.name));
   const applied: string[] = [];
   for (const m of migrations) {

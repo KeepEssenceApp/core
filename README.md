@@ -181,6 +181,37 @@ ALLOW_HTTP=1 SIGNING_KEY=... ADMIN_SECRET=... npm run start:node   # http://127.
 
 **怎么核对的。** `node scripts/web-compare.mjs <dist 目录>` 在本机用 `wrangler dev` 起一个和 web 仓库同样配置的 Worker，再起 Node 这一侧，对同一个目录把每个文件和一组覆盖上面规则的请求各问一遍，逐个比较状态码、`Location`、`Content-Type`、`Cache-Control`、ETag 的形状和内容。不联网。用 web 仓库 `b7b87bf` 的构建产物（17 个文件）问了 98 个请求，没有不同。`test-node/web.test.ts` 把同样的规则写成了测试。
 
+### 从 V1 迁数据库
+
+`node dist/import-d1.mjs <导出的 .sql> <要写出的 core.sqlite>`（`npm run build:node` 之后就有；`--migrations` 缺省是 `./migrations`）。输入是 `wrangler d1 export` 写出的 SQL 文件，输出是 V2 用的 SQLite 文件。做法和依据写在 `src/node/import-d1.ts` 开头，要点：
+
+- **导出要逐张表点名。** 库里有全文检索的虚拟表 `notes_fts`（0002），D1 对这样的库整库导出直接报错：`cannot export databases with Virtual Tables (fts5)`。办法是用 `--table` 把其余的表逐张列出来，名单由工具从迁移文件算出：
+
+  ```sh
+  wrangler d1 export keepessence-core --remote --output export.sql $(node dist/import-d1.mjs --print-tables)
+  ```
+
+  本机验证用的是 `--local`。对线上库这样导出能不能绕过这个报错，本机验证不了（不碰线上），演练时要先确认；不行的话退路是 `--compatibility sqlite3_cli_only`（等同 `sqlite3 .dump` 的格式，只支持 `--remote`），这种格式工具也能读，测试用同一个库的 `sqlite3 .dump` 覆盖了。
+- **表结构不取导出文件的，取迁移文件的。** `--table` 的导出里一条索引都没有（V1 有 26 条），虚拟表也没有。工具先从导出文件的 `d1_migrations` 读出线上跑到了哪一步，用这些迁移文件建好表、索引和 `notes_fts`，再只执行导出文件里的 `INSERT`；导出文件里的每条 `CREATE TABLE` 都拿来和迁移建出的表比对，不一样就停下（说明线上的表被手工改过），`--allow-schema-difference` 才继续。结构里该有的表在导出里缺了（`--table` 漏列）也算不一致。
+- **跳过的内容和依据**（每一类跳过了多少条，结果里都列出）：
+
+  | 导出文件里的 | 怎么处理 | 依据 |
+  | --- | --- | --- |
+  | `PRAGMA …`（D1 的导出第一行总是 `PRAGMA defer_foreign_keys=TRUE`） | 不执行 | 是导出那一端连接的设置。导入时自己关外键、最后用 `PRAGMA foreign_key_check` 查 |
+  | `BEGIN`、`COMMIT` | 不执行 | `sqlite3` 格式自带事务；导入用自己的一个事务 |
+  | `CREATE TABLE`、`CREATE INDEX` 等 | 只比对，不执行 | 见上一条 |
+  | 名字以 `_cf_` 开头的表（`_cf_KV`、`_cf_METADATA`） | 整张跳过 | D1 自己的内部表。这个前缀是 D1 保留的：它的导出代码自己就跳过这些表（miniflare 的 `dumpSql.ts`，和线上是同一份逻辑），用户的语句碰这些名字会被拒绝。里面没有应用的数据 |
+  | `sqlite_sequence` | 不照搬，导入完再对齐 | SQLite 给 `AUTOINCREMENT` 列记的计数（`d1_migrations.id`、`admin_audit.seq`）。只往高处对齐，不会低于已导入的行 |
+  | `sqlite_stat1` 等、`ANALYZE` | 跳过 | 查询计划用的统计，是从数据算出来的，不是数据 |
+  | `notes_fts` 和它的影子表（`notes_fts_data`、`_idx`、`_content`、`_docsize`、`_config`），以及 `INSERT INTO sqlite_schema …` | 跳过，导入后从 `notes` 重新写入 | D1 导不出虚拟表。写入的四列和核心保存笔记时写的一样（`services/notes.ts`） |
+  | `d1_migrations` | **保留** | 不是 D1 的内部表，是 wrangler 记迁移进度的表；V2 的迁移（`src/node/migrate.ts`）用同一张表、同样的列，所以能接着往下跑 |
+  | 其他任何语句（`UPDATE`、`DELETE`、`DROP`、`ALTER` …） | 停下并报行号 | 导出文件里不该有 |
+
+- **补跑迁移**：导入完，没跑过的迁移照服务启动时的同一段代码补上（线上停在 0009，补的是 0013）。
+- **检查**：每张表“执行了多少条 INSERT”和“表里有多少行”必须相等；`PRAGMA integrity_check` 必须是 `ok`；`PRAGMA foreign_key_check` 不能有结果（现在的表结构里一条外键都没有声明，这项眼下查不出东西，留着是为了以后）；最后打印每张表的行数。
+- **可以重复运行**：目标文件已经在（或者旁边有它的 `-wal`、`-shm`）就拒绝，什么都不动，退出码 2；加 `--overwrite` 才替换。全程写在 `<目标>.importing` 里，全部检查通过才改名成目标文件，中途失败不留下任何文件，退出码 1。**导入时服务不能开着用这个文件。**
+- 整个导出文件一次读进内存。测试用户的量没有问题；文件到几百 MB 时要改成分段读。
+
 ## 测试
 
 ```sh
