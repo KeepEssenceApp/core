@@ -314,6 +314,8 @@ $C --profile tunnel stop cloudflared                      # 关掉对外的入�
 
 在 x86_64 的开发机上实际走过（记录在项目目录的 `m6a-report/docker-walk.txt` 和 `docker-walk-2.txt`）：构建；以一个哪里都没有账号的 uid（12345）运行；登录、存入、上传、下载；网页和接口同一个端口；`down` 再 `up` 后数据还在；停和起；健康检查在两种设置下的结果；服务运行中备份、恢复到新目录、服务在恢复出的目录上启动。
 
+合进 `v2` 之后，在 Node 26.14.0 的镜像上又整个走了一遍（`m6a-report/integration-walk.txt`）：`app.env` 照样例写（20 个普通设置、`TRUSTED_PROXY=1`、`ALLOW_HTTP=0`，请求带 `x-forwarded-proto: https`）；从空库起步；登录、存入、上传、下载；服务运行中备份、恢复；`down` 再 `up`；带着 V1 的数据启动（用上面那条命令做出库文件，原有的账户登录，全文检索查得到带过来的笔记，新写的笔记也查得到）。`npm run test:node` 在镜像的构建段里通过；部署用的 env 文件放在 `deploy/` 里构建，镜像里没有它们。
+
 没有核对过的：
 
 - linux/arm64 上的构建和运行（基础镜像有 arm64 版本；`npm run test:node` 要在 arm64 上跑一次）。
