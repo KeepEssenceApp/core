@@ -335,6 +335,141 @@ describe("K7 attachments: a removal and another request at the same time", () =>
     expect((await db(env, "SELECT storage_bytes FROM users WHERE id = ?", ann.userId))[0].storage_bytes).toBe(0);
   });
 
+  // #57: the other way round. An item is saved with a file only while the file is stored at the moment the item is
+  // written. `step` runs once, when the save has read the file's row and before it writes anything.
+  function whileSaving(env: Env, step: () => Promise<unknown>): Env {
+    let todo: (() => Promise<unknown>) | undefined = step;
+    return {
+      ...env,
+      DB: {
+        batch: (statements: any[]) => env.DB.batch(statements),
+        prepare: (sql: string) => {
+          const statement = env.DB.prepare(sql);
+          if (sql !== "SELECT * FROM assets WHERE id = ? AND user_id = ?") return statement;
+          return {
+            bind: (...values: unknown[]) => {
+              const bound = statement.bind(...values);
+              return {
+                first: async () => {
+                  const row = await bound.first();
+                  const next = todo;
+                  todo = undefined;
+                  if (next) await next();
+                  return row;
+                },
+              };
+            },
+          };
+        },
+      },
+    } as unknown as Env;
+  }
+  const saveWith = (env: Env, token: string, assetId: string, key = idem()) =>
+    call(env, "POST", "/v1/items", { token, body: { kind: "image", asset_id: assetId, title: "A picture" }, idem: key });
+  /** Items whose file has no row. */
+  const fileless = (env: Env) => db(env, "SELECT i.id FROM items i LEFT JOIN assets a ON a.id = i.asset_id WHERE i.asset_id IS NOT NULL AND a.id IS NULL");
+  /** What a save leaves behind, all of it. */
+  const written = async (env: Env, userId: string) => ({
+    items: (await db(env, "SELECT id FROM items WHERE user_id = ?", userId)).length,
+    tags: (await db(env, "SELECT item_id FROM item_tags WHERE user_id = ?", userId)).length,
+    counted: (await db(env, "SELECT COALESCE(SUM(saved), 0) AS n FROM daily_counts WHERE user_id = ?", userId))[0].n,
+    keys: (await db(env, "SELECT status FROM idempotency WHERE user_id = ?", userId)).length,
+  });
+
+  it("K7 attachments: a file removed while an item is being saved with it is not saved with it, and the key can be used again", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const bytes = PNG();
+    const file = await upload(env, ann.token, bytes);
+    const key = idem();
+    // What the hourly job does to a stored file nothing has referred to for a day.
+    const refused = await saveWith(whileSaving(env, () => deleteIfUnreferenced(env, ann.userId, file.id)), ann.token, file.id, key);
+    expect(refused.status).toBe(400);
+    expect(refused.json.error).toMatchObject({ code: "bad_request", message: "There is no such attachment." });
+    // Nothing of the save is there: no item, no tag, no count, and no answer under the key.
+    expect(await written(env, ann.userId)).toEqual({ items: 0, tags: 0, counted: 0, keys: 0 });
+    expect(await db(env, "SELECT id FROM assets")).toEqual([]);
+    expect((await env.FILES.list()).objects).toHaveLength(0);
+    expect((await db(env, "SELECT storage_bytes FROM users WHERE id = ?", ann.userId))[0].storage_bytes).toBe(0);
+    // The key is not taken and holds no answer: the same request runs again and says the same.
+    const again = await saveWith(env, ann.token, file.id, key);
+    expect(again.status).toBe(400);
+    expect(again.headers.get("idempotent-replay")).toBeNull();
+    // Uploaded again, the file is saved with the item, once, and a repeat under the key gets that answer.
+    const second = await upload(env, ann.token, bytes);
+    const saved = await saveWith(env, ann.token, second.id, key);
+    expect(saved.status).toBe(201);
+    expect(saved.json).toMatchObject({ status: "saved", message_key: "saved", image_stored: true });
+    const replay = await saveWith(env, ann.token, second.id, key);
+    expect(replay.headers.get("idempotent-replay")).toBe("true");
+    expect(replay.json).toEqual(saved.json);
+    expect(await written(env, ann.userId)).toEqual({ items: 1, tags: 1, counted: 1, keys: 1 });
+    expect(await db(env, "SELECT refs, status FROM assets WHERE id = ?", second.id)).toEqual([{ refs: 1, status: "stored" }]);
+    expect((await call(env, "GET", `/v1/items/${saved.json.item_id}`, { token: ann.token })).json.asset_id).toBe(second.id);
+    const dl = await call(env, "GET", `/v1/assets/${second.id}`, { token: ann.token });
+    expect((await call(env, "GET", dl.json.download_url)).status).toBe(200);
+    expect(await fileless(env)).toEqual([]);
+  });
+
+  it("K7 attachments: the last item of a file deleted while another item is being saved with it leaves no item without its file", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const bytes = PNG();
+    const file = await upload(env, ann.token, bytes);
+    const first = await saveWith(env, ann.token, file.id);
+    expect(first.status).toBe(201);
+    // The save has read the row with one reference; the item that holds it is deleted, and the file goes with it.
+    const second = await saveWith(whileSaving(env, () => call(env, "DELETE", `/v1/items/${first.json.item_id}`, { token: ann.token })), ann.token, file.id);
+    expect(second.status).toBe(400);
+    expect(second.json.error).toMatchObject({ code: "bad_request", message: "There is no such attachment." });
+    expect(await db(env, "SELECT id FROM items")).toEqual([]);
+    expect(await db(env, "SELECT id FROM assets")).toEqual([]);
+    expect((await env.FILES.list()).objects).toHaveLength(0);
+    expect((await db(env, "SELECT storage_bytes FROM users WHERE id = ?", ann.userId))[0].storage_bytes).toBe(0);
+    expect(await fileless(env)).toEqual([]);
+  });
+
+  it("K7 attachments: a file that is no longer stored when the item is written is not saved with it either", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const file = await upload(env, ann.token, PNG());
+    // The row is still there, as an upload not finished.
+    const refused = await saveWith(whileSaving(env, () => env.DB.prepare("UPDATE assets SET status = 'pending' WHERE id = ?").bind(file.id).run()), ann.token, file.id);
+    expect(refused.status).toBe(400);
+    expect(await written(env, ann.userId)).toEqual({ items: 0, tags: 0, counted: 0, keys: 0 });
+    expect(await db(env, "SELECT refs, status FROM assets WHERE id = ?", file.id)).toEqual([{ refs: 0, status: "pending" }]);
+  });
+
+  it("K7 attachments: a save and a removal of one file side by side end one of two ways, never with an item whose file is gone", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    let kept = 0;
+    for (let round = 0; round < 8; round++) {
+      const bytes = PNG([round, 7, 7]);
+      const file = await upload(env, ann.token, bytes);
+      const [saved] = await Promise.all([saveWith(env, ann.token, file.id), deleteIfUnreferenced(env, ann.userId, file.id)]);
+      const row = await db(env, "SELECT refs, status FROM assets WHERE id = ?", file.id);
+      const object = await env.FILES.get(`u/${ann.userId}/${await sha(bytes)}`);
+      const items = await db(env, "SELECT id FROM items WHERE asset_id = ?", file.id);
+      if (saved.status === 201) {
+        // The save was first: the file stays, with its one reference.
+        expect(saved.json.image_stored).toBe(true);
+        expect(row).toEqual([{ refs: 1, status: "stored" }]);
+        expect(object).not.toBeNull();
+        expect(items).toEqual([{ id: saved.json.item_id }]);
+        kept += bytes.byteLength;
+      } else {
+        // The removal was first: there is no file, and no item.
+        expect(saved.status).toBe(400);
+        expect(row).toEqual([]);
+        expect(object).toBeNull();
+        expect(items).toEqual([]);
+      }
+    }
+    expect(await fileless(env)).toEqual([]);
+    expect((await db(env, "SELECT storage_bytes FROM users WHERE id = ?", ann.userId))[0].storage_bytes).toBe(kept);
+  });
+
   it("K7 attachments: the same file uploaded again between the row going and the object going keeps its object", async () => {
     const env = makeEnv();
     const ann = await signIn(env);

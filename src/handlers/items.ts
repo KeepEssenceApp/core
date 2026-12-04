@@ -30,6 +30,9 @@ import {
 } from "../services/items";
 import { likePattern } from "../services/work";
 
+/** What SQLite says, on D1 and on Node alike, when an item is written without an owner. */
+const NO_OWNER = "NOT NULL constraint failed: items.user_id";
+
 function saveResult(cx: Cx, status: "saved" | "duplicate", itemId: string, key: string, imageStored?: boolean) {
   return {
     status,
@@ -95,14 +98,21 @@ async function save(cx: Cx, answer: Answer): Promise<Result> {
   // "the image", anything else (a PDF, a text file) is "the file". `image_stored` stays the one flag for both.
   const skippedKey = b.kind === "image" ? "saved_image_skipped_quota" : "saved_file_skipped_quota";
   const saved = ok(saveResult(cx, "saved", id, imageStored === false ? skippedKey : "saved", imageStored), 201);
+  // The file's row was read above, and since then the file may have been removed (the last item that held it was
+  // deleted, or the hourly job took a file nothing referred to). The item must not be written with a file that is
+  // gone, and neither must its tag, its count, the key's answer or the reference. So an item that comes with a file
+  // takes its owner from the file's row as it is when this batch runs: with no stored row the value is NULL,
+  // `items.user_id` refuses it, and the batch as a whole writes nothing. A removal looks at `refs` in its own batch
+  // (deleteIfUnreferenced), so either this batch sees the row and takes the reference, or it sees no row and fails.
+  const owner = imageStored ? "(SELECT user_id FROM assets WHERE id = ? AND user_id = ? AND status = 'stored')" : "?";
   const statements = [
     env.DB.prepare(
       `INSERT INTO items (id, user_id, kind, url, url_key, title, title_from, site, opening, body, asset_id, source, content_unavailable,
          fetch_state, expiry_days, expires_at, hard_expires_at, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ${owner}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).bind(
       id,
-      user.id,
+      ...(imageStored ? [asset!.id, user.id] : [user.id]),
       b.kind,
       b.url ?? null,
       key,
@@ -135,6 +145,10 @@ async function save(cx: Cx, answer: Answer): Promise<Result> {
       const existing = await env.DB.prepare("SELECT id FROM items WHERE user_id = ? AND url_key = ? AND archived_at IS NULL").bind(user.id, key).first<{ id: string }>();
       if (existing) return ok(saveResult(cx, "duplicate", existing.id, "duplicate"));
     }
+    // The file went between the read and this batch: nothing was written, and the answer is the one a save gets
+    // when the file is already gone as it starts. The key is given back by idempotent(), so the client can save
+    // again under it once the file is uploaded again.
+    if (imageStored && String(e).includes(NO_OWNER)) throw err("bad_request", "没有这个附件。", "There is no such attachment.");
     throw e;
   }
   if (fetchNeeded) {
