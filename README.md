@@ -124,7 +124,7 @@ ALLOW_HTTP=1 SIGNING_KEY=... ADMIN_SECRET=... npm run start:node   # http://127.
 
 - **Node 版本固定在 26 的长期支持线。** 数据库驱动是 Node 自带的 `node:sqlite`，它绑定数字的方式和 D1 一样，换别的大版本前要先重跑 `test-node/` 里对照 D1 的那些测试。
 - 数据库只经过 `src/node/d1.ts` 访问，HTMLRewriter 只在 `src/node/globals.ts` 里引用 `html-rewriter-wasm`；别处不直接引用这两个包。
-- 配置从环境变量读，名字和 `wrangler.toml` 里的 `[vars]`、密钥相同；另外有 `PORT`、`HOST`、`DATA_DIR`、`DB_PATH`、`FILES_DIR`、`MIGRATIONS_DIR`、`WEB_DIR`、`OUTBOUND`、`CRON`、`TRUSTED_PROXY`，说明在 `src/node/server.ts` 开头。
+- 配置从环境变量读，名字和 `wrangler.toml` 里的 `[vars]`、密钥相同；另外有 `PORT`、`HOST`、`DATA_DIR`、`DB_PATH`、`FILES_DIR`、`MIGRATIONS_DIR`、`WEB_DIR`、`CRON`、`TRUSTED_PROXY`，说明在 `src/node/server.ts` 开头。
 - **只监听本机。** `HOST` 缺省是 `127.0.0.1`，要对外监听必须显式设置。
 - **调用方的地址。** 缺省用连接的对端地址，客户端发来的转发头一律丢掉。设了 `TRUSTED_PROXY=1`（前面只有 Cloudflare 的隧道）才信 `cf-connecting-ip` 这一个头，头缺失时退回对端地址；`x-forwarded-for`、`x-real-ip` 任何时候都不信。此时外层是不是 HTTPS 看 `x-forwarded-proto`。
 - `EMAIL`（Cloudflare 的发信）在 Node 上没有：登录验证码只经 Resend（`RESEND_API_KEY` 加 `EMAIL_FROM`）发出。
@@ -181,29 +181,6 @@ ALLOW_HTTP=1 SIGNING_KEY=... ADMIN_SECRET=... npm run start:node   # http://127.
 
 **怎么核对的。** `node scripts/web-compare.mjs <dist 目录>` 在本机用 `wrangler dev` 起一个和 web 仓库同样配置的 Worker，再起 Node 这一侧，对同一个目录把每个文件和一组覆盖上面规则的请求各问一遍，逐个比较状态码、`Location`、`Content-Type`、`Cache-Control`、ETag 的形状和内容。不联网。用 web 仓库 `b7b87bf` 的构建产物（17 个文件）问了 98 个请求，没有不同。`test-node/web.test.ts` 把同样的规则写成了测试。
 
-### 对外调用的总开关
-
-环境变量 `OUTBOUND=off` 一次关掉这台服务所有往外发的请求；`on` 或不设是开。别的值（比如拼错的 `of`）服务拒绝启动，不会被悄悄当成开。启动日志里有一行 `outbound: on` 或 `outbound: off. …`。正式启动不设；测试实例的样例设置（`deploy/test.env.example`）里是 `off`。
-
-关着的意思是**暂停，不是失败**：该往外发的事不发、不计失败次数、不改状态，原样等着，开关打开后接着做。逐项：
-
-| 出口 | 关着时 | 条目或数据停在什么状态 | 日志 | 打开之后 |
-| --- | --- | --- | --- | --- |
-| 模型（内置助手的初筛、解读、每日摘要） | 不调用，和没配 `LLM_API_KEY` 一样 | 条目照常存入；`triaged_at`、`analysed_at` 为空，`analysis_attempts` 不变，没有认领。10 分钟后核心自己补初筛的缺省值（这一步不用模型） | 每小时一行汇总 | 下一个每分钟任务开始做 |
-| 发信（登录验证码，Resend） | 不发 | 验证码照常生成、存库、可用；`POST /admin/login-codes` 取码照常；不记“发信失败” | 每个没发的码一行：`outbound off: a sign-in code was not mailed` | 新申请的码照常发；关着时生成的那些不补发 |
-| 推送（Web Push） | 不发 | 到点的通知留在 `notify_batches` 里不删；`push_targets` 不动 | 每小时一行汇总 | 下一个每分钟任务发出，每批一次 |
-| 取页（库里 `fetch.settings` 配的 runner、Firecrawl、核心自己的直接读取） | 都不问。runner 的地址和 key 在库里（`core_state` 的 `fetch.settings`），开关盖过它 | 存入的链接 `fetch_state = 'pending'`，`fetch_attempts` 不变（每分钟的补读任务整个跳过，不会数到 3 次后判失败），`content_unavailable = 0` | 每条一行：`outbound off: a page was not read; the item waits`；另有每小时汇总 | 下一个每分钟任务去读 |
-| 视频（runner 的 `/jobs/{id}`） | 不问进度，不发取消 | `fetch_state = 'video_wait'`，`fetch_job` 留着。等待期限照常走：打开时已经过期的，按“没读到”收尾（和 runner 一直不答一样） | 每小时汇总；删除条目时那次取消被最后一道闸拦下，记一行 | 下一个每分钟任务接着问 |
-| 反馈转发（GitHub issue） | 不转 | 反馈照常入库，管理接口照常能看；`issue_url` 为空，`forward_attempts` 不变 | 每条一行：`outbound off: feedback was stored and not passed on` | 下一个每分钟任务转出 |
-| OAuth 客户端的元数据文档（工作单没列，也是往外发的请求） | 不取 | 以前取过的客户端按库里存的用，不管多旧；没取过的当作文档取不到，授权请求回 400 | 每次一行 | 照常取 |
-| 管理接口的“试读一个网址”（`POST /admin/fetch/test`） | 不读 | 返回 `ok: false`，`error` 写明 outbound 关着 | 最后一道闸的一行 | 照常 |
-
-**最后一道闸。** 所有往外的请求都经 `src/env.ts` 的 `outbound()` 这一个函数。关着时它在发出之前拒绝，记一行 `outbound off: a request to <主机名> was not sent`（只记主机名，不记路径、查询串和头，那里面可能有 key 或用户存的网址）。上表每个出口都在更早的地方先停下，所以正常不会走到这里；它拦的是没先问开关的出口，和以后新加的出口。
-
-每小时的汇总是一行：`outbound off: waiting are N pages to read, N videos being read, N items not sorted and N not analysed, N notifications, N feedback entries not passed on`，只有数目。
-
-测试：`test-node/outbound-off.test.ts`。环境变量和库里把真实部署会有的 key 和地址全配上，用一个记录所有请求的替身；关着时逐项断言“一个请求都没发、状态是表里写的那样”，再打开断言“等着的事做了”。把开关的判断改成恒为开，这 13 条全部失败。
-
 ### 从 V1 迁数据库
 
 `node dist/import-d1.mjs <导出的 .sql> <要写出的 core.sqlite>`（`npm run build:node` 之后就有；`--migrations` 缺省是 `./migrations`）。输入是 `wrangler d1 export` 写出的 SQL 文件，输出是 V2 用的 SQLite 文件。做法和依据写在 `src/node/import-d1.ts` 开头，要点：
@@ -251,10 +228,6 @@ ALLOW_HTTP=1 SIGNING_KEY=... ADMIN_SECRET=... npm run start:node   # http://127.
   - `pending`、`over_quota` 的行没有文件是正常的（没传完的上传），只计数不列出。
 - **可以重复运行**：已经在位、内容对的文件不再写；在位但内容不对的（上次拷到一半）重写；所以中断后再跑一遍就是把剩下的做完。`--dry-run` 只核对和列清单，什么都不写。输入目录任何时候都不会被写。
 - 退出码：0 是全部在位、没有要看的清单；3 是做完了、但上面的清单里有东西；1 是失败；2 是没开始（参数不对）。
-
-### 部署
-
-systemd 单元文件、设置文件的样例（只有名字和说明，没有密钥）、安装、升级和回退的步骤都在 [`deploy/`](deploy/README.md)。
 
 ## 测试
 

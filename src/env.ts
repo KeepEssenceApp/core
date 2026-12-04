@@ -54,13 +54,6 @@ export interface Env {
 
   /** Tests only: replaces every outbound request (pages, model, push, mail, client metadata). */
   OUTBOUND?: (input: string, init?: RequestInit) => Promise<Response>;
-  /**
-   * "off": nothing leaves this server. No model call, no sign-in mail, no push, no page or video read, no feedback
-   * passed on, no client metadata document fetched. Work that needs one of them waits as it is and goes on when the
-   * switch is on again; see `outboundOff`. Anything else, or not set: on. On Node this is the `OUTBOUND` variable
-   * of the process (src/node/server.ts), which takes only "on" and "off".
-   */
-  OUTBOUND_SWITCH?: string;
 }
 
 export const LIMITS = CONTRACT.limits as {
@@ -98,39 +91,7 @@ export function num(value: string | undefined, fallback: number): number {
   return Number.isFinite(n) ? n : fallback;
 }
 
-/**
- * True when the operator has turned every outbound action off. Each way out asks this first and leaves its work
- * waiting, with no attempt counted and no state changed:
- *
- *   model            the built-in assistants do nothing, as without LLM_API_KEY: items stay unsorted and unanalysed
- *                    (the core's own triage defaults still apply after 10 minutes; they need no model)
- *   sign-in mail     the code is made and stored as always, and not mailed; the operator's
- *                    POST /admin/login-codes hands codes out as before
- *   push             batches of notifications stay in notify_batches and go out, once, when the switch is on again
- *   pages and video  a saved link stays `fetch_state = 'pending'` with its attempts untouched, a video being read
- *                    stays `video_wait`; neither the runner whose address is in the database nor the core's own
- *                    direct read is asked
- *   feedback         stored as always, not passed on; `forward_attempts` untouched, passed on later
- *   client metadata  an OAuth client known from an earlier fetch is used as stored, however old; an unknown one
- *                    is refused as if its document could not be fetched
- *
- * Behind them all, `outbound` below refuses to send: a way out that did not ask, or one added later, is stopped
- * there, whatever address or key the database or the environment holds.
- */
-export function outboundOff(env: Env): boolean {
-  return env.OUTBOUND_SWITCH === "off";
-}
-
 export function outbound(env: Env, input: string, init?: RequestInit): Promise<Response> {
-  if (outboundOff(env)) {
-    let host = "an address that could not be read";
-    try {
-      host = new URL(input).host;
-    } catch {}
-    // The host only: an address can carry a key or what a user saved.
-    console.warn(`outbound off: a request to ${host} was not sent`);
-    return Promise.reject(new Error("outbound requests are turned off (OUTBOUND=off)"));
-  }
   return env.OUTBOUND ? env.OUTBOUND(input, init) : fetch(input, init);
 }
 

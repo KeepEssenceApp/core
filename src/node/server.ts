@@ -11,10 +11,6 @@
 //   WEB_DIR         the built web app (the `dist` of the web repository). Set: every request that is not the core's
 //                   own is answered from it, as the WEB binding does on Workers (web.ts). Not set: those requests
 //                   answer 404, as on Workers without the binding. Read once at start.
-//   OUTBOUND        "off": nothing leaves this server (no model call, sign-in mail, push, page or video read,
-//                   feedback passed on, client metadata fetched), whatever keys and addresses are set here or in
-//                   the database; the work waits. "on" or not set: on. Any other value stops the start: a
-//                   misspelt "off" must not turn into "on". See outboundOff in src/env.ts.
 //   TRUSTED_PROXY   "1" when the only way in is a reverse proxy that sets cf-connecting-ip (a Cloudflare tunnel).
 //                   Then the caller's address is that header, and the peer of the connection when it is missing.
 //                   Otherwise it is always the peer: a client could name any address and slip past the rate limits.
@@ -29,7 +25,7 @@ import { handle } from "../index";
 import { NodeD1Database } from "./d1";
 import { openFiles } from "./files";
 import { applyMigrations, readMigrations } from "./migrate";
-import { incoming, outboundSwitch } from "./request";
+import { incoming } from "./request";
 import { openWeb } from "./web";
 
 // The Workers runtime is always in UTC.
@@ -54,12 +50,6 @@ if (applied.length > 0) console.log(`migrations applied: ${applied.join(", ")}`)
 
 const env: Env = { DB: db as unknown as D1Database, FILES: openFiles(process.env.FILES_DIR || join(dataDir, "files")) };
 if (process.env.WEB_DIR) env.WEB = openWeb(resolve(process.env.WEB_DIR));
-env.OUTBOUND_SWITCH = outboundSwitch(process.env.OUTBOUND);
-console.log(
-  env.OUTBOUND_SWITCH === "off"
-    ? "outbound: off. No model call, sign-in mail, push, page or video read, feedback or client metadata request leaves this server; the work waits."
-    : "outbound: on",
-);
 for (const name of SETTINGS) {
   const value = process.env[name];
   if (value !== undefined) env[name] = value;

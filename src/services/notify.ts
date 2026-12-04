@@ -1,7 +1,7 @@
 // Notifications: one sentence when a built-in assistant finished an analysis or a deep read.
 // Events are batched per user: wait 2 minutes after the last one, at most 10 minutes after the first.
 import { now, SECOND } from "../clock";
-import { LIMITS, outboundOff, type Env } from "../env";
+import { LIMITS, type Env } from "../env";
 import type { UserRow } from "../types";
 import { parseJson } from "../util";
 import { displayTitle, sharedText } from "./items";
@@ -74,8 +74,6 @@ export async function composeNotification(env: Env, user: UserRow, events: { ite
 
 /** Sends every batch whose wait is over. Returns how many notifications went out. */
 export async function sendDueNotifications(env: Env): Promise<number> {
-  // Outbound off: the batches stay as they are, and go out once the switch is on again.
-  if (outboundOff(env)) return 0;
   const t = now();
   const due = await env.DB.prepare(`SELECT * FROM notify_batches WHERE (last_at <= ? OR first_at <= ?)
      AND user_id NOT IN (SELECT id FROM users WHERE suspended_at IS NOT NULL) LIMIT 10`)

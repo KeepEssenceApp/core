@@ -49,14 +49,3 @@ export function incoming(request: Request, origin: Origin): Request {
     ...(hasBody ? { duplex: "half" } : {}),
   } as RequestInit);
 }
-
-/**
- * The OUTBOUND variable of the process: "off" or "on", on when it is not set. Anything else is an error, so that
- * a misspelt "off" stops the server instead of leaving it on.
- */
-export function outboundSwitch(value: string | undefined): "on" | "off" {
-  const v = (value ?? "").trim().toLowerCase();
-  if (v === "" || v === "on") return "on";
-  if (v === "off") return "off";
-  throw new Error(`OUTBOUND must be "on" or "off", not ${JSON.stringify(value)}`);
-}
