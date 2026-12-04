@@ -1,0 +1,220 @@
+# 用 Docker Compose 部署 V2
+
+一台机器，一个镜像。镜像在这台机器上从仓库的某个提交构建，不推到任何镜像仓库。宿主机上只需要 Docker（带 compose 插件）和 git，不需要装 Node。
+
+| 文件 | 是什么 |
+|---|---|
+| `Dockerfile` | 镜像：Node 26.7.0（`node:26.7.0-bookworm-slim`，有 linux/arm64 和 linux/amd64），三段构建，运行段只有打包结果（服务和迁移、备份、恢复这几条命令）、运行时的四个包和迁移文件 |
+| `docker-compose.yml` | `app`（V2）和 `cloudflared`（隧道，在 `tunnel` 这个 profile 里，平时不启动）。`valkey` 到 M3 再加 |
+| `compose.env.example` | 复制成 `deploy/.env`：compose 自己读的设置（镜像标签、uid、宿主机目录、上限），没有密钥 |
+| `app.env.example` | 复制成 `deploy/app.env`：应用的全部设置和密钥 |
+| `cloudflared.env.example` | 复制成 `deploy/cloudflared.env`：隧道令牌 |
+
+三个真正的 env 文件都不进仓库（`.gitignore` 里的 `.env*` 和 `deploy/*.env`）。
+
+**所有命令都在仓库根目录下执行，并且都带这两个参数。** 下面用 `$C` 代表：
+
+```sh
+C="docker compose -f deploy/docker-compose.yml --env-file deploy/.env"
+```
+
+## 容器是怎么跑的
+
+- **不是 root。** 容器以 `KE_UID:KE_GID` 运行（compose 的 `user:`），就是宿主机上拥有那三个目录的用户的数字 uid 和 gid。镜像里不需要有这个用户。文件目录的驱动只认属主：uid 对不上，服务拒绝启动，这是要的结果。
+- **根文件系统只读**（`read_only: true`，`/tmp` 是内存盘），去掉全部 capability。库文件不可能误写进容器自己的那一层：没挂上数据目录时服务起不来。
+- **端口只发布在宿主机的 `127.0.0.1`**（缺省 8801，`KE_PORT` 可改）。对外的入口只有隧道，隧道走 compose 的内部网络连 `app:8801`。
+- **三个绑定挂载**，宿主机目录不存在时 compose 报错，不会替你建一个属主是 root 的：
+
+  | 宿主机 | 容器里 | 内容 |
+  |---|---|---|
+  | `KE_DATA_DIR` | `/data` | `core.sqlite`（连同 `-wal`、`-shm`）和 `files/`（文件目录） |
+  | `KE_WEB_DIR` | `/web`（只读） | 构建好的网页 |
+  | `KE_BACKUP_DIR` | `/backups` | 备份 |
+
+  文件目录是数据目录下的 `files/`，没有单独挂一个：恢复命令写出来的就是这个布局（一个目录里放 `core.sqlite` 和 `files/`），覆盖恢复时要整个换掉 `files/`，它是挂载点的话换不了。以后文件要放到另一块盘上，就把那块盘挂在宿主机的 `KE_DATA_DIR/files` 上。数据目录要在区分大小写的文件系统上。
+- **上限**：`app` 内存 2g、1.5 个 CPU、512 个进程；`cloudflared` 256m、0.5 个 CPU。前四个数在 `deploy/.env` 里可改。
+- **日志**：`json-file`，每个文件 10m，留 5 个。
+- **`restart: unless-stopped`**：崩了、机器重启后自己起来；`$C stop` 停掉的不会自己起来。
+- **健康检查**：容器里每 30 秒请求一次 `/v1/meta`（带 `x-forwarded-proto: https`，和隧道发来的一样），200 才算健康。`TRUSTED_PROXY=1` 和 `ALLOW_HTTP=1` 一个都没设时，应用把所有请求都重定向到 https，谁也用不了，这时显示 unhealthy。
+
+## 第一次部署
+
+```sh
+# 1 专用用户和目录（名字、路径自己定，下面只是例子）
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin keepessence
+sudo mkdir -p /srv/keepessence/{data,web,backups}
+sudo chown keepessence:keepessence /srv/keepessence/{data,web,backups}
+sudo chmod 700 /srv/keepessence/data /srv/keepessence/backups
+id -u keepessence; id -g keepessence          # 这两个数填进 deploy/.env 的 KE_UID、KE_GID
+
+# 2 代码：v2 分支上指定的那个提交
+git clone https://github.com/KeepEssenceApp/core.git /srv/keepessence/core
+cd /srv/keepessence/core
+git checkout --detach <提交>
+
+# 3 三个 env 文件
+cp deploy/compose.env.example deploy/.env                 # 填 KE_TAG（见下）、KE_UID、KE_GID、三个目录
+cp deploy/app.env.example deploy/app.env                  # 填应用的设置和密钥
+chmod 600 deploy/app.env
+git rev-parse --short HEAD                                # 这个值填进 KE_TAG
+
+# 4 网页（见下一节），放进 KE_WEB_DIR。没有 index.html 服务不启动
+
+# 5 构建镜像，启动
+$C build app
+$C up -d
+$C ps                                                     # STATUS 里要看到 (healthy)
+$C logs app                                               # 头几行：跑了哪些迁移、读了多少个网页文件、监听地址
+```
+
+`app.env` 里要注意的：
+
+- **总开关 `OUTBOUND=off`**：对着真实数据的副本、又不是正式服务的每一次启动都要设。设了以后进程不向外发任何东西（模型、邮件、推送、读网页、反馈转发等）。正式切换时去掉这一行，`$C up -d`。
+- 测试阶段从宿主机的 `127.0.0.1:8801` 访问：设 `ALLOW_HTTP=1`（只对 `localhost`、`127.0.0.1`、`[::1]` 这几个主机名放行明文）。用别的主机名访问（比如内网的测试地址前面有一层自己的代理）：设 `TRUSTED_PROXY=1`，由那层代理带上 `x-forwarded-proto: https`。
+- 正式服务：`TRUSTED_PROXY=1`，不设 `ALLOW_HTTP`。
+- V1 的非密钥设置在仓库的 `wrangler.toml` 的 `[vars]` 里。在 Node 上它们只从 `app.env` 来，没写的用代码里的缺省值，不一定等于 V1 的值：要和 V1 一样，把 `[vars]` 里 V1 设了的每一行都抄过来。
+- compose 读 env 文件时，`NAME=`（等号后面是空的）是把它设成空串，不等于没设。可选的变量没有值就保持注释。
+
+## 网页（`KE_WEB_DIR` 的内容）
+
+网页在另一个仓库（`KeepEssenceApp/web`），单独一步构建，不放进核心的镜像：两个仓库各有各的提交，网页更新不该重建核心的镜像，核心回退也不该把网页带回去。构建用的是和核心同一个 Node 镜像，宿主机不用装 Node。
+
+```sh
+git clone https://github.com/KeepEssenceApp/web.git /srv/keepessence/web-src
+cd /srv/keepessence/web-src
+git checkout --detach <提交>                 # V1 已冻结，以 web 的 main 当前的提交为准
+docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD":/src -w /src \
+  node:26.7.0-bookworm-slim sh -c "npm ci && npm run build"      # 产物在 ./dist
+sudo rsync -a --delete --chown=keepessence:keepessence dist/ /srv/keepessence/web/
+```
+
+服务只在启动时把网页读进内存一次，换了网页之后要 `$C restart app`。目录里有 `_headers`、`_redirects`、`.assetsignore`、`_worker.js`，或者没有 `index.html`，服务拒绝启动（见仓库 README 的“同一个域名下的网页和接口”）。
+
+## 升级到某个提交
+
+```sh
+cd /srv/keepessence/core
+$C run --rm --no-deps app node dist/backup.mjs            # 先备份（见下）。新提交带的迁移在启动时自动跑，没有回头路
+git fetch origin
+git checkout --detach <提交>
+sed -i "s/^KE_TAG=.*/KE_TAG=$(git rev-parse --short HEAD)/" deploy/.env
+$C build app                                              # 新镜像 keepessence-core:<提交>；旧的还在，服务没停
+$C up -d                                                  # 换成新镜像，停机就是这一下
+$C ps; $C logs --tail 20 app
+```
+
+跑的是哪个提交：`docker compose ... ps` 的 IMAGE 一列，或者 `/admin/overview` 里的 `version`（构建时写进镜像）。
+
+## 回退到上一个镜像
+
+```sh
+docker images keepessence-core                            # 本机上有哪些标签
+sed -i "s/^KE_TAG=.*/KE_TAG=<上一个标签>/" deploy/.env
+$C up -d                                                  # 不用构建
+```
+
+- compose 文件有改动的升级，回退时把代码也 `git checkout --detach <上一个提交>`，再 `$C up -d`。
+- **库不会跟着回退。** 升级时跑过新迁移的，旧镜像面对的是新的表结构。只加表、加列、加索引的迁移通常不碍事；拿不准，或者回退后服务不正常，就恢复升级前的那份备份（见下）。
+- 旧镜像不会自己消失，磁盘紧了手动删：`docker image rm keepessence-core:<标签>`。
+
+## 看日志、进容器、停和起
+
+```sh
+$C logs -f --tail 100 app          # 跟着看
+$C logs --since 1h app             # 最近一小时
+$C ps                              # 状态和健康
+$C exec app sh                     # 进正在跑的容器（非 root，根文件系统只读）
+$C stop                            # 停，容器留着；机器重启后也不会自己起来
+$C start                           # 再起
+$C restart app                     # 重启（换了网页、改了 app.env 之后；改了 app.env 要用 up -d 才会重读）
+$C down                            # 停并删掉容器和网络。数据在宿主机目录里，不受影响
+$C up -d                           # 建容器并启动
+```
+
+改了 `deploy/.env` 或 `deploy/app.env` 之后用 `$C up -d`：compose 发现设置变了会重建容器。`restart` 不重读 env 文件。
+
+## 在同一个镜像里跑一次性的命令
+
+迁移、备份、恢复都是镜像里 `dist/` 下的命令，用 `$C run --rm --no-deps app …` 起一个一次性的容器来跑：同一个镜像、同一个用户、同样的挂载和环境变量，不发布端口，跑完即删。额外要用的宿主机目录用 `-v` 挂进去。
+
+### 备份（服务照常运行）
+
+```sh
+$C run --rm --no-deps app node dist/backup.mjs
+```
+
+- 写到 `KE_BACKUP_DIR` 下一个以 UTC 时间命名的新目录（容器里 `BACKUP_DIR=/backups` 已经设好）。成功时退出码 0，并打印表数、行数、文件数和完整性检查结果；失败时退出码 1，不留半截的备份。
+- 库是某一时刻的一致快照：用的是 SQLite 自己的在线备份，不是拷库文件。备份容器和服务容器在同一台机器上开同一个库文件，SQLite 的锁和 WAL 的共享内存在两个容器之间照常起作用。
+- 这条命令只写本机目录：定时、往别处同步、清理旧备份由部署一侧安排（比如宿主机的定时器调这一条命令）。
+- 细节见仓库 README 的“备份和恢复”。
+
+### 恢复
+
+```sh
+# 恢复到一个新的空目录（属主同样是 keepessence，0700），再让服务用它
+sudo install -d -o keepessence -g keepessence -m 700 /srv/keepessence/data-restored
+$C run --rm --no-deps -v /srv/keepessence/data-restored:/restore app \
+  node dist/restore.mjs /backups/<备份目录名> --to /restore
+$C down
+sed -i "s#^KE_DATA_DIR=.*#KE_DATA_DIR=/srv/keepessence/data-restored#" deploy/.env
+$C up -d
+```
+
+- 目标目录里已经有东西时拒绝，什么都不改。要原地覆盖现在的数据目录：先 `$C stop`，再 `$C run --rm --no-deps app node dist/restore.mjs /backups/<备份目录名> --to /data --force`，然后 `$C start`。服务没停时带 `--force` 也拒绝。
+- `SIGNING_KEY` 等设置不在备份里，在 `deploy/app.env` 里；这个文件要另外保管一份。
+
+### 数据迁移和文件迁移（从 V1 导出的文件导入）
+
+两条命令的说明在仓库 README 的迁移一节（`dist/import-d1.mjs`、`dist/import-files.mjs`）。输入拷到宿主机的一个目录，只读挂进去；输出写进数据目录。导入时服务不能开着目标库，所以先停。
+
+```sh
+$C stop
+# 库：wrangler d1 export 写出的 SQL 文件 → /data/core.sqlite（已经有库时拒绝，--overwrite 才替换）
+$C run --rm --no-deps -v /srv/keepessence/import:/import:ro app \
+  node dist/import-d1.mjs /import/<导出文件>.sql /data/core.sqlite
+# 文件：从 R2 拷下来的目录（每个对象在它的 key 这个相对路径上）→ /data/files；先 --dry-run 看一遍
+$C run --rm --no-deps -v /srv/keepessence/import:/import:ro app \
+  node dist/import-files.mjs /import/<桶的拷贝> /data/files --db /data/core.sqlite --dry-run
+$C run --rm --no-deps -v /srv/keepessence/import:/import:ro app \
+  node dist/import-files.mjs /import/<桶的拷贝> /data/files --db /data/core.sqlite
+$C start
+```
+
+- 迁移文件在镜像的 `/app/migrations`，命令在 `/app` 下执行，`--migrations` 不用写。
+- 导出时要逐张表点名，名单由工具给出，在镜像里也能跑：`$C run --rm --no-deps app node dist/import-d1.mjs --print-tables`。
+- `import-files` 的退出码：0 全部就位；3 做完了但有清单要看；1 失败；2 没开始。
+- 导入出来的文件归容器的用户所有，也就是 `KE_UID`，服务直接能用。
+
+### 在镜像的构建段里跑测试（arm64 上的 `npm run test:node`）
+
+```sh
+docker build -f deploy/Dockerfile --target build -t keepessence-core:test .
+docker run --rm keepessence-core:test npm run test:node
+docker image rm keepessence-core:test
+```
+
+## 正式切换：打开隧道
+
+隧道是在 Cloudflare 一侧管理的那种（只有一个令牌，这里没有配置文件）。在 Cloudflare 的隧道设置里把公开主机名指到服务 `http://app:8801`。
+
+```sh
+cp deploy/cloudflared.env.example deploy/cloudflared.env && chmod 600 deploy/cloudflared.env    # 填 TUNNEL_TOKEN
+# deploy/app.env：TRUSTED_PROXY=1，去掉 ALLOW_HTTP 和 OUTBOUND=off，APP_ORIGIN 是正式地址
+$C --profile tunnel up -d                                 # app 健康之后 cloudflared 才启动
+$C --profile tunnel ps
+$C --profile tunnel logs --tail 50 cloudflared
+$C --profile tunnel stop cloudflared                      # 关掉对外的入口，app 不受影响（回退到 V1 时用）
+```
+
+带了 `--profile tunnel` 的 `down` 才会把 `cloudflared` 一起删掉；启动过隧道之后，日常命令都带上它。
+
+## 核对过和没核对过的
+
+在 x86_64 的开发机上实际走过（记录在项目目录的 `m6a-report/docker-walk.txt` 和 `docker-walk-2.txt`）：构建；以一个哪里都没有账号的 uid（12345）运行；登录、存入、上传、下载；网页和接口同一个端口；`down` 再 `up` 后数据还在；停和起；健康检查在两种设置下的结果；服务运行中备份、恢复到新目录、服务在恢复出的目录上启动。
+
+没有核对过的：
+
+- linux/arm64 上的构建和运行（基础镜像有 arm64 版本；`npm run test:node` 要在 arm64 上跑一次）。
+- `cloudflared` 没有启动过（没有令牌，也不该从开发机连 Cloudflare）：只核对了 compose 配置能解析、`cloudflare/cloudflared:2026.12.0` 有 arm64 版本。隧道发给 `app` 的请求是否带 `x-forwarded-proto: https` 和 `cf-connecting-ip`，要在经过正式反向代理的那次登录回跳里验。
+- 数据迁移和文件迁移的两条命令在这个镜像里只核对了能启动（`--print-tables`、用法说明）；用真实导出文件在容器里跑一遍，是迁移演练的事。
+- 总开关 `OUTBOUND` 的代码（`src/node/outbound.ts`）在另一个提交里；这个提交只在 `app.env.example` 和步骤里写了它，没有在容器里验过它的效果。

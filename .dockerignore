@@ -1,0 +1,14 @@
+# What the image build does not need, and what must never reach an image.
+.git
+.github
+node_modules
+dist
+data
+.wrangler
+.dev.vars
+.env*
+**/*.env
+deploy
+runner
+transcriber
+docs
