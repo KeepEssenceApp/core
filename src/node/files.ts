@@ -1,131 +1,244 @@
-// The R2 interface over a local directory: the simplest thing that keeps `env.FILES` working on Node.
-// (M1 only. The storage interface proper, S3-compatible with a local driver, is M2.)
+// `env.FILES` on Node: the FileStore interface (src/files.ts) over a local directory.
 //
-// One file per object, named by the percent-encoded key, so the key is unchanged and never becomes a path.
-// The content type sits next to it in `<name>.meta`. An object appears only when its upload completed:
-// bytes are written to a temporary file and renamed into place.
+// A key is a relative path under the root, unchanged: `u/{user id}/{sha256}` is `{root}/u/{user id}/{sha256}`.
+// Keys are held to a strict pattern with no dot in it, so `.`, `..` and `.tmp` can never be a key and no key
+// leaves the root. A key that does not match is an error in every method, before the disk is touched.
+//
+// An object appears at its path only complete: the bytes go to `{root}/.tmp/{random}`, are synced, and the file is
+// renamed into place. The content type is not kept (downloads take it from `assets.content_type`).
+// Directories are 0700 and files 0600.
 import { randomUUID } from "node:crypto";
-import { createWriteStream, mkdirSync } from "node:fs";
-import { readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
-import { join } from "node:path";
-import { Readable } from "node:stream";
-import { pipeline } from "node:stream/promises";
+import { chmodSync, mkdirSync } from "node:fs";
+import { mkdir, open, readdir, readFile, rename, rm, rmdir, stat, unlink, type FileHandle } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import type { FileStore } from "../files";
 
-const META = ".meta";
-const TMP = ".tmp-";
+const KEY = /^[A-Za-z0-9_-]+(\/[A-Za-z0-9_-]+)*$/;
+/** A list prefix: the characters of a key and "/", not starting with "/" and without "//". May be empty. */
+const PREFIX = /^(?!\/)(?!.*\/\/)[A-Za-z0-9_/-]*$/;
+/** One path segment of a key. Anything else on disk (`.tmp`, a stray file) is not an object. */
+const SEGMENT = /^[A-Za-z0-9_-]+$/;
+const KEY_MAX = 512;
+const LIST_MAX = 1000;
+const TMP = ".tmp";
+const CHUNK = 64 * 1024;
+const HOUR_MS = 60 * 60 * 1000;
 
-interface HttpMetadata {
-  contentType?: string;
+const code = (e: unknown) => (e as NodeJS.ErrnoException | null)?.code;
+const show = (s: unknown) => JSON.stringify(typeof s === "string" ? s.slice(0, 80) : String(s));
+
+async function syncDir(dir: string): Promise<void> {
+  const handle = await open(dir, "r");
+  try {
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
 }
 
-interface Listed {
-  key: string;
-  size: number;
-  uploaded: Date;
+/** The file as a stream. Nothing is opened until the first read; the handle closes at the end, on error and on cancel. */
+function fileStream(path: string): ReadableStream<Uint8Array> {
+  let file: FileHandle | undefined;
+  let over = false;
+  const close = async () => {
+    const f = file;
+    file = undefined;
+    await f?.close();
+  };
+  return new ReadableStream<Uint8Array>(
+    {
+      async pull(controller) {
+        try {
+          file ??= await open(path, "r");
+          // Cancelled while the file was being opened: nobody is left to close it.
+          if (over) return await close();
+          const { bytesRead, buffer } = await file.read(new Uint8Array(CHUNK), 0, CHUNK, null);
+          if (over) return;
+          if (bytesRead === 0) {
+            over = true;
+            await close();
+            controller.close();
+          } else {
+            controller.enqueue(buffer.subarray(0, bytesRead));
+          }
+        } catch (e) {
+          over = true;
+          await close().catch(() => {});
+          throw e;
+        }
+      },
+      async cancel() {
+        over = true;
+        await close();
+      },
+    },
+    // Without this the stream reads ahead as soon as it exists, and an object nobody reads would hold a file open.
+    { highWaterMark: 0 },
+  );
 }
 
-export class LocalFiles {
-  readonly #dir: string;
+export class LocalFiles implements FileStore {
+  readonly #root: string;
+  readonly #tmp: string;
 
   constructor(dir: string) {
-    this.#dir = dir;
-    mkdirSync(dir, { recursive: true });
+    this.#root = resolve(dir);
+    this.#tmp = join(this.#root, TMP);
+    for (const d of [this.#root, this.#tmp]) {
+      mkdirSync(d, { recursive: true, mode: 0o700 });
+      chmodSync(d, 0o700);
+    }
   }
 
   #path(key: string): string {
-    // encodeURIComponent leaves no "/" and never yields "." or "..": the name stays inside the directory.
-    return join(this.#dir, encodeURIComponent(key).replace(/\./g, "%2E"));
+    if (typeof key !== "string" || key.length > KEY_MAX || !KEY.test(key)) throw new Error(`not a valid file key: ${show(key)}`);
+    return join(this.#root, key);
   }
 
-  async put(key: string, value: ReadableStream | ArrayBuffer | ArrayBufferView | string | Blob | null, options?: { httpMetadata?: HttpMetadata }): Promise<Listed> {
+  async get(key: string): Promise<{ body: ReadableStream<Uint8Array>; arrayBuffer(): Promise<ArrayBuffer> } | null> {
     const path = this.#path(key);
-    const tmp = join(this.#dir, TMP + randomUUID());
     try {
-      if (value instanceof ReadableStream) {
-        await pipeline(Readable.fromWeb(value as unknown as import("node:stream/web").ReadableStream), createWriteStream(tmp));
-      } else {
-        const bytes =
-          value === null ? new Uint8Array(0)
-          : typeof value === "string" ? new TextEncoder().encode(value)
-          : value instanceof Blob ? new Uint8Array(await value.arrayBuffer())
-          : value instanceof ArrayBuffer ? new Uint8Array(value)
-          : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-        await writeFile(tmp, bytes);
-      }
-      await writeFile(path + META, JSON.stringify({ httpMetadata: options?.httpMetadata ?? {} }));
-      await rename(tmp, path);
+      if (!(await stat(path)).isFile()) return null;
     } catch (e) {
-      await rm(tmp, { force: true });
+      if (code(e) === "ENOENT" || code(e) === "ENOTDIR") return null;
       throw e;
     }
-    const s = await stat(path);
-    return { key, size: s.size, uploaded: s.mtime };
-  }
-
-  async get(key: string) {
-    const path = this.#path(key);
-    let bytes: Buffer;
-    let uploaded: Date;
-    try {
-      bytes = await readFile(path);
-      uploaded = (await stat(path)).mtime;
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
-      throw e;
-    }
-    let httpMetadata: HttpMetadata = {};
-    try {
-      httpMetadata = JSON.parse(await readFile(path + META, "utf8")).httpMetadata ?? {};
-    } catch {}
-    const copy = () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
     return {
-      key,
-      size: bytes.byteLength,
-      uploaded,
-      httpMetadata,
-      get body(): ReadableStream<Uint8Array> {
-        return new Blob([copy()]).stream() as ReadableStream<Uint8Array>;
+      body: fileStream(path),
+      async arrayBuffer() {
+        const bytes = await readFile(path);
+        return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
       },
-      arrayBuffer: async () => copy(),
-      text: async () => new TextDecoder().decode(bytes),
-      json: async () => JSON.parse(new TextDecoder().decode(bytes)),
-      blob: async () => new Blob([copy()], { type: httpMetadata.contentType ?? "" }),
     };
   }
 
-  async delete(keys: string | string[]): Promise<void> {
-    for (const key of Array.isArray(keys) ? keys : [keys]) {
-      const path = this.#path(key);
-      await rm(path, { force: true });
-      await rm(path + META, { force: true });
-    }
-  }
-
-  async list(options: { prefix?: string; limit?: number; cursor?: string } = {}): Promise<{ objects: Listed[]; truncated: boolean; cursor?: string; delimitedPrefixes: string[] }> {
-    const limit = Math.min(Math.max(options.limit ?? 1000, 1), 1000);
-    const keys = (await readdir(this.#dir))
-      .filter((name) => !name.endsWith(META) && !name.startsWith(TMP))
-      .map((name) => decodeURIComponent(name))
-      .filter((key) => key.startsWith(options.prefix ?? "") && (options.cursor === undefined || key > options.cursor))
-      .sort();
-    const page = keys.slice(0, limit);
-    const objects: Listed[] = [];
-    for (const key of page) {
+  async put(key: string, body: ReadableStream<Uint8Array>, _options?: { httpMetadata: { contentType: string } }): Promise<void> {
+    const path = this.#path(key);
+    const tmp = join(this.#tmp, randomUUID());
+    try {
+      const file = await open(tmp, "wx", 0o600);
       try {
-        const s = await stat(this.#path(key));
-        objects.push({ key, size: s.size, uploaded: s.mtime });
-      } catch {}
+        const reader = body.getReader();
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            for (let at = 0; at < value.byteLength; ) at += (await file.write(value, at, value.byteLength - at)).bytesWritten;
+          }
+        } catch (e) {
+          reader.cancel(e).catch(() => {});
+          throw e;
+        }
+        await file.sync();
+      } finally {
+        await file.close();
+      }
+
+      const dir = dirname(path);
+      let made = await mkdir(dir, { recursive: true, mode: 0o700 });
+      try {
+        await rename(tmp, path);
+      } catch (e) {
+        // A delete running at the same time removed the directory as empty, between the two steps above.
+        if (code(e) !== "ENOENT") throw e;
+        const again = await mkdir(dir, { recursive: true, mode: 0o700 });
+        if (again !== undefined && (made === undefined || again.length < made.length)) made = again;
+        await rename(tmp, path);
+      }
+      // The new name is durable once its directory is synced; a directory made here, once its parent is too.
+      const top = made === undefined ? dir : dirname(made);
+      try {
+        for (let d = dir; ; d = dirname(d)) {
+          await syncDir(d);
+          if (d === top || d === this.#root) break;
+        }
+      } catch (e) {
+        // The directory is gone: the object was complete at its path and has been deleted since. Not a failed write.
+        if (code(e) !== "ENOENT") throw e;
+      }
+    } catch (e) {
+      await rm(tmp, { force: true }).catch(() => {});
+      throw e;
     }
-    const truncated = keys.length > limit;
-    return { objects, truncated, cursor: truncated ? page[page.length - 1] : undefined, delimitedPrefixes: [] };
   }
 
-  /** Tests only: nothing stored. */
-  async clear(): Promise<void> {
-    for (const name of await readdir(this.#dir)) await rm(join(this.#dir, name), { force: true });
+  async delete(keys: string | string[]): Promise<void> {
+    // Every key is checked before anything is removed.
+    const paths = (Array.isArray(keys) ? keys : [keys]).map((key) => this.#path(key));
+    for (const path of paths) {
+      try {
+        await unlink(path);
+      } catch (e) {
+        // No such object, which is not an error. (A directory at that path is not an object either.)
+        if (code(e) === "ENOENT" || code(e) === "ENOTDIR" || code(e) === "EISDIR") continue;
+        if (code(e) === "EPERM" && (await stat(path).then((s) => s.isDirectory(), () => false))) continue;
+        throw e;
+      }
+      // Directories this left empty go too, up to but not including the root. rmdir refuses one that is not empty.
+      for (let d = dirname(path); d !== this.#root && d.startsWith(this.#root); d = dirname(d)) {
+        try {
+          await rmdir(d);
+        } catch {
+          break;
+        }
+      }
+    }
+  }
+
+  /** Keys that start with `prefix`, in byte order, at most `limit` (1,000 at most and by default). No cursor. */
+  async list(options: { prefix?: string; limit?: number } = {}): Promise<{ objects: { key: string }[]; truncated: boolean }> {
+    const prefix = options.prefix ?? "";
+    if (typeof prefix !== "string" || prefix.length > KEY_MAX || !PREFIX.test(prefix)) throw new Error(`not a valid file key prefix: ${show(prefix)}`);
+    const asked = options.limit ?? LIST_MAX;
+    if (!Number.isInteger(asked) || asked < 1) throw new Error(`not a valid list limit: ${show(asked)}`);
+    const limit = Math.min(asked, LIST_MAX);
+    // Only the directory the prefix points into is read, and what lies below it.
+    const cut = prefix.lastIndexOf("/") + 1;
+    const keys: string[] = [];
+    await this.#walk(prefix.slice(0, cut), prefix.slice(cut), limit + 1, keys);
+    return { objects: keys.slice(0, limit).map((key) => ({ key })), truncated: keys.length > limit };
+  }
+
+  /** Appends to `out`, in key order, the keys in directory `base` ("" or ending in "/") whose next segment starts with `start`; stops at `max`. */
+  async #walk(base: string, start: string, max: number, out: string[]): Promise<void> {
+    let entries;
+    try {
+      entries = await readdir(join(this.#root, base), { withFileTypes: true });
+    } catch (e) {
+      if (code(e) === "ENOENT" || code(e) === "ENOTDIR") return;
+      throw e;
+    }
+    // A directory sorts as "name/", where all its keys begin. The characters are ASCII: this is byte order.
+    const found = entries
+      .filter((e) => SEGMENT.test(e.name) && e.name.startsWith(start) && (e.isFile() || e.isDirectory()))
+      .map((e) => (e.isDirectory() ? base + e.name + "/" : base + e.name))
+      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    for (const key of found) {
+      if (out.length >= max) return;
+      if (key.endsWith("/")) await this.#walk(key, "", max, out);
+      else if (key.length <= KEY_MAX) out.push(key);
+    }
+  }
+
+  /** Removes the temporary files of writes that never finished: those not written to for `olderThanMs`. */
+  async sweep(olderThanMs = HOUR_MS): Promise<void> {
+    const before = Date.now() - olderThanMs;
+    for (const name of await readdir(this.#tmp)) {
+      const path = join(this.#tmp, name);
+      try {
+        if ((await stat(path)).mtimeMs < before) await rm(path, { force: true });
+      } catch (e) {
+        if (code(e) !== "ENOENT") throw e;
+      }
+    }
   }
 }
 
-export function openFiles(dir: string): R2Bucket {
-  return new LocalFiles(dir) as unknown as R2Bucket;
+/** The file store of a running server: old temporary files are cleared now and every hour from now. */
+export function openFiles(dir: string): FileStore {
+  const files = new LocalFiles(dir);
+  const sweep = () => void files.sweep().catch((e) => console.error("clearing old temporary files failed", e));
+  sweep();
+  setInterval(sweep, HOUR_MS).unref();
+  return files;
 }

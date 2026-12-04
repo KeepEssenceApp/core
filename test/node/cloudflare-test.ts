@@ -2,7 +2,7 @@
 // The tests are not changed: they import `env`, `reset`, `applyD1Migrations`, `createExecutionContext` and
 // `waitOnExecutionContext` from here, and get the Node database and file store behind the same interfaces.
 import "../../src/node/globals";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { NodeD1Database } from "../../src/node/d1";
@@ -24,7 +24,20 @@ function wranglerVars(path: string): Record<string, string> {
 
 const db = new NodeD1Database(":memory:");
 const dir = mkdtempSync(join(tmpdir(), "ke-test-files-"));
-const files = new LocalFiles(dir);
+let store = new LocalFiles(dir);
+// What the tests ask of `env.FILES` beyond the FileStore interface, kept out of the driver: R2 also takes a string
+// as the body (`put(key, "x")`), and the store is emptied between tests.
+const files = {
+  get: (key: string) => store.get(key),
+  put: (key: string, body: ReadableStream<Uint8Array> | string, options?: { httpMetadata: { contentType: string } }) =>
+    store.put(key, typeof body === "string" ? (new Blob([body]).stream() as ReadableStream<Uint8Array>) : body, options),
+  delete: (keys: string | string[]) => store.delete(keys),
+  list: (options?: { prefix?: string; limit?: number }) => store.list(options),
+};
+function clearFiles(): void {
+  for (const name of readdirSync(dir)) rmSync(join(dir, name), { recursive: true, force: true });
+  store = new LocalFiles(dir);
+}
 process.on("exit", () => rmSync(dir, { recursive: true, force: true }));
 
 export const env: Record<string, unknown> = {
@@ -44,7 +57,7 @@ export const env: Record<string, unknown> = {
 /** Empties the database and the file store. */
 export async function reset(): Promise<void> {
   db.reset();
-  await files.clear();
+  clearFiles();
 }
 
 export async function applyD1Migrations(target: unknown, migrations: Migration[]): Promise<void> {

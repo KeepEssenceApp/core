@@ -1,8 +1,9 @@
+import type { FileStore } from "./files";
 import { CONTRACT } from "./generated/contract";
 
 export interface Env {
   DB: D1Database;
-  FILES: R2Bucket;
+  FILES: FileStore;
   WEB?: Fetcher;
 
   APP_ORIGIN?: string;
