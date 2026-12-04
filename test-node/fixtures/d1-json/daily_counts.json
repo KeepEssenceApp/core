@@ -1,0 +1,37 @@
+[
+  {
+    "results": [
+      {
+        "user_id": "usr_zlw2pofvq8PMGPPI",
+        "day": "2026-12-04",
+        "source": "web",
+        "saved": 4,
+        "analysed": 0,
+        "digests": 0,
+        "notes": 0
+      },
+      {
+        "user_id": "usr_rLKrbb_qoGw7Wcsy",
+        "day": "2026-12-04",
+        "source": "web",
+        "saved": 2,
+        "analysed": 0,
+        "digests": 0,
+        "notes": 0
+      },
+      {
+        "user_id": "usr_zlw2pofvq8PMGPPI",
+        "day": "2026-12-04",
+        "source": "",
+        "saved": 0,
+        "analysed": 0,
+        "digests": 0,
+        "notes": 1
+      }
+    ],
+    "success": true,
+    "meta": {
+      "duration": 0
+    }
+  }
+]

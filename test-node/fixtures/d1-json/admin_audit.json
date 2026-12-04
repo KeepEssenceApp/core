@@ -1,0 +1,46 @@
+[
+  {
+    "results": [
+      {
+        "seq": 1,
+        "id": "aud_0b105a92bceba50d4e18e4f7",
+        "at": 1796356584870,
+        "action": "invite.add",
+        "target": "ann@example.com",
+        "detail": "",
+        "source": "core"
+      },
+      {
+        "seq": 2,
+        "id": "aud_iDNfsokUsVkmL-MR",
+        "at": 1796356584882,
+        "action": "login_code.mint",
+        "target": "ann@example.com",
+        "detail": "",
+        "source": "core"
+      },
+      {
+        "seq": 3,
+        "id": "aud_d00e89a40161a94c1b569b97",
+        "at": 1796356584926,
+        "action": "invite.add",
+        "target": "bob@example.com",
+        "detail": "",
+        "source": "core"
+      },
+      {
+        "seq": 4,
+        "id": "aud_KG0qbVRl99Mwa_Uq",
+        "at": 1796356584937,
+        "action": "login_code.mint",
+        "target": "bob@example.com",
+        "detail": "",
+        "source": "core"
+      }
+    ],
+    "success": true,
+    "meta": {
+      "duration": 0
+    }
+  }
+]
