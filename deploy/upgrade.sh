@@ -3,7 +3,11 @@
 #
 #   deploy/upgrade.sh [--stop-first] [TAG]     TAG: the image keepessence-core:TAG, built before (default: KE_TAG
 #                                              of deploy/.env, which starts the same image again: after a change
-#                                              of deploy/app.env or of the web directory)
+#                                              of deploy/app.env)
+#   deploy/upgrade.sh --web DIR [TAG]          the same, and the new one serves the web app of DIR, an absolute path
+#                                              on the host, in place of KE_WEB_DIR of deploy/.env (deploy/web.sh
+#                                              puts a version of the web app in a directory of its own and calls
+#                                              this). Not with --stop-first: see below
 #   deploy/upgrade.sh --live                   prints the service that serves now: core-blue or core-green
 #
 # The application is two services, core-blue and core-green; one serves, the other is not running. An upgrade:
@@ -25,6 +29,18 @@
 # that the image before is back, and answers them, before the proxy gives up on the first of them at 90 s.
 # KE_UPGRADE_WAIT=N makes it N seconds from the start of the new one, in both ways: for a migration that is known
 # to run longer, with --stop-first, where the requests held longer than 90 s are answered 502.
+#
+# --web DIR: the web app is read once, when the application starts, so another version of it is served by starting
+# the application again with that directory mounted: the same overlap as above, with the same image unless a TAG
+# is given too. If the new one does not come up on DIR (no index.html in it, not readable by KE_UID, not there),
+# it is stopped and the one that serves goes on serving the web app it has. KE_WEB_DIR of deploy/.env is written
+# where KE_TAG is, after the new one serves, and KE_WEB_DIR_BEFORE beside it: the directory served until then, the
+# one to go back to (the same command with that directory).
+# --web is refused with --stop-first, and for the one move from the layout before the proxy (which stops first).
+# There, when the new image does not come up, the image before is started in its place while callers wait: it
+# would have to be started on the web app before as well, and a start that failed because of DIR would look like
+# an image that failed, with requests held all the while for a reason the overlap finds out without anyone
+# waiting. An upgrade that has to stop first is one move, the web app another: the image first, then --web.
 #
 # Also the first start (nothing running: starts core-blue and the proxy) and the one move from the layout before
 # the proxy, where the service `app` was the application itself: that one is stopped, the proxy takes its name and
@@ -127,9 +143,17 @@ profiles_with() {
 
 stop_first=0
 tag=
-for arg in "$@"; do
+web=
+while [ $# -gt 0 ]; do
+  arg=$1; shift
   case "$arg" in
     --stop-first) stop_first=1 ;;
+    --web)
+      [ $# -gt 0 ] || die "--web needs a directory"
+      web=$1; shift
+      # An absolute path, written as it will stand in deploy/.env: nothing compose or sed would read as more than a path.
+      [[ "$web" =~ ^/[A-Za-z0-9._/@+-]*[A-Za-z0-9._@+-]$ ]] || die "--web: $web is not an absolute path of letters, digits and . _ @ + - (and no / at the end)"
+      ;;
     --live) colour=$(live); [ -n "$colour" ] || die "nothing serves yet: $upstream is not there"; echo "core-$colour"; exit 0 ;;
     -h | --help) sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
     -*) die "unknown option $arg" ;;
@@ -147,6 +171,10 @@ tag=${tag:-$was}
 [ -n "$tag" ] || die "no tag given and KE_TAG of $envfile is empty"
 quiet docker image inspect "keepessence-core:$tag" || die "there is no image keepessence-core:$tag on this machine. Build it from a checkout of that commit: KE_TAG=$tag docker compose -f deploy/docker-compose.yml --env-file deploy/.env build core"
 export KE_TAG=$tag # what `up` below starts; deploy/.env is changed at the end, when it is true
+web_was=$(env_get KE_WEB_DIR)
+# The same for the web directory: every container started from here on mounts it, and no other is started when
+# it is given (stop first is refused below).
+if [ -n "$web" ]; then export KE_WEB_DIR=$web; fi
 
 old=$(live)
 legacy=0
@@ -160,6 +188,10 @@ elif [ "$old" = blue ]; then
   new=green
 else
   new=blue
+fi
+if [ -n "$web" ] && [ "$stop_first" = 1 ]; then
+  if [ "$legacy" = 1 ]; then die "--web is not for the move from the layout before the proxy, which stops first: make the move, then run --web"; fi
+  die "--web and --stop-first do not go together: upgrade the image with --stop-first, then run --web (why: the head of this script)"
 fi
 
 show_log() { echo "--- the last lines of core-$new:" >&2; compose logs --no-log-prefix --tail 30 "core-$new" >&2 || true; }
@@ -216,6 +248,7 @@ elif [ "$stop_first" = 1 ]; then
   fi
 else
   say "core-$old ($was) serves. Starting core-$new on $tag beside it"
+  if [ -n "$web" ]; then say "core-$new is given the web app of $web (core-$old has ${web_was:-none})"; fi
   start_new
   if ! wait_until_it_answers "$new" $((SECONDS + wait_seconds)); then
     show_log
@@ -231,8 +264,15 @@ fi
 
 through_the_proxy || die "the proxy is on core-$new, but a request through it was not answered 200: see 'logs app' and 'logs core-$new'"
 
-# deploy/.env says what is true now: the tag, and which colour `up`, `ps`, `stop` and `logs` mean.
+# deploy/.env says what is true now: the tag, which colour `up`, `ps`, `stop` and `logs` mean, and, when this run
+# changed it, the web directory, with the one served before it.
 profiles=$(profiles_with "$new")
 env_set KE_TAG "$tag"
 env_set COMPOSE_PROFILES "$profiles"
-say "done: core-$new serves keepessence-core:$tag (deploy/.env: KE_TAG=$tag, COMPOSE_PROFILES=$profiles)"
+if [ -n "$web" ]; then
+  if [ "$web" != "$web_was" ] && [ -n "$web_was" ]; then env_set KE_WEB_DIR_BEFORE "$web_was"; fi
+  env_set KE_WEB_DIR "$web"
+  say "done: core-$new serves keepessence-core:$tag with the web app of $web (deploy/.env: KE_TAG=$tag, COMPOSE_PROFILES=$profiles, KE_WEB_DIR=$web)"
+else
+  say "done: core-$new serves keepessence-core:$tag (deploy/.env: KE_TAG=$tag, COMPOSE_PROFILES=$profiles)"
+fi
