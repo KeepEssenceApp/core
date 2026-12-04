@@ -496,6 +496,89 @@ $C stop cloudflared                                       # 关掉对外的入�
 
 `COMPOSE_PROFILES` 里有了 `tunnel`，`$C up -d`、`$C ps`、`$C down` 就都带着 `cloudflared`；`deploy/upgrade.sh` 换颜色时保留它。**不要用 `--profile tunnel`**（见最上面）。
 
+## 在同一台机器上另起一套演练实例
+
+要在服务器上先把一次升级走一遍（比如“从单容器的布局迁过来”），又不碰线上那一套时用。两套之间**共用的只有镜像**（`keepessence-core:<标签>`、代理和隧道的镜像）；别的各是各的：
+
+| | 线上 | 演练 |
+|---|---|---|
+| 检出目录（`deploy/.env`、`deploy/app.env`、`proxy/upstream`、升级的锁都在它里面） | `/srv/keepessence/core` | `/srv/keepessence-drill/core` |
+| compose 项目名（容器名和网络名的前缀） | `keepessence`（compose 文件里的 `name:`） | `keepessence-drill`（演练的 `deploy/.env` 里的 `COMPOSE_PROJECT_NAME`） |
+| 三个目录 | `/srv/keepessence/{data,web,backups}` | `/srv/keepessence-drill/{data,web,backups}` |
+| 宿主机端口 | `127.0.0.1:8801` | `127.0.0.1:8811`（演练的 `deploy/.env` 里的 `KE_PORT`） |
+| 隧道 | 线上的隧道和主机名 | 另建的一条隧道、它自己的令牌、测试主机名 |
+
+**项目名是要害。** compose 靠项目名认哪些容器是自己的，而 compose 文件里写死了 `name: keepessence`。第二个检出目录不改项目名的话，在它里面 `$C ps -a` 列出来的就是线上的容器，`$C up -d` 或 `deploy/upgrade.sh` 会按演练目录的设置把线上的容器重建一遍。`deploy/.env` 里的 `COMPOSE_PROJECT_NAME` 盖过 compose 文件里的 `name:`（`baf1e5c` 那一版的 compose 文件同样），`$C` 和 `deploy/upgrade.sh` 读的都是这个文件，所以写这一行就够，不用改命令。**第 3 步的核对不过，不要往下做。**
+
+`$C` 里是相对路径，`deploy/upgrade.sh` 也按它自己所在的目录找文件：**在哪个检出目录里执行，管的就是哪一套。** 每条命令之前看一眼 `pwd`；演练期间不要用绝对路径调另一套的 `upgrade.sh`。
+
+```sh
+# 1 演练自己的三个目录；网页拷线上的那一份（-a 连属主一起带过来）
+sudo mkdir -p /srv/keepessence-drill/{data,web,backups}
+sudo chown 10001:10001 /srv/keepessence-drill/{data,web,backups}
+sudo chmod 700 /srv/keepessence-drill/{data,web,backups}
+sudo cp -a /srv/keepessence/web/. /srv/keepessence-drill/web/
+
+# 2 演练自己的检出目录，停在演练起步的那个提交上（要演练迁布局，就是线上现在跑的那个提交）
+git clone https://github.com/KeepEssenceApp/core.git /srv/keepessence-drill/core
+cd /srv/keepessence-drill/core
+git checkout --detach <起步的提交>
+
+# 3 env 文件：不要拷线上的，从样例重新填
+cp deploy/compose.env.example deploy/.env
+#   KE_TAG=<起步的标签>                         这个镜像本机已经有（docker images keepessence-core），不用再构建
+#   KE_DATA_DIR=/srv/keepessence-drill/data     三个目录都是演练的
+#   KE_WEB_DIR=/srv/keepessence-drill/web
+#   KE_BACKUP_DIR=/srv/keepessence-drill/backups
+#   KE_PORT=8811
+#   COMPOSE_PROJECT_NAME=keepessence-drill      样例里没有这一行，加上
+cp deploy/app.env.example deploy/app.env && chmod 600 deploy/app.env       # 怎么填见下
+C="docker compose -f deploy/docker-compose.yml --env-file deploy/.env"
+$C config | grep -E '^name:|published:|source: /'     # 必须是 name: keepessence-drill、8811、三个 /srv/keepessence-drill/… 目录
+$C ps -a                                              # 必须是空的。列出了线上的容器：项目名没生效，停手
+
+# 4 数据。空库：什么都不用做（见“从空库起步”）。要线上数据的一份拷贝：
+(cd /srv/keepessence/core && $C run --rm --no-deps core node dist/backup.mjs)      # 线上平时的备份命令；单容器的布局上服务名不是 core，是 `app`
+sudo ls /srv/keepessence/backups                                                   # 刚写出的那个目录名
+$C run --rm --no-deps -v /srv/keepessence/backups:/from:ro core \
+  node dist/restore.mjs /from/<备份目录名> --to /data                              # 在演练的检出目录里；单容器的布局上同样是 `app`
+
+# 5 启动，核对
+deploy/upgrade.sh                                     # 单容器的布局（baf1e5c 和之前）上是：$C up -d
+$C ps
+curl -s -o /dev/null -w '%{http_code}\n' -H 'x-forwarded-proto: https' http://127.0.0.1:8811/v1/meta      # 200
+docker compose ls                                     # keepessence 和 keepessence-drill 两行
+```
+
+第 4 步对线上只做了两件事：跑一次平时的备份，把线上的备份目录**只读**挂进演练的一次性容器。演练的容器从不挂线上的数据目录。
+
+演练的 `deploy/app.env`：
+
+- **`SIGNING_KEY`、`ADMIN_SECRET` 新生成，不用线上的。** 这样演练签出的上传、下载地址在线上无效，线上的管理密钥也调不了演练的 `/admin/*`。登录用 `POST /admin/login-codes` 取验证码（带演练自己的 `ADMIN_SECRET`）。
+- **往外发的密钥都不填**：`LLM_API_KEY`、`RESEND_API_KEY`、`VAPID_PUBLIC_KEY` 和 `VAPID_PRIVATE_KEY`、`FEEDBACK_GITHUB_TOKEN`。演练实例有自己的定时任务，每分钟照常跑；库是线上的拷贝时，填了哪个密钥，它就会替线上的真实账户调模型、发邮件、发推送。读网页没有密钥可关：拷贝来的库里排着队的链接，演练实例会去读。
+- `APP_ORIGIN=https://<测试主机名>`，`TRUSTED_PROXY=1`，`ALLOW_HTTP=0`（见“测试地址”）。其余照线上的填。
+
+**演练的隧道**（要经 Cloudflare 走一遍时）：在 Cloudflare 里**另建一条隧道**，公开主机名填测试主机名，服务同样是 `http://app:8801`（`app` 在演练自己的网络里解析到演练的代理，两套的网络互不相通）。新隧道的令牌填进演练的 `deploy/cloudflared.env`，然后照“正式切换：打开隧道”往演练的 `COMPOSE_PROFILES` 里加 `tunnel`、`$C up -d`。**绝不能拷线上的 `deploy/cloudflared.env`**：同一个令牌起两个 `cloudflared`，在 Cloudflare 看来是同一条隧道的两个副本，线上主机名的请求会有一部分被送进演练实例。
+
+之后演练什么，就在这个目录里照对应的那一节做（“从单容器的布局迁过来”“升级到某个提交”“回退到上一个镜像”），命令一字不改。注意：
+
+- **镜像是两套共用的。** 标签就是提交号，同一个标签两边是同一份代码。演练要用的标签本机已经有就不要再 `build`（重新构建会让这个标签指向一个新造的镜像；线上正在跑的容器不受影响，但它下一次重建用的就是新造的那个）。演练一个线上还没有的提交时照常 `KE_TAG=$TAG $C build core`，之后线上升到这个提交可以直接用它。
+- **内存。** 两套各有各的上限：平时多一个应用（2g）和一个代理（256m），演练里重叠切换的那几秒再多一个应用。
+- 线上的定时备份、`$C` 命令照常，互不影响。
+
+**演练做完，拆掉：**
+
+```sh
+cd /srv/keepessence-drill/core
+COMPOSE_PROFILES=blue,green,tunnel $C down            # 光 $C down 会留下上次升级停着的那个颜色（Exited）
+docker ps -a --filter label=com.docker.compose.project=keepessence-drill      # 空的
+sudo rm -rf /srv/keepessence-drill                    # 演练的数据、备份、检出目录和三个 env 文件
+```
+
+再到 Cloudflare 里删掉演练的那条隧道。镜像留着，线上要用。
+
+这一节在开发机上走过一遍（项目目录的 `r1-report/drill-instance-walk.sh`、`drill-instance-walk.txt`）：一套用 compose 文件里的项目名、停在 `baf1e5c` 的单容器布局上充当线上；旁边按上面的步骤起演练的一套，恢复进线上的备份，启动，迁到带代理的布局，再重叠升级一次，最后拆掉。每一步之后线上那一套的容器 ID、启动时间、重启次数、网络和库里的行都没变，一直答 200；在演练里存的条目线上查不到（404），线上的管理密钥在演练上是 401。没写 `COMPOSE_PROJECT_NAME` 时第 3 步的 `$C ps -a` 列出的确实是线上的容器。隧道那一段没有走（开发机上没有令牌）。
+
 ## 核对过和没核对过的
 
 在 x86_64 的开发机上实际走过（记录在项目目录的 `m6a-report/docker-walk.txt` 和 `docker-walk-2.txt`）：构建；以一个哪里都没有账号的 uid（12345）运行；登录、存入、上传、下载；网页和接口同一个端口；`down` 再 `up` 后数据还在；停和起；健康检查在两种设置下的结果；服务运行中备份、恢复到新目录、服务在恢复出的目录上启动。

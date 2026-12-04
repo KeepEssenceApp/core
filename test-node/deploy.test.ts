@@ -122,11 +122,16 @@ describe("deploy/docker-compose.yml", () => {
   });
 
   it("every name compose itself asks for is in deploy/compose.env.example, and nothing else is", () => {
-    // COMPOSE_PROFILES is compose's own: no `${…}` of the file asks for it. It is there, commented out, with who writes it.
-    const asked = [...new Set([...compose.matchAll(/\$\{([A-Z0-9_]+)/g)].map((m) => m[1]!)), "COMPOSE_PROFILES"].sort();
+    // COMPOSE_PROFILES and COMPOSE_PROJECT_NAME are compose's own: no `${…}` of the file asks for them. They are
+    // there, commented out: the first with who writes it, the second for a second instance on the same machine only.
+    const asked = [...new Set([...compose.matchAll(/\$\{([A-Z0-9_]+)/g)].map((m) => m[1]!)), "COMPOSE_PROFILES", "COMPOSE_PROJECT_NAME"].sort();
     const lines = linesOf(readFileSync("deploy/compose.env.example", "utf8"));
     expect(lines.map((l) => l.name).sort()).toEqual(asked);
     expect(lines.find((l) => l.name === "COMPOSE_PROFILES")).toEqual({ name: "COMPOSE_PROFILES", value: "", active: false });
+    expect(lines.find((l) => l.name === "COMPOSE_PROJECT_NAME")).toEqual({ name: "COMPOSE_PROJECT_NAME", value: "", active: false });
+    // The live deployment's name is the compose file's: the steps for a second instance rest on that.
+    expect(compose).toMatch(/^name: keepessence$/m);
+    expect(readFileSync("deploy/README.md", "utf8")).toContain("COMPOSE_PROJECT_NAME=keepessence-drill");
   });
 
   it("the service the tunnel points at, app, is the proxy: one pinned image, the uid of the others, nothing writable", () => {
