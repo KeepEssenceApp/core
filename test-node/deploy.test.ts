@@ -208,6 +208,32 @@ describe("deploy/upgrade.sh", () => {
     expect(overlap.indexOf('point "$new"')).toBeLessThan(overlap.indexOf('compose stop "core-$old"'));
   });
 
+  it("stop first: the wait for the new one ends before the proxy gives up on what it holds, and a container that keeps restarting ends it at once", () => {
+    const held = Number(/\n\t\tlb_try_duration (\d+)s\n/.exec(caddyfile)![1]);
+    expect(Number(/^hold_seconds=(\d+)$/m.exec(upgrade)![1])).toBe(held);
+    const wait = Number(/^stop_first_seconds=(\d+)$/m.exec(upgrade)![1]);
+    // What is left is for the image before to start in its place: it has to be answering before `held` is over.
+    expect(held - wait).toBeGreaterThanOrEqual(30);
+    const stopFirst = /elif \[ "\$stop_first" = 1 \]; then\n([\s\S]*?)\nelse\n/.exec(upgrade)![1]!;
+    expect(stopFirst).toContain('until=$((held_since + stop_first_seconds))');
+    // The clock starts where the proxy begins to hold: at the move, before the old one is stopped.
+    expect(stopFirst.indexOf('point "$new"\n    held_since=$SECONDS')).toBeGreaterThan(0);
+    expect(stopFirst.indexOf("held_since=$SECONDS")).toBeLessThan(stopFirst.indexOf('compose stop "core-$old"'));
+    const waiting = /\nwait_until_it_answers\(\) \{\n([\s\S]*?)\n\}\n/.exec(upgrade)![1]!;
+    expect(waiting).toContain('[ "$(restarts "core-$1")" -ge 2 ]');
+    expect(waiting.indexOf("restarts")).toBeLessThan(waiting.indexOf('"$SECONDS" -ge "$2"'));
+  });
+
+  it("the application is given less time to finish its requests than its container is given to stop", () => {
+    const grace = Number(/\n  stop_grace_period: (\d+)s\n/.exec(service("x-core"))![1]);
+    const requests = Number(/: (\d+)_000;\n/.exec(server.slice(server.indexOf("const asked = Number(process.env.STOP_REQUESTS_MS")))![1]);
+    expect(requests).toBe(10);
+    expect(grace).toBeGreaterThanOrEqual(requests + 30);
+    // The application of the layout before the proxy has no such limit of its own: the upgrade sets one for it.
+    expect(upgrade).toContain('compose stop -t "$legacy_stop_seconds" app');
+    expect(upgrade).toMatch(/^legacy_stop_seconds=\$\{KE_UPGRADE_LEGACY_STOP:-10\}$/m);
+  });
+
   it("the steps name no service that is not in docker-compose.yml, and never the flag that replaces COMPOSE_PROFILES", () => {
     const named = new Set([...steps.matchAll(/\$C (?:[a-z-]+ )(?:--?[a-zA-Z-]+(?: \d+[a-z]*)? )*([a-z][a-z-]*)\b/g)].map((m) => m[1]!));
     const services = ["app", "core", "core-blue", "core-green", "cloudflared"];
