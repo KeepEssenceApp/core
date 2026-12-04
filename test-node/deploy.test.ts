@@ -1,6 +1,6 @@
 // The deployment's example files (deploy/): complete against what the Node entry points read, V1's ordinary
 // settings as wrangler.toml has them, no value for any secret, and in step with docker-compose.yml and the Dockerfile.
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync, statSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 const server = readFileSync("src/node/server.ts", "utf8");
@@ -8,6 +8,15 @@ const example = readFileSync("deploy/app.env.example", "utf8");
 const compose = readFileSync("deploy/docker-compose.yml", "utf8");
 const dockerfile = readFileSync("deploy/Dockerfile", "utf8");
 const steps = readFileSync("deploy/README.md", "utf8");
+const caddyfile = readFileSync("deploy/proxy/Caddyfile", "utf8");
+const upgrade = readFileSync("deploy/upgrade.sh", "utf8");
+/** One service of docker-compose.yml, or the block both colours and the one-off commands share (`x-core`). */
+function service(name: string): string {
+  if (name === "x-core") return /\nx-core: &core\n([\s\S]*?\n)\nservices:\n/.exec(compose)![1]!;
+  const from = compose.indexOf(`\n  ${name}:\n`) + name.length + 5;
+  const next = /\n {2}[a-z#]/.exec(compose.slice(from));
+  return compose.slice(from, next ? from + next.index + 1 : undefined);
+}
 
 /** Every name the Node entry points read: the application's settings, and the process's own (the server, the commands). */
 function namesRead(): string[] {
@@ -30,8 +39,8 @@ function linesOf(text: string): { name: string; value: string; active: boolean }
 
 /** What the container is given without app.env: `environment:` of the app in docker-compose.yml, and ENV in the Dockerfile. */
 function fixedForTheContainer(): string[] {
-  const block = /\n    environment:\n((?:      .*\n)+)/.exec(compose)![1]!;
-  const byCompose = [...block.matchAll(/^      ([A-Z0-9_]+):/gm)].map((m) => m[1]!);
+  const block = /\n  environment:\n((?:    .*\n)+)/.exec(service("x-core"))![1]!;
+  const byCompose = [...block.matchAll(/^    ([A-Z0-9_]+):/gm)].map((m) => m[1]!);
   const byImage = [...dockerfile.matchAll(/^(?:ENV | {4})([A-Z0-9_]+)=/gm)].map((m) => m[1]!);
   return [...new Set([...byCompose, ...byImage])];
 }
@@ -91,9 +100,11 @@ describe("deploy/app.env.example", () => {
 });
 
 describe("deploy/docker-compose.yml", () => {
-  it("publishes the core on 127.0.0.1 only, and fixes the paths inside the container", () => {
+  it("publishes one port, the proxy's, on 127.0.0.1 only, and fixes the paths inside the container", () => {
     const ports = [...compose.matchAll(/^\s+- "([^"]*:\d+)"$/gm)].map((m) => m[1]!);
     expect(ports).toEqual(["127.0.0.1:${KE_PORT:-8801}:8801"]);
+    expect(service("app")).toContain('- "127.0.0.1:${KE_PORT:-8801}:8801"');
+    expect(compose.match(/^ *ports:$/gm)).toHaveLength(1);
     for (const fixed of ["DATA_DIR: /data", "DB_PATH: /data/core.sqlite", "FILES_DIR: /data/files", "WEB_DIR: /web", "BACKUP_DIR: /backups", 'PORT: "8801"']) {
       expect(compose).toContain(fixed);
     }
@@ -111,9 +122,98 @@ describe("deploy/docker-compose.yml", () => {
   });
 
   it("every name compose itself asks for is in deploy/compose.env.example, and nothing else is", () => {
-    const asked = [...new Set([...compose.matchAll(/\$\{([A-Z0-9_]+)/g)].map((m) => m[1]!))].sort();
-    const listed = linesOf(readFileSync("deploy/compose.env.example", "utf8")).map((l) => l.name).sort();
-    expect(listed).toEqual(asked);
+    // COMPOSE_PROFILES is compose's own: no `${…}` of the file asks for it. It is there, commented out, with who writes it.
+    const asked = [...new Set([...compose.matchAll(/\$\{([A-Z0-9_]+)/g)].map((m) => m[1]!)), "COMPOSE_PROFILES"].sort();
+    const lines = linesOf(readFileSync("deploy/compose.env.example", "utf8"));
+    expect(lines.map((l) => l.name).sort()).toEqual(asked);
+    expect(lines.find((l) => l.name === "COMPOSE_PROFILES")).toEqual({ name: "COMPOSE_PROFILES", value: "", active: false });
+  });
+
+  it("the service the tunnel points at, app, is the proxy: one pinned image, the uid of the others, nothing writable", () => {
+    const proxy = service("app");
+    expect(proxy).toMatch(/\n?    image: caddy:\d+\.\d+\.\d+-alpine\n/);
+    expect(proxy).toContain('user: "${KE_UID:?set KE_UID in deploy/.env}:${KE_GID:?set KE_GID in deploy/.env}"');
+    expect(proxy).toContain("read_only: true");
+    expect(proxy).toMatch(/cap_drop:\n\s+- ALL/);
+    expect(proxy).not.toContain("profiles:");
+    // The tunnel waits for it, and its public hostname is still http://app:8801.
+    expect(service("cloudflared")).toMatch(/depends_on:\n\s+app:\n\s+condition: service_healthy/);
+    expect(caddyfile).toMatch(/^:8801 \{$/m);
+  });
+
+  it("the application is two services, one per colour, alike in everything; neither starts unless its profile is asked for", () => {
+    for (const colour of ["blue", "green"]) {
+      expect(service(`core-${colour}`)).toBe(`    <<: *core\n    profiles:\n      - ${colour}\n\n`);
+    }
+    const tools = service("core");
+    expect(tools).toMatch(/^ {4}<<: \*core\n/);
+    expect(tools).toMatch(/profiles:\n\s+- tools/);
+    expect(tools).toContain('restart: "no"');
+    // A one-off command does not build over the image that serves: no policy of its own (`build` would, at every run).
+    expect(tools).not.toMatch(/^\s+pull_policy:/m);
+    // What they share: the image by its tag, never fetched, and no port of the host.
+    const shared = service("x-core");
+    expect(shared).toContain("image: keepessence-core:${KE_TAG:?set KE_TAG in deploy/.env}");
+    expect(shared).toContain("pull_policy: never");
+    expect(shared).not.toContain("ports:");
+    expect(shared).toContain("stop_grace_period: 40s");
+  });
+});
+
+describe("deploy/proxy/Caddyfile", () => {
+  it("sends everything to the colour named in the file the upgrade writes", () => {
+    expect(caddyfile).toContain("import /etc/caddy/upstream");
+    expect(upgrade).toContain("printf 'to core-%s:8801\\n'");
+    expect(service("app")).toMatch(/source: \.\/proxy\n\s+target: \/etc\/caddy\n\s+read_only: true/);
+    expect(readFileSync(".gitignore", "utf8")).toContain("deploy/proxy/upstream\n");
+  });
+
+  it("holds a request while the application cannot be connected to, and sends none a second time", () => {
+    expect(caddyfile).toMatch(/\n\t\tlb_try_duration 90s\n/);
+    expect(caddyfile).toMatch(/\n\t\tlb_try_interval 250ms\n/);
+    // No request matches: a retry is left for the one case Caddy always allows, a connection that was not made.
+    expect(caddyfile).toMatch(/\n\t\tlb_retry_match \{\n\t\t\tmethod NEVER\n\t\t\}\n/);
+  });
+
+  it("passes the tunnel's x-forwarded-proto on, and has no TLS, no cache and no compression of its own", () => {
+    expect(caddyfile).toContain("trusted_proxies static private_ranges");
+    expect(caddyfile).toContain("auto_https off");
+    const directives = caddyfile.split("\n").filter((line) => !line.trim().startsWith("#")).join("\n");
+    expect(directives).not.toMatch(/\b(encode|cache|rewrite|redir|tls)\b/);
+  });
+});
+
+describe("deploy/upgrade.sh", () => {
+  it("can be run, and changes deploy/.env only after the new one serves", () => {
+    expect(statSync("deploy/upgrade.sh").mode & 0o111).toBe(0o111);
+    const main = upgrade.slice(upgrade.indexOf("\nold=$(live)"));
+    expect(main.indexOf("through_the_proxy ||")).toBeGreaterThan(0);
+    expect(main.indexOf("env_set KE_TAG")).toBeGreaterThan(main.indexOf("through_the_proxy ||"));
+    // The tag is written in that one place. (The colour is also written when a stop-first upgrade fell back to the
+    // image before, which then runs in the other colour.)
+    expect(upgrade.match(/env_set KE_TAG /g)).toHaveLength(1);
+  });
+
+  it("moves the proxy before it stops the application that serves, in both ways of upgrading", () => {
+    const stopFirst = /elif \[ "\$stop_first" = 1 \]; then\n([\s\S]*?)\nelse\n/.exec(upgrade)![1]!;
+    expect(stopFirst.indexOf('point "$new"')).toBeLessThan(stopFirst.indexOf('compose stop "core-$old"'));
+    expect(stopFirst.indexOf('compose stop "core-$old"')).toBeLessThan(stopFirst.indexOf("start_new"));
+    const overlap = upgrade.slice(upgrade.indexOf('Starting core-$new on $tag beside it'), upgrade.indexOf("\nthrough_the_proxy ||"));
+    expect(overlap.indexOf("start_new")).toBeLessThan(overlap.indexOf('point "$new"'));
+    expect(overlap.indexOf('point "$new"')).toBeLessThan(overlap.indexOf('compose stop "core-$old"'));
+  });
+
+  it("the steps name no service that is not in docker-compose.yml, and never the flag that replaces COMPOSE_PROFILES", () => {
+    const named = new Set([...steps.matchAll(/\$C (?:[a-z-]+ )(?:--?[a-zA-Z-]+(?: \d+[a-z]*)? )*([a-z][a-z-]*)\b/g)].map((m) => m[1]!));
+    const services = ["app", "core", "core-blue", "core-green", "cloudflared"];
+    expect([...named].filter((n) => !services.includes(n) && !["up", "ps", "stop", "start", "down", "logs", "config"].includes(n))).toEqual([]);
+    expect(steps).not.toMatch(/\$C --profile/);
+    // One-off commands run in `core`, not in the proxy. (The one section about the layout before the proxy names
+    // the command as it was there.)
+    const now = steps.replace(/\n## 从单容器的布局迁过来[\s\S]*?\n## /, "\n## ");
+    expect(now.length).toBeLessThan(steps.length);
+    expect(now).not.toMatch(/run --rm[^\n]* app( |$)/m);
+    expect(steps).not.toContain("build app");
   });
 });
 

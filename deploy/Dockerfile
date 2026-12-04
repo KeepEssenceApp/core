@@ -1,7 +1,7 @@
 # The core on Node (V2) as one image: the server, and the commands that work on its data (backup, restore, import).
 # Built on the server from a checkout of the repository; the build context is the repository root:
 #
-#   docker compose -f deploy/docker-compose.yml build app          (what deploy/README.md does)
+#   docker compose -f deploy/docker-compose.yml build core         (what deploy/README.md does)
 #   docker build -f deploy/Dockerfile -t keepessence-core:TAG .    (the same by hand)
 #
 # The Node version is pinned to 26.14.0: the one the server runs, and one `npm run test:node` passes on (it passes

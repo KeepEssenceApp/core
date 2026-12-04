@@ -1,0 +1,48 @@
+# The reverse proxy between the tunnel and the application (the service `app` of docker-compose.yml).
+#
+# It is there so that the application can be replaced without anyone noticing (deploy/README.md, "升级"): two
+# application services, `core-blue` and `core-green`, and this proxy sends everything to the one named in the file
+# `upstream` beside this one. deploy/upgrade.sh rewrites that file and reloads the proxy.
+#
+#   - A reload is graceful: a request that is being answered stays with the application it went to and is answered
+#     by it; only requests that arrive afterwards go to the new one.
+#   - When the application cannot be connected to (not started yet, being replaced), the request is held and the
+#     connection tried again every 250 ms, for up to 90 s, instead of being answered 502. 90 s because Cloudflare
+#     gives up on its side at 100 s.
+#   - Only a connection that could not be made is tried again. Once the application has the request it is never
+#     sent a second time, whatever happens to the connection: `lb_retry_match` below matches no request.
+#   - Nothing is cached, rewritten or compressed, and there is no limit on a body or on how long a response takes.
+{
+	auto_https off
+	persist_config off
+	# The reload command inside this container speaks to this address. Not published anywhere.
+	admin localhost:2019
+	servers {
+		# Whoever connects is on the compose network or on the host's 127.0.0.1: the tunnel, or the operator. Their
+		# `x-forwarded-proto` is passed on as it came (the application decides whether to believe it: TRUSTED_PROXY).
+		trusted_proxies static private_ranges
+	}
+}
+
+:8801 {
+	# The response is the application's, header for header: Caddy's own `Via` is taken off again.
+	header {
+		-Via
+		defer
+	}
+	reverse_proxy {
+		# One line, `to core-blue:8801` or `to core-green:8801`, written by deploy/upgrade.sh.
+		import /etc/caddy/upstream
+		lb_try_duration 90s
+		lb_try_interval 250ms
+		lb_retry_match {
+			method NEVER
+		}
+		transport http {
+			dial_timeout 2s
+			# The application closes a connection it has not used for 5 s (Node's default). The proxy lets go of an
+			# idle one first, so that it never sends a request down a connection that is being closed.
+			keepalive 2s
+		}
+	}
+}
