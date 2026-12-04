@@ -8,6 +8,9 @@
 //   DATA_DIR        default ./data; holds core.sqlite and files/ unless DB_PATH or FILES_DIR say otherwise
 //   MIGRATIONS_DIR  default ./migrations; applied at start
 //   CRON            "0" turns the scheduled work off (default: on)
+//   WEB_DIR         the built web app (the `dist` of the web repository). Set: every request that is not the core's
+//                   own is answered from it, as the WEB binding does on Workers (web.ts). Not set: those requests
+//                   answer 404, as on Workers without the binding. Read once at start.
 //   TRUSTED_PROXY   "1" when the only way in is a reverse proxy that sets cf-connecting-ip (a Cloudflare tunnel).
 //                   Then the caller's address is that header, and the peer of the connection when it is missing.
 //                   Otherwise it is always the peer: a client could name any address and slip past the rate limits.
@@ -23,6 +26,7 @@ import { NodeD1Database } from "./d1";
 import { openFiles } from "./files";
 import { applyMigrations, readMigrations } from "./migrate";
 import { incoming } from "./request";
+import { openWeb } from "./web";
 
 // The Workers runtime is always in UTC.
 process.env.TZ = "UTC";
@@ -45,6 +49,7 @@ const applied = applyMigrations(db, readMigrations(resolve(process.env.MIGRATION
 if (applied.length > 0) console.log(`migrations applied: ${applied.join(", ")}`);
 
 const env: Env = { DB: db as unknown as D1Database, FILES: openFiles(process.env.FILES_DIR || join(dataDir, "files")) };
+if (process.env.WEB_DIR) env.WEB = openWeb(resolve(process.env.WEB_DIR));
 for (const name of SETTINGS) {
   const value = process.env[name];
   if (value !== undefined) env[name] = value;

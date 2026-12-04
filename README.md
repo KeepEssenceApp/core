@@ -124,10 +124,62 @@ ALLOW_HTTP=1 SIGNING_KEY=... ADMIN_SECRET=... npm run start:node   # http://127.
 
 - **Node 版本固定在 26 的长期支持线。** 数据库驱动是 Node 自带的 `node:sqlite`，它绑定数字的方式和 D1 一样，换别的大版本前要先重跑 `test-node/` 里对照 D1 的那些测试。
 - 数据库只经过 `src/node/d1.ts` 访问，HTMLRewriter 只在 `src/node/globals.ts` 里引用 `html-rewriter-wasm`；别处不直接引用这两个包。
-- 配置从环境变量读，名字和 `wrangler.toml` 里的 `[vars]`、密钥相同；另外有 `PORT`、`HOST`、`DATA_DIR`、`DB_PATH`、`FILES_DIR`、`MIGRATIONS_DIR`、`CRON`、`TRUSTED_PROXY`，说明在 `src/node/server.ts` 开头。
+- 配置从环境变量读，名字和 `wrangler.toml` 里的 `[vars]`、密钥相同；另外有 `PORT`、`HOST`、`DATA_DIR`、`DB_PATH`、`FILES_DIR`、`MIGRATIONS_DIR`、`WEB_DIR`、`CRON`、`TRUSTED_PROXY`，说明在 `src/node/server.ts` 开头。
 - **只监听本机。** `HOST` 缺省是 `127.0.0.1`，要对外监听必须显式设置。
 - **调用方的地址。** 缺省用连接的对端地址，客户端发来的转发头一律丢掉。设了 `TRUSTED_PROXY=1`（前面只有 Cloudflare 的隧道）才信 `cf-connecting-ip` 这一个头，头缺失时退回对端地址；`x-forwarded-for`、`x-real-ip` 任何时候都不信。此时外层是不是 HTTPS 看 `x-forwarded-proto`。
-- `WEB`（网页应用）和 `EMAIL`（Cloudflare 的发信）在 Node 上没有：非接口路径返回 404，登录验证码只经 Resend（`RESEND_API_KEY` 加 `EMAIL_FROM`）发出。
+- `EMAIL`（Cloudflare 的发信）在 Node 上没有：登录验证码只经 Resend（`RESEND_API_KEY` 加 `EMAIL_FROM`）发出。
+- `WEB`（网页应用）在 Node 上由 `WEB_DIR` 顶替，见下一节。没设 `WEB_DIR` 时非接口路径返回 404。
+
+### 同一个域名下的网页和接口
+
+线上 `keepessence.app` 整个域名归核心。核心自己答的路径之外，其余请求在 Workers 上经 `WEB` 绑定转给 `keepessence-web`：一个没有代码、只有静态文件的 Worker（web 仓库的 `wrangler.toml`：`[assets] directory = "./dist"`、`not_found_handling = "single-page-application"`，其余都是平台的缺省值，没有 `_headers` 和 `_redirects`）。在 Node 上设 `WEB_DIR=<web 仓库构建出的 dist 目录>`，这些请求改由 `src/node/web.ts` 从这个目录回答，规则照平台的静态文件服务（workers-sdk 的 `asset-worker`）逐条实现；`src/index.ts` 一行没改，它看到的仍是一个 `WEB`。
+
+**哪些路径归谁**（判断在 `src/index.ts`，两边共用；顺序就是表里的顺序）
+
+| 请求 | 归谁 | 结果 |
+| --- | --- | --- |
+| 任何路径，外层是明文 http（本地开发 `ALLOW_HTTP=1` 加本机地址除外） | 核心 | GET、HEAD 回 308 到 https；其他方法回 400 |
+| `/v1`、`/v1/…`（接口，含上传和下载地址） | 核心 | 接口的回答 |
+| `/oauth/…`、`/.well-known/oauth-…` | 核心 | OAuth |
+| `/mcp`、`/mcp/…` | 核心 | 助手接入 |
+| `/admin/…` | 核心 | 管理接口（没设 `ADMIN_SECRET` 时 404） |
+| `/c/…` | 核心 | 日历图片 |
+| `POST /share` | 核心 | 303 到 `/share`（网页的 service worker 还没接管时分享落到这里） |
+| 其余全部，包括 `/`、`/today`、`/authorize`、`/approve`、`/assets/…`、`/sw.js`、`/manifest.webmanifest`、`/icons/…`，也包括长得像但不是的 `/v1x`、`/admin`、`/oauth`、`/c`、`/.well-known/` 下别的文件 | 网页 | 见下表；没设 `WEB_DIR` 时是核心的 404（JSON） |
+
+核心自己的回答带 `strict-transport-security`、缺省的 `cache-control: no-store` 和 CORS 头；网页的回答原样返回，这些头一个都不加（V1 就是这样）。
+
+**网页这一侧的规则**
+
+| 情形 | 回答 |
+| --- | --- |
+| 路径正好是一个文件（`/sw.js`、`/assets/index-xxx.js`） | 200，文件内容 |
+| 路径不对应任何文件（`/today`、`/a/b/c`、已经不存在的 `/assets/旧文件.js`、`/icons/`） | 200，内容是 `/index.html`（单页应用回退，不是 404） |
+| `/index.html`、`/index` | 307 到 `/`，查询串保留 |
+| 有 `foo.html`：`/foo` | 200；`/foo.html`、`/foo/`、`/foo/index`、`/foo/index.html` 回 307 到 `/foo` |
+| 有 `foo/index.html`：`/foo/` | 200；`/foo`、`/foo.html`、`/foo/index`、`/foo/index.html` 回 307 到 `/foo/` |
+| 路径里有连续的斜杠、多余的百分号编码、或该编码而没编码的字符（`//today`、`/sw%2Ejs`、`/[x]`） | 307 到规范的写法 |
+| GET、HEAD 以外的方法 | 405，没有内容，没有头 |
+| `If-None-Match` 正好等于 ETag 或它的弱形式 | 304，头和 200 时一样；列表和 `*` 不认 |
+| 请求带 `Range` | 不分段，照常 200 回整个文件 |
+
+| 头 | 值 |
+| --- | --- |
+| `Cache-Control` | 所有文件（含带哈希名的 `/assets/…`）都是 `public, max-age=0, must-revalidate`；请求带 `Authorization` 或 `Range` 时不发这个头 |
+| `ETag` | `"32 位十六进制"` |
+| `Content-Type` | 按文件名查表（和 wrangler 上传时用的是同一个库 `mime`），`text/` 开头的补上 `; charset=utf-8`。现在这份构建里：`.html` 是 `text/html; charset=utf-8`，`.js` 是 `text/javascript; charset=utf-8`，`.css` 是 `text/css; charset=utf-8`，`.webmanifest` 是 `application/manifest+json`，`.svg` 是 `image/svg+xml`，`.png` 是 `image/png`，`.ico` 是 `image/vnd.microsoft.icon` |
+
+和 Workers 上不一样的地方，都是有意的：
+
+- **ETag 的值不同，形状相同。** 平台用它自己的哈希（内容加扩展名的 BLAKE3），这里用内容加扩展名的 SHA-256 的前 32 位。切换后浏览器对每个文件重新验证一次。
+- **没有 `CF-Cache-Status`。** 那是平台缓存加的。
+- **不压缩。** 平台的静态文件服务本身也不压缩，压缩是 Cloudflare 边缘做的，V2 前面同样有它。
+- **目录在启动时读一次，放在内存里。** 和 Worker 的一次部署一样，对外的是同一版网页的全部文件；之后改动磁盘上的文件不生效，要重启。启动时打一行日志：文件数、字节数、目录。
+- **目录里有 `_headers`、`_redirects`、`.assetsignore`、`_worker.js` 时拒绝启动。** 这些是平台静态文件服务的配置，这里没有实现；web 仓库哪天加了，要先在这里补上，不能悄悄地不生效。没有 `index.html` 也拒绝启动。
+- **不跟符号链接。** wrangler 上传时会跟；这里不跟，目录之外的文件任何时候都送不出去。构建产物里没有符号链接。
+- **表里查不到类型的文件名**（`LICENSE`、未知扩展名）：经 Node 的 HTTP 适配层发出去是 `text/plain; charset=UTF-8`；本机跑的平台服务不发 `Content-Type`，线上发什么没有查（不向线上发请求）。构建产物里没有这样的文件。
+
+**怎么核对的。** `node scripts/web-compare.mjs <dist 目录>` 在本机用 `wrangler dev` 起一个和 web 仓库同样配置的 Worker，再起 Node 这一侧，对同一个目录把每个文件和一组覆盖上面规则的请求各问一遍，逐个比较状态码、`Location`、`Content-Type`、`Cache-Control`、ETag 的形状和内容。不联网。用 web 仓库 `b7b87bf` 的构建产物（17 个文件）问了 98 个请求，没有不同。`test-node/web.test.ts` 把同样的规则写成了测试。
 
 ## 测试
 
