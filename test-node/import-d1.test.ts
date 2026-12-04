@@ -8,12 +8,12 @@
 //   fixtures/d1-json/          one file for each table, written by wrangler itself:
 //                              `wrangler d1 execute DB --local --json --command "SELECT * FROM <table>"`, on a local
 //                              D1 that d1-export.sql was loaded into. The 33 tables and `sqlite_sequence`.
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { NodeD1Database } from "../src/node/d1";
-import { ImportError, classify, exportTables, importD1, main, splitStatements } from "../src/node/import-d1";
+import { ImportError, classify, exportTables, importD1, main, safe, splitStatements } from "../src/node/import-d1";
 import { applyMigrations, readMigrations } from "../src/node/migrate";
 
 const MIGRATIONS = readMigrations("migrations");
@@ -666,6 +666,87 @@ describe("import: nothing of a row is in what it says", () => {
     expect(said).toMatch(/^line 409: a row of core_state could not be inserted: /);
     expect(said).not.toContain(SECRET);
     expect(said).not.toContain("oops");
+  });
+
+  const WORD = "hunter2secret";
+  it.each([
+    ["a value written outside quotes", `VALUES('fetch.settings',${WORD},1)`, /^line 409: a row of core_state could not be inserted: no such column \(text not shown\)$/],
+    ["bytes written wrong", `VALUES('fetch.settings',X'${WORD}',1)`, /^line 409: a row of core_state could not be inserted: unrecognized token \(text not shown\)$/],
+    ["a number written wrong", `VALUES('fetch.settings',2${WORD},1)`, /^line 409: a row of core_state could not be inserted: unrecognized token \(text not shown\)$/],
+    ["a value that reads as a call", `VALUES('fetch.settings',${WORD}(1),1)`, /^line 409: a row of core_state could not be inserted: no such function \(text not shown\)$/],
+  ])("%s", (_, values, expected) => {
+    const { sql, out } = place(`${D1}\nINSERT INTO "core_state" ("key","value","updated_at") ${values};\n`);
+    let said = "";
+    try {
+      importD1(sql, out, MIGRATIONS);
+    } catch (e) {
+      said = (e as Error).message;
+    }
+    expect(said).toMatch(expected);
+    expect(said).not.toContain(WORD);
+    expect(existsSync(out)).toBe(false);
+  });
+
+  it("a column the statement names and the table does not have", () => {
+    const { sql, out } = place(`${D1}\nINSERT INTO "core_state" ("key","${WORD}") VALUES('k','v');\n`);
+    expect(() => importD1(sql, out, MIGRATIONS)).toThrow(/^line 409: a row of core_state could not be inserted: table core_state has no column named \(name not shown\)$/);
+  });
+
+  it("a row of d1_migrations with a value outside quotes, read before anything else", () => {
+    const { sql, out } = place(`${D1}\nINSERT INTO "d1_migrations" ("id","name","applied_at") VALUES(99,${WORD},'x');\n`);
+    expect(() => importD1(sql, out, MIGRATIONS)).toThrow(/^line 409: no such column \(text not shown\)$/);
+  });
+
+  it("of SQLite's messages: whole only the shapes that name the schema, SQLite's own words of the ones that quote, the kind of any other", () => {
+    const d1 = (message: string) => new Error(`D1_ERROR: ${message}: SQLITE_ERROR`);
+    expect(safe(new Error("D1_ERROR: UNIQUE constraint failed: users.id: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_PRIMARYKEY)"))).toBe(
+      "UNIQUE constraint failed: users.id: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_PRIMARYKEY)",
+    );
+    expect(safe(d1("3 values for 2 columns"))).toBe("3 values for 2 columns: SQLITE_ERROR");
+    expect(safe(d1("table items has 9 columns but 8 values were supplied"))).toBe("table items has 9 columns but 8 values were supplied: SQLITE_ERROR");
+    expect(safe(d1(`near "'${WORD}'": syntax error`))).toBe("near (text not shown): syntax error: SQLITE_ERROR");
+    expect(safe(d1(`near "a\nb": syntax error`))).toBe("near (text not shown): syntax error: SQLITE_ERROR");
+    expect(safe(d1(`no such column: "${WORD}" - should this be a string literal in single-quotes?`))).toBe("no such column (text not shown): SQLITE_ERROR");
+    expect(safe(d1(`unrecognized token: "X'${WORD}'"`))).toBe("unrecognized token (text not shown): SQLITE_ERROR");
+    expect(safe(d1(`hex literal too big: 0x${WORD}`))).toBe("hex literal too big (text not shown): SQLITE_ERROR");
+    for (const unknown of [`wrong number of arguments to function ${WORD}()`, `${WORD}`, `CHECK constraint failed: length(body) < '${WORD}'`, `near "x": ${WORD}: more`]) {
+      const said = safe(d1(unknown));
+      expect(said).toBe("an error of SQLite (its message is not shown: it could carry text of the export): SQLITE_ERROR");
+    }
+    // Not through d1.ts: the driver's own error, and what is no error at all.
+    expect(safe(new Error(`no such column: ${WORD}`))).toBe("no such column (text not shown)");
+    expect(safe(WORD)).toBe("an error of SQLite (its message is not shown: it could carry text of the export)");
+  });
+
+  it.skipIf(process.getuid?.() === 0)("an export this user cannot read: one line that says so, exit status 2, nothing made", () => {
+    const { sql, out } = place(D1);
+    chmodSync(sql, 0o000);
+    const lines: string[] = [];
+    expect(main([sql, out], (l) => void lines.push(l))).toBe(2);
+    expect(lines).toEqual([`import failed: ${sql}: permission denied for uid ${process.getuid!()}: the export, and the directories it is in, must be readable by the user this runs as`]);
+    expect(existsSync(out)).toBe(false);
+
+    // In a directory this user cannot enter, the file is "not there" to it: said as what it is.
+    const closed = join(dir, "closed");
+    mkdirSync(closed);
+    writeFileSync(join(closed, "export.sql"), D1);
+    chmodSync(closed, 0o000);
+    try {
+      lines.length = 0;
+      expect(main([join(closed, "export.sql"), out], (l) => void lines.push(l))).toBe(2);
+      expect(lines[0]).toMatch(/^import failed: .*\/closed\/export\.sql: permission denied for uid \d+: /);
+      // The directory form: one table's file closed.
+      chmodSync(closed, 0o700);
+      writeFileSync(join(closed, "users.json"), "[]");
+      chmodSync(join(closed, "users.json"), 0o000);
+      lines.length = 0;
+      expect(main([closed, out], (l) => void lines.push(l))).toBe(2);
+      expect(lines[0]).toMatch(/^import failed: .*\/closed\/users\.json: permission denied for uid \d+: /);
+    } finally {
+      chmodSync(closed, 0o700);
+    }
+    expect(lines).toHaveLength(1);
+    expect(existsSync(out)).toBe(false);
   });
 
   it("a line that is not SQL at all, and the report of an import that worked", () => {

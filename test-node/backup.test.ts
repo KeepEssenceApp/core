@@ -328,6 +328,46 @@ describe("restore", () => {
     expect(databaseInUse(join(data, "core.sqlite"))).toBe(false);
   });
 
+  it("a backup that is refused leaves the old database and its log byte for byte, and nothing beside them", async () => {
+    const { dir } = await taken();
+    // The old database as a service that was killed leaves it: rows still in the log, no connection open.
+    const db = new NodeD1Database(join(data, "core.sqlite"));
+    db.script("INSERT INTO items (body) VALUES ('only in the log')");
+    const file = readFileSync(join(data, "core.sqlite"));
+    const log = readFileSync(join(data, "core.sqlite-wal"));
+    expect(log.length).toBeGreaterThan(0);
+    db.close();
+    writeFileSync(join(data, "core.sqlite"), file, { mode: 0o600 });
+    writeFileSync(join(data, "core.sqlite-wal"), log, { mode: 0o600 });
+    rmSync(join(data, "core.sqlite-shm"), { force: true });
+    const before = tree(data);
+    expect(before).toContain("core.sqlite-wal");
+
+    rmSync(join(dir, "files", KEY)); // the backup no longer matches its manifest
+    await expect(restoreData({ from: dir, dataDir: data, force: true })).rejects.toThrow(/nothing was changed/);
+    expect(tree(data)).toEqual(before);
+    expect(readFileSync(join(data, "core.sqlite")).equals(file)).toBe(true);
+    expect(readFileSync(join(data, "core.sqlite-wal")).equals(log)).toBe(true);
+
+    // A good backup: the same directory is replaced, log and all.
+    mkdirSync(join(dir, "files", KEY, ".."), { recursive: true });
+    writeFileSync(join(dir, "files", KEY), "attachment");
+    await restoreData({ from: dir, dataDir: data, force: true });
+    expect(tree(data)).toEqual(["core.sqlite", "files/", "files/u/", "files/u/Ann/", "files/u/Ann/aaaa1111"]);
+    expect(inspectDatabase(join(data, "core.sqlite")).tables.items).toBe(3);
+  });
+
+  it("refused because a service has the database open: what the restore had copied is gone again", async () => {
+    const { dir } = await taken();
+    const db = new NodeD1Database(join(data, "core.sqlite"));
+    db.script("INSERT INTO items (body) VALUES ('while it runs')");
+    const before = tree(data);
+    await expect(restoreData({ from: dir, dataDir: data, force: true })).rejects.toThrow(/open in another process: stop the service first\. Nothing was changed$/);
+    expect(tree(data)).toEqual(before);
+    expect(db.execute("SELECT count(*) AS n FROM items", []).results).toEqual([{ n: 4 }]);
+    db.close();
+  });
+
   it("refuses what is not a whole backup, and a backup that no longer matches its manifest", async () => {
     const { dir } = await taken();
     const target = join(root, "restored");

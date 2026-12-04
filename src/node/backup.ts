@@ -286,7 +286,8 @@ const REPLACED = ".replaced-";
 /**
  * Makes a data directory the service can start on from a backup. The copy is checked against the manifest (rows per
  * table, number and size of the files, integrity) and each file against its name, the SHA-256 of its content, before
- * anything in `dataDir` is touched.
+ * anything in `dataDir` is touched: until then the only thing made there is the `.restore-…` it works in, which
+ * is removed when the backup is refused. Whether a service has the old database open is asked after that check.
  *
  * Replacing (`force`): the new database and files are whole and checked in `.restore-…` inside the data directory
  * first. Then, in this order: the old database's log is folded into it and removed; the new database takes the old
@@ -317,9 +318,6 @@ export async function restoreData(
       throw new Error(`${dataDir} is not empty (${existing.length} entries): nothing was changed. To replace its database and files, say --force`);
     }
     await ownedByThisUser(dataDir, "the data directory");
-    if (existing.includes(DATABASE) && databaseInUse(join(dataDir, DATABASE))) {
-      throw new Error(`the database in ${dataDir} is open in another process: stop the service first. Nothing was changed`);
-    }
   }
   if (existing === null) {
     await mkdir(dataDir, { recursive: true, mode: 0o700 });
@@ -357,6 +355,12 @@ export async function restoreData(
     if (problems.length > 0) throw new Error(`the backup does not match its manifest; nothing was changed:\n${problems.join("\n")}`);
 
     await fsync(stage);
+    // Asked only now, when the backup is known to be good and the next step is the replacement: asking opens the
+    // old database, and where nothing else has it open that folds its log into the file. A backup that is refused
+    // has left the old database, its log included, byte for byte as it was.
+    if (existing?.includes(DATABASE) && databaseInUse(join(dataDir, DATABASE))) {
+      throw new Error(`the database in ${dataDir} is open in another process: stop the service first. Nothing was changed`);
+    }
     replacing = true;
     step("log");
     // The old database's -wal and -shm must not stay beside the new one: SQLite would read them as the new one's.

@@ -109,29 +109,32 @@ V2 不带 V1 的数据上线时（数据迁不过来，测试用户重新注册�
 ```sh
 BASE=http://127.0.0.1:8801                                  # deploy/.env 里改过 KE_PORT 的话换成它
 ADMIN=$(grep '^ADMIN_SECRET=' deploy/app.env | cut -d= -f2-)
+HTTPS='x-forwarded-proto: https'                            # 直接打本机端口的每一条 curl 都要带，原因见下
 
-$C logs app | grep '^migrations applied'                    # 恰好一行，从 0001_init.sql 列到最后一个文件
+$C logs --no-log-prefix app | grep '^migrations applied'    # 恰好一行（不加 --no-log-prefix 时每行前面有 "app-1  | "，^ 匹配不到），从 0001_init.sql 列到最后一个文件
 $C exec -T app sh -c 'ls /app/migrations/*.sql | wc -l'     # 镜像里的迁移文件数 ……
 $C exec -T app node -e 'const {DatabaseSync}=require("node:sqlite");const d=new DatabaseSync("/data/core.sqlite",{readOnly:true});
   console.log(d.prepare("SELECT (SELECT count(*) FROM d1_migrations) AS migrations,(SELECT count(*) FROM users) AS users,(SELECT count(*) FROM invites) AS invites,(SELECT count(*) FROM items) AS items,(SELECT count(*) FROM devices) AS devices,(SELECT count(*) FROM assets) AS assets,(SELECT count(*) FROM login_codes) AS login_codes").get(),
   d.prepare("PRAGMA integrity_check").get())'               # …… 等于 migrations；其余全是 0；integrity_check 是 ok
-curl -fsS $BASE/admin/overview -H "authorization: Bearer $ADMIN"    # users.total、invites.total、items.live 都是 0；config.version 是 KE_TAG
+curl -fsS $BASE/admin/overview -H "authorization: Bearer $ADMIN" -H "$HTTPS"    # users.total、invites.total、items.live 都是 0；config.version 是 KE_TAG
 sudo ls -la /srv/keepessence/data                            # 目录 drwx------，core.sqlite、-wal、-shm 都是 -rw-------，属主是 KE_UID；files/ 里只有空的 .tmp
 ```
 
 `/admin/overview` 回 401 是 `ADMIN_SECRET` 不对；回 404 是 `app.env` 里根本没设它。
 
+**为什么要带 `x-forwarded-proto: https`。** `app.env` 照样例是 `TRUSTED_PROXY=1`、`ALLOW_HTTP=0`：应用只接受 HTTPS，外面是不是 HTTPS 听代理带来的这个头。从宿主机直接打 `127.0.0.1:8801` 没有代理替你带，不带它时 `GET` 回 308（跳到同一个地址的 https；`curl -fsS` 这时退出码是 0、什么都不打印，看上去像成功了），`POST` 回 400。这份说明里所有直接打本机端口的 `curl` 都带着它；经隧道或测试地址（`https://…`）访问时不用带。
+
 **第一个管理动作：用管理密钥加邀请。** 新库里没有任何账号，也没有任何邀请；没被邀请的地址申请登录验证码时，接口照样回 202，但不生成验证码、不发信，所以在加邀请之前谁也登录不了。
 
 ```sh
-curl -fsS -X POST $BASE/admin/invites -H "authorization: Bearer $ADMIN" -H 'content-type: application/json' \
+curl -fsS -X POST $BASE/admin/invites -H "authorization: Bearer $ADMIN" -H "$HTTPS" -H 'content-type: application/json' \
   -d '{"emails":["<第一个地址>","<第二个地址>"]}'                      # 201
 ```
 
 被邀请的地址之后在网页上用邮箱登录，第一次登录时建账号。`app.env` 里没填发信的设置（`RESEND_API_KEY` 加 `EMAIL_FROM`）时验证码生成了但发不出去，由管理接口取出来交给对方；填了就不需要这一步：
 
 ```sh
-curl -fsS -X POST $BASE/admin/login-codes -H "authorization: Bearer $ADMIN" -H 'content-type: application/json' \
+curl -fsS -X POST $BASE/admin/login-codes -H "authorization: Bearer $ADMIN" -H "$HTTPS" -H 'content-type: application/json' \
   -d '{"email":"<地址>"}'                                             # 201，code 是六位数字，有期限
 ```
 
@@ -162,7 +165,9 @@ sudo chown -R 10001:10001 /srv/keepessence/import
 sudo chmod -R u=rwX,go= /srv/keepessence/import              # 目录 700、文件 600，只有 10001 能读
 ```
 
-没改时看到的是（arm-syd-3 上演练时遇到过）：文件读不了，`import-d1` 以退出码 1 停下，报的是 Node 的 `Error: EACCES: permission denied, open '/import/<导出文件>.sql'`（带一段调用栈，没有任何行内容）；目录进不去（目录本身是 root 的 700），报的是 `import failed: /import/<导出文件>.sql: no such file or directory`，退出码 2——文件其实在，只是 10001 看不见。两种情况 `/data` 里都什么也没写，改完属主重跑即可。
+没改时看到的是（arm-syd-3 上演练时遇到过）：`import-d1` 在开始之前就停下，一行 `import failed: /import/<导出文件>.sql: permission denied for uid 10001: the export, and the directories it is in, must be readable by the user this runs as`，退出码 2；文件读不了、它所在的目录进不去、目录形式的输入里某一张表的文件读不了，都是这一行（写的是读不了的那个路径）。`/data` 里什么也没写，改完属主重跑即可。
+
+（`4b8f5e6` 到 `2571a3f` 的镜像里这一行还不是这样：文件读不了时是 Node 的 `Error: EACCES: permission denied, open '/import/…'` 带一段调用栈，退出码 1；目录进不去时是 `import failed: …: no such file or directory`，退出码 2——文件其实在，只是 10001 看不见。原因和处理相同。）
 
 **1 库：镜像里的 `import-d1`（首选）。** 输入是 V1 那边 `wrangler d1 export … --compatibility sqlite3_cli_only` 写出的整库 SQL 文件，输出就是服务要用的那个库文件：
 
@@ -347,7 +352,8 @@ $C up -d
 ```
 
 - 目标目录里已经有东西时拒绝，什么都不改。要原地覆盖现在的数据目录：先 `$C stop`，再 `$C run --rm --no-deps app node dist/restore.mjs /backups/<备份目录名> --to /data --force`，然后 `$C start`。服务没停时带 `--force` 也拒绝。
-- 恢复前除了对清单，还会把每个文件的内容算一遍 SHA-256 和文件名对上，对不上就不动目标目录。带 `--force` 的恢复中途被杀掉（数据目录里留着 `.restore-…`）：**把同一条命令再跑一遍**，它会做完并清理；任何时刻 `/data/core.sqlite` 都是一个完整的库（旧的或新的），旧数据在新的就位之前不会被删。
+- **“拒绝、什么都没改”是字面意思。** 备份和清单对不上、文件内容和文件名对不上、服务还开着库：这几种拒绝之后，数据目录里的条目和拒绝之前一样，旧库和它旁边的 `-wal` 逐字节没变（恢复用过的 `.restore-…` 已经删掉）。“库是不是还被别的进程开着”是在备份核对通过之后、动手替换之前才问的：问这一下要打开旧库，没有别人开着它时会把旧库的日志并进库文件，所以不在核对之前做。代价是服务没停时，要等备份拷完、核对完才被拒，不是一开始就拒。
+- 恢复前除了对清单，还会把每个文件的内容算一遍 SHA-256 和文件名对上，对不上就不动目标目录。带 `--force` 的恢复中途被杀掉（数据目录里留着 `.restore-…`）：**把同一条命令再跑一遍**，它会做完并清理；**不带 `--force`、恢复到新的空目录的那种（上面的例子）中途被杀掉**：目录里留着 `.restore-…`，已经不是空目录，原样重跑会被拒（`… is not empty (1 entries): nothing was changed. To replace its database and files, say --force`）。这时**给同一条命令加上 `--force` 再跑**（它做完并清掉上一次留下的；这个目录本来就是新的，没有要保住的旧数据），或者把目录清空（`sudo find /srv/keepessence/data-restored -mindepth 1 -delete`）后原样重跑，两样结果相同。命令自己因为出错停下时，报错的最后一句写着该怎么办；被杀掉时它来不及说。任何时刻 `/data/core.sqlite` 都是一个完整的库（旧的或新的），旧数据在新的就位之前不会被删。
 - **数据目录里有 `.restore-…` 时服务拒绝启动。** 恢复从开始到做完，目标目录里一直有一个 `.restore-<时间>-<随机>` 目录，最后一步才删；所以它在，就是恢复正在跑、或者中途断了（库和 `files/` 可能一新一旧；恢复到空目录的那种，库还没放进来）。这时 `$C start` 或 `$C up -d`，服务在打开库、建任何东西之前就退出（退出码 1），`$C logs app` 里是一行 `not starting: /data/.restore-… is there. …`；因为 `restart: unless-stopped`，容器会反复重启、每次打这一行，`$C ps` 里是 `Restarting`。处理：`$C stop`，确认没有恢复在跑，把同一条恢复命令（带 `--force`）再跑一遍，跑完 `.restore-…` 没了，再 `$C start`。这期间备份命令也拒绝（见上面“备份”）。不要手工删 `.restore-…` 来让服务起来：断在换库之后、换文件之前时，新库对应的文件还在它里面。恢复到新目录的那种做法（上面的例子）同样适用：`data-restored` 里留着 `.restore-…` 时，把 `KE_DATA_DIR` 指过去服务也不会起来。
 - `SIGNING_KEY` 等设置不在备份里，在 `deploy/app.env` 里；这个文件要另外保管一份。
 

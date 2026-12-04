@@ -64,7 +64,7 @@
 //
 // Anything else that is not an INSERT (UPDATE, DELETE, DROP, ALTER, ATTACH ...) is not something an export
 // contains: the import stops and names the line.
-import { chmodSync, closeSync, existsSync, fsyncSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants, existsSync, fsyncSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { NodeD1Database } from "./d1";
 import { MIGRATIONS_TABLE, applyMigrations, readMigrations, type Migration } from "./migrate";
@@ -274,12 +274,35 @@ function syncFile(path: string): void {
 
 /**
  * An error of SQLite, for the output. The export holds the fetch service's key, sign-in codes and everything the
- * users saved, and the output of this tool ends up in terminals and logs: nothing of a row may be in it. SQLite
- * names tables and columns in its messages, never values, with one exception: `near "...": syntax error` quotes
- * the text it stopped at.
+ * users saved, and the output of this tool ends up in terminals and logs: nothing of a row may be in it. SQLite's
+ * messages name tables and columns of the schema, which is the migrations', and some quote the statement: the text
+ * it stopped at (`near "...": syntax error`), a value written outside quotes, which it reads as a name
+ * (`no such column: ...`, `no such function: ...`), a literal it cannot read (`unrecognized token: "..."`), a
+ * column the statement names (`table t has no column named ...`). So a message is shown whole only when it is one
+ * of the shapes known to carry nothing of the statement; of the ones known to quote it, the part that is SQLite's
+ * own words; of any other, only the kind of error.
  */
-function safe(e: unknown): string {
-  return (e as Error).message.replace(/near ".*": /s, "near (text not shown): ");
+const WHOLE = [
+  /^(UNIQUE|NOT NULL|FOREIGN KEY|CHECK) constraint failed(: [\w.]+(, [\w.]+)*)?$/,
+  /^\d+ values for \d+ columns$/,
+  /^table \w+ has \d+ columns but \d+ values were supplied$/,
+  /^(datatype mismatch|incomplete input|row value misused|string or blob too big|integer overflow|database or disk is full|out of memory)$/,
+];
+const QUOTING = /^(no such column|no such table|no such function|no such collation sequence|unrecognized token|ambiguous column name|hex literal too big|unknown function|misuse of aggregate)\b/;
+export function safe(e: unknown): string {
+  // As d1.ts words it: `D1_ERROR: <SQLite's message>: SQLITE_ERROR (extended: …)`; the last part is a fixed name.
+  const all = e instanceof Error ? e.message.replace(/^D1_[A-Z_]+: /, "") : "";
+  const code = /: (SQLITE_[A-Z_]+(?: \(extended: SQLITE_[A-Z_]+\))?)$/.exec(all);
+  const message = code ? all.slice(0, code.index) : all;
+  const kind = code ? `: ${code[1]}` : "";
+  if (WHOLE.some((shape) => shape.test(message))) return message + kind;
+  const near = /^near ".*": ([a-z ]+)$/s.exec(message);
+  if (near) return `near (text not shown): ${near[1]}${kind}`;
+  const quoting = QUOTING.exec(message);
+  if (quoting) return `${quoting[1]} (text not shown)${kind}`;
+  const column = /^table (\w+) has no column named /.exec(message);
+  if (column) return `table ${column[1]} has no column named (name not shown)${kind}`;
+  return `an error of SQLite (its message is not shown: it could carry text of the export)${kind}`;
 }
 
 const KEYWORDS = /^(UPDATE|DELETE|DROP|ALTER|ATTACH|DETACH|REPLACE|SELECT|WITH|VACUUM|REINDEX|SAVEPOINT|RELEASE|EXPLAIN|CREATE|INSERT)\b/i;
@@ -745,13 +768,56 @@ export function main(argv: string[], print: (line: string) => void = console.log
   if (paths.length !== 2 || printTables || printNames) return print(USAGE), 2;
   const [exportPath, outPath] = paths as [string, string];
   try {
-    if (!existsSync(exportPath)) throw new ImportError(`${exportPath}: no such file or directory`, true);
+    readable(exportPath);
     const report = importD1(exportPath, outPath, readMigrations(dir), options);
     print(formatReport(report, exportPath, outPath));
     return 0;
   } catch (e) {
-    if (!(e instanceof ImportError)) throw e;
-    print(`import failed: ${e.message}`);
-    return e.notStarted ? 2 : 1;
+    if (e instanceof ImportError) {
+      print(`import failed: ${e.message}`);
+      return e.notStarted ? 2 : 1;
+    }
+    // Not one of this tool's own: no stack, and of the message only what cannot be a row. An error of the file
+    // system names a path and nothing else; one of SQLite goes through safe().
+    const failed = e as NodeJS.ErrnoException & { errcode?: number };
+    if (typeof failed?.code === "string" && typeof failed.syscall === "string" && /^E[A-Z]+$/.test(failed.code)) {
+      print(`import failed: ${failed.message}`);
+      return 1;
+    }
+    if (typeof failed?.errcode === "number") {
+      print(`import failed: ${safe(e)}`);
+      return 1;
+    }
+    throw e;
+  }
+}
+
+/**
+ * The export must be there and open to the user this runs as, before anything is started. In a container the tool
+ * runs as the service's user, and a file copied to the server by root with mode 600 is not that user's to read.
+ */
+function readable(exportPath: string): void {
+  const denied = (path: string) =>
+    new ImportError(
+      `${path}: permission denied for uid ${process.getuid?.() ?? "?"}: the export, and the directories it is in, must be readable by the user this runs as`,
+      true,
+    );
+  let directory: boolean;
+  try {
+    directory = statSync(exportPath).isDirectory();
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") throw new ImportError(`${exportPath}: no such file or directory`, true);
+    if (code === "EACCES") throw denied(exportPath);
+    throw e;
+  }
+  try {
+    accessSync(exportPath, directory ? constants.R_OK | constants.X_OK : constants.R_OK);
+    if (directory) {
+      for (const name of readdirSync(exportPath)) if (name.endsWith(".json")) accessSync(join(exportPath, name), constants.R_OK);
+    }
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "EACCES") throw denied((e as NodeJS.ErrnoException).path ?? exportPath);
+    throw e;
   }
 }
