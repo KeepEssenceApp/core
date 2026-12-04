@@ -354,4 +354,85 @@ describe("K7 attachments: a removal and another request at the same time", () =>
     expect(await env.FILES.get(`u/${ann.userId}/${await sha(bytes)}`)).not.toBeNull();
     expect((await db(env, "SELECT storage_bytes FROM users WHERE id = ?", ann.userId))[0].storage_bytes).toBe(bytes.byteLength);
   });
+
+  // #58: a complete counts the bytes of the row it turned to "stored" itself, and of no other. In these tests
+  // `afterRead` runs when the complete has read the row as pending and checked the bytes, just before it writes.
+  async function announced(env: Env, token: string, bytes: Uint8Array): Promise<string> {
+    const up = await ask(env, token, bytes);
+    expect((await call(env, "PUT", up.json.upload_url, { raw: bytes, headers: { "content-type": "image/png" } })).status).toBe(204);
+    return up.json.asset_id;
+  }
+  const complete = (env: Env, token: string, id: string) => call(env, "POST", `/v1/assets/${id}/complete`, { token });
+  const counted = async (env: Env, userId: string) => (await db(env, "SELECT storage_bytes FROM users WHERE id = ?", userId))[0].storage_bytes;
+
+  it("K7 attachments: a file completed twice at the same time is counted once", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    // Side by side, without a fixed order: a client that sends complete again after a timeout.
+    const one = PNG([1, 2, 3]);
+    const first = await announced(env, ann.token, one);
+    const both = await Promise.all([complete(env, ann.token, first), complete(env, ann.token, first)]);
+    expect(both.map((r) => r.status)).toEqual([204, 204]);
+    expect(await db(env, "SELECT status FROM assets WHERE id = ?", first)).toEqual([{ status: "stored" }]);
+    expect(await counted(env, ann.userId)).toBe(one.byteLength);
+    // In a fixed order: the second complete runs from start to end just before the first one writes.
+    const two = PNG([4, 5, 6, 7, 8, 9]);
+    const second = await announced(env, ann.token, two);
+    let inner: any;
+    const outer = await complete(
+      meanwhile(env, {
+        afterRead: async () => {
+          expect(await db(env, "SELECT status FROM assets WHERE id = ?", second)).toEqual([{ status: "pending" }]);
+          inner = await complete(env, ann.token, second);
+        },
+      }),
+      ann.token,
+      second,
+    );
+    expect([inner.status, outer.status]).toEqual([204, 204]);
+    expect(await db(env, "SELECT status FROM assets WHERE id = ?", second)).toEqual([{ status: "stored" }]);
+    expect(await counted(env, ann.userId)).toBe(one.byteLength + two.byteLength);
+    // What was counted is taken off once when the files go.
+    await deleteIfUnreferenced(env, ann.userId, first);
+    await deleteIfUnreferenced(env, ann.userId, second);
+    expect(await counted(env, ann.userId)).toBe(0);
+  });
+
+  it("K7 attachments: a file removed while it is being completed is not counted, and the complete says it is gone", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const bytes = PNG();
+    const id = await announced(env, ann.token, bytes);
+    // What the hourly job does to an upload not finished within an hour, placed just before the complete writes.
+    const done = await complete(meanwhile(env, { afterRead: () => deleteIfUnreferenced(env, ann.userId, id) }), ann.token, id);
+    expect(done.status).toBe(404);
+    expect(done.json.error.code).toBe("not_found");
+    expect(await db(env, "SELECT id FROM assets WHERE id = ?", id)).toEqual([]);
+    expect(await env.FILES.get(`u/${ann.userId}/${await sha(bytes)}`)).toBeNull();
+    expect(await counted(env, ann.userId)).toBe(0);
+  });
+
+  it("K7 attachments: a file announced again with another size or type while it is being completed is not stored as that", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const bytes = PNG();
+    const id = await announced(env, ann.token, bytes);
+    // The complete has checked 11 bytes of PNG; before it writes, the same SHA-256 is announced as 1 byte.
+    const smaller = await complete(meanwhile(env, { afterRead: () => ask(env, ann.token, bytes, "image/png", 1) }), ann.token, id);
+    expect(smaller.status).toBe(409);
+    expect(smaller.json.error.code).toBe("conflict");
+    expect(await db(env, "SELECT status, bytes FROM assets WHERE id = ?", id)).toEqual([{ status: "pending", bytes: 1 }]);
+    expect(await counted(env, ann.userId)).toBe(0);
+    // And as another type.
+    await ask(env, ann.token, bytes);
+    const retyped = await complete(meanwhile(env, { afterRead: () => ask(env, ann.token, bytes, "image/jpeg") }), ann.token, id);
+    expect(retyped.status).toBe(409);
+    expect(await db(env, "SELECT status, content_type FROM assets WHERE id = ?", id)).toEqual([{ status: "pending", content_type: "image/jpeg" }]);
+    expect(await counted(env, ann.userId)).toBe(0);
+    // Announced as what it is, it completes and counts its own size.
+    await ask(env, ann.token, bytes);
+    expect((await complete(env, ann.token, id)).status).toBe(204);
+    expect(await db(env, "SELECT status, bytes, content_type FROM assets WHERE id = ?", id)).toEqual([{ status: "stored", bytes: bytes.byteLength, content_type: "image/png" }]);
+    expect(await counted(env, ann.userId)).toBe(bytes.byteLength);
+  });
 });
