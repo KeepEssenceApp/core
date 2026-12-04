@@ -12,7 +12,7 @@
     "gen:vapid": "node scripts/gen-vapid.mjs",
     "dev": "npm run gen && wrangler d1 migrations apply DB --local && wrangler dev --port 8801 --local-upstream localhost:8801",
     "deploy": "npm run gen && wrangler d1 migrations apply DB --remote && wrangler deploy",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit -p tsconfig.src.json && tsc --noEmit && tsc --noEmit -p tsconfig.node.json",
     "test": "vitest run",
     "test:node": "vitest run -c vitest.node.config.ts",
     "build:node": "npm run gen && node scripts/build-node.mjs",

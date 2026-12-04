@@ -1,0 +1,11 @@
+{
+  // The parts that only run on Node: the Node server and its adapters, their tests, and the Node test setup.
+  // Only here is "node" in `types`, so `node:*` modules and the full types of `process` and `Buffer` are in
+  // scope. tsconfig.json has no "node" and leaves these folders out; tsconfig.src.json says what that catches.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "types": ["@cloudflare/workers-types", "@cloudflare/vitest-pool-workers/types", "node"]
+  },
+  "include": ["src/node", "test-node", "test/node", "vitest.node.config.ts"],
+  "exclude": []
+}
