@@ -1,14 +1,41 @@
 // The local file driver behind `env.FILES` on Node (src/node/files.ts).
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import fsPromises from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { dirname, join } from "node:path";
+import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { FileStore } from "../src/files";
 import { LocalFiles } from "../src/node/files";
 
 // The R2 binding is a FileStore as it is: the Workers side needs no wrapper.
 const r2: FileStore = null as unknown as R2Bucket;
 void r2;
+
+// What a delete running at the same time does to a write, made to happen at a chosen moment: while a test has set
+// one of the two, the driver's mkdir and rename go through here. (The driver imports them by name from a built-in
+// module; syncBuiltinESMExports is what makes a replacement visible to such an import.)
+const meanwhile = { mkdirFails: 0, beforeRename: undefined as ((to: string) => void) | undefined };
+const real = { mkdir: fsPromises.mkdir, rename: fsPromises.rename };
+fsPromises.mkdir = (async (...args: Parameters<typeof real.mkdir>) => {
+  if (meanwhile.mkdirFails > 0) {
+    meanwhile.mkdirFails--;
+    // What Node reports when the directory was there as mkdir began and gone when it looked again.
+    throw Object.assign(new Error(`ENOENT: no such file or directory, mkdir '${String(args[0])}'`), { code: "ENOENT", syscall: "mkdir" });
+  }
+  return real.mkdir(...args);
+}) as typeof real.mkdir;
+fsPromises.rename = (async (from, to) => {
+  const hook = meanwhile.beforeRename;
+  meanwhile.beforeRename = undefined;
+  hook?.(String(to));
+  return real.rename(from, to);
+}) as typeof real.rename;
+syncBuiltinESMExports();
+afterAll(() => {
+  Object.assign(fsPromises, real);
+  syncBuiltinESMExports();
+});
 
 const OPTIONS = { httpMetadata: { contentType: "text/plain" } };
 const bytes = (text: string) => new TextEncoder().encode(text);
@@ -40,7 +67,11 @@ beforeEach(() => {
   root = join(box, "files");
   files = new LocalFiles(root);
 });
-afterEach(() => rmSync(box, { recursive: true, force: true }));
+afterEach(() => {
+  meanwhile.mkdirFails = 0;
+  meanwhile.beforeRename = undefined;
+  rmSync(box, { recursive: true, force: true });
+});
 
 describe("local file driver: write and read", () => {
   it("what was written is read back, as a stream and as a buffer", async () => {
@@ -120,6 +151,29 @@ describe("local file driver: write and read", () => {
       await (await files.get("u/usr_A/k"))!.body.cancel(); // given up before any read
     }
     expect(openDescriptors()).toBe(before);
+  });
+
+  it("a write still lands when its directory is removed between making it and renaming into it", async () => {
+    meanwhile.beforeRename = (to) => {
+      rmdirSync(dirname(to));
+      rmdirSync(dirname(dirname(to)));
+    };
+    await put("u/usr_A/k", "landed");
+    expect(meanwhile.beforeRename).toBeUndefined();
+    expect(text(await (await files.get("u/usr_A/k"))!.arrayBuffer())).toBe("landed");
+    expect(tree(root)).toEqual([".tmp/", "u/", "u/usr_A/", "u/usr_A/k"]);
+  });
+
+  it("a write still lands when its directory goes while it is being made; one that never gets it fails clean", async () => {
+    meanwhile.mkdirFails = 3;
+    await put("u/usr_A/k", "landed");
+    expect(meanwhile.mkdirFails).toBe(0);
+    expect(text(await (await files.get("u/usr_A/k"))!.arrayBuffer())).toBe("landed");
+
+    meanwhile.mkdirFails = 100;
+    await expect(put("u/usr_B/k")).rejects.toThrow("ENOENT");
+    expect(meanwhile.mkdirFails).toBe(95);
+    expect(tree(root)).toEqual([".tmp/", "u/", "u/usr_A/", "u/usr_A/k"]);
   });
 
   it("writes and deletes in one directory at the same time do not lose a write", async () => {

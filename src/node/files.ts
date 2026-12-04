@@ -23,6 +23,7 @@ const LIST_MAX = 1000;
 const TMP = ".tmp";
 const CHUNK = 64 * 1024;
 const HOUR_MS = 60 * 60 * 1000;
+const PLACE_ATTEMPTS = 5;
 
 const code = (e: unknown) => (e as NodeJS.ErrnoException | null)?.code;
 const show = (s: unknown) => JSON.stringify(typeof s === "string" ? s.slice(0, 80) : String(s));
@@ -135,15 +136,18 @@ export class LocalFiles implements FileStore {
       }
 
       const dir = dirname(path);
-      let made = await mkdir(dir, { recursive: true, mode: 0o700 });
-      try {
-        await rename(tmp, path);
-      } catch (e) {
-        // A delete running at the same time removed the directory as empty, between the two steps above.
-        if (code(e) !== "ENOENT") throw e;
-        const again = await mkdir(dir, { recursive: true, mode: 0o700 });
-        if (again !== undefined && (made === undefined || again.length < made.length)) made = again;
-        await rename(tmp, path);
+      // A delete running at the same time removes the directory when it leaves it empty, between the two steps or
+      // in the middle of the first. Each further attempt fails only if yet another delete does the same.
+      let made: string | undefined;
+      for (let attempt = 1; ; attempt++) {
+        try {
+          const first = await mkdir(dir, { recursive: true, mode: 0o700 });
+          if (first !== undefined && (made === undefined || first.length < made.length)) made = first;
+          await rename(tmp, path);
+          break;
+        } catch (e) {
+          if (code(e) !== "ENOENT" || attempt === PLACE_ATTEMPTS) throw e;
+        }
       }
       // The new name is durable once its directory is synced; a directory made here, once its parent is too.
       const top = made === undefined ? dir : dirname(made);
