@@ -14,7 +14,9 @@
 #                                      removes versions nobody needs. Never: the one deploy/.env names
 #                                      (KE_WEB_DIR), the one it named before (KE_WEB_DIR_BEFORE), one that any
 #                                      container on this machine has mounted, running or not; and of the others
-#                                      the N newest stay (default 2).
+#                                      the N newest stay (default 2; N is 0 to 9999). A symbolic link somebody
+#                                      put there is a name like the others, and removing it removes the link:
+#                                      what it points to is not followed, read or changed.
 #
 # A version's directory is made once and never changed: `fetch` refuses a TAG that is there already, and nothing
 # here writes into a directory after it has its name. The application reads the web app once, when it starts, so
@@ -23,17 +25,22 @@
 #
 # fetch, in order; the first thing that is not as it should be ends it, and nothing is left behind:
 #   1. downloads keepessence-web-TAG.tar.gz, an asset of the release TAG of KeepEssenceApp/web, with no credential
-#      (the repository is public), over https only. The package is the contents of the build with no folder
-#      around them (the web repository's dev/release-tarball.mjs writes it)
+#      (the repository is public), over https only, and no more than KE_WEB_MAX_DOWNLOAD_MB of it (50). The
+#      package is the contents of the build with no folder around them (the web repository's
+#      dev/release-tarball.mjs writes it)
 #   2. its SHA-256 must be SHA256: the one from whoever decided that this version goes out
 #      (gh release view TAG -R KeepEssenceApp/web --json assets -q '.assets[] | "\(.name)  \(.digest)"'; the
 #      release's other asset, keepessence-web-TAG.tar.gz.sha256, is one line of sha256sum with the same number.
 #      This script does not download that file: it comes from where the package comes from, so it could not
 #      say more than the package itself)
-#   3. unpacked in a temporary directory, it must have index.html at the top; none of _headers, _redirects,
-#      .assetsignore, _worker.js there (the application refuses to start on those); nothing but files and
-#      folders (no symbolic link); and a version.json that says name keepessence-web, version TAG without the
-#      v, and a commit's full id: {"name":"keepessence-web","version":"1.12.15","commit":"<40 hex digits>"}
+#   3. it must unpack to no more than KE_WEB_MAX_UNPACKED_MB (200): measured on the way through gzip, before
+#      anything of it is written. Unpacked in a temporary directory, it must have index.html at the top; none of
+#      _headers, _redirects, .assetsignore, _worker.js there (the application refuses to start on those);
+#      nothing but files and folders (no symbolic link); and a version.json that is JSON, an object that says
+#      name keepessence-web, version TAG without the v, and a commit's full id:
+#      {"name":"keepessence-web","version":"1.12.15","commit":"<40 hex digits>"}. The file is parsed, by node in
+#      a container of the application's image with no network and nothing mounted: text that only holds those
+#      words is not taken for it
 #   4. copied to web-releases/TAG as KE_UID:KE_GID, readable by that user alone and writable by nobody, under
 #      another name first: the directory is whole when it has its name
 #
@@ -41,13 +48,20 @@
 # /srv/keepessence/data), or KE_WEB_RELEASES from the environment. It has to exist and belong to KE_UID:KE_GID,
 # mode 0700; made once, by hand (deploy/README.md).
 #
-# What this needs on the host: bash, curl, tar, sha256sum, flock and docker. No git, no rsync, no Node, no sudo:
+# The temporary directory of fetch (the download and the unpacked build, 250 MB at the limits above) is made in
+# KE_WEB_TMP when that is set; otherwise beside web-releases, on the same file system, when whoever runs this
+# can write there; otherwise in deploy/. Never in /tmp unless KE_WEB_TMP says so: /tmp may be memory. It is
+# removed when fetch ends, however it ends, whatever modes the package gave its folders; one left by a fetch that
+# was killed is removed by the next fetch.
+#
+# What this needs on the host: bash, curl, tar, gzip, sha256sum, flock and docker. No git, no rsync, no Node, no sudo:
 # what is done inside web-releases is done in a container of the application's image (keepessence-core:KE_TAG),
 # as KE_UID:KE_GID, with no network and only that directory writable. Whoever may run deploy/upgrade.sh may run
 # this.
 #
-# Settings, from the environment: KE_WEB_RELEASES (see above); KE_WEB_DOWNLOAD, what the release's tag and file
-# name are appended to (default https://github.com/KeepEssenceApp/web/releases/download), for a mirror or a walk.
+# Settings, from the environment: KE_WEB_RELEASES, KE_WEB_TMP, KE_WEB_MAX_DOWNLOAD_MB, KE_WEB_MAX_UNPACKED_MB (see
+# above); KE_WEB_DOWNLOAD, what the release's tag and file name are appended to (default
+# https://github.com/KeepEssenceApp/web/releases/download), for a mirror or a walk.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -77,8 +91,10 @@ settings() {
     [ -n "$data" ] || die "KE_DATA_DIR of $envfile is empty, and KE_WEB_RELEASES is not set"
     releases=$(dirname "$data")/web-releases
   fi
-  [[ "$releases" =~ ^/[A-Za-z0-9._/@+-]*[A-Za-z0-9._@+-]$ ]] || die "$releases is not an absolute path of letters, digits and . _ @ + -"
+  a_dir "$releases" || die "$releases is not an absolute path of letters, digits and . _ @ + - (no / at the end, no part that is . or ..)"
 }
+# The rule of deploy/upgrade.sh --web for a directory.
+a_dir() { [[ "$1" =~ ^/[A-Za-z0-9._/@+-]*[A-Za-z0-9._@+-]$ ]] && [[ "/$1/" != */./* ]] && [[ "/$1/" != */../* ]]; }
 
 # One of fetch, use and prune at a time.
 locked() {
@@ -103,14 +119,34 @@ releases_ready() {
     || die "$releases is not there, or not a directory that $uid:$gid can write. Once: sudo install -d -o $uid -g $gid -m 700 $releases"
 }
 
-# What a version.json says for one of its names ($2: name, version, commit), as far as a line of text shows
-# it. Empty: no such file, or it does not say.
-said_in() { [ -f "$1" ] && sed -n 's/.*"'"$2"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$1" | head -n 1 || true; }
-version_in() { said_in "$1" version; }
+# Reads a version.json on its input and says whether it is the one of the release $1 (a version, no v): JSON, an
+# object, name keepessence-web, that version, a commit's full id. Prints "version commit" and ends 0, or prints
+# what is wrong and ends 3. What it quotes of the file is quoted as JSON and cut short.
+version_check='
+let text = "";
+process.stdin.setEncoding("utf8").on("data", (d) => { text += d; }).on("end", () => {
+  const no = (why) => { console.log(why); process.exit(3); };
+  const show = (v) => (v === undefined ? "\"\"" : String(JSON.stringify(v)).slice(0, 80));
+  let json;
+  try { json = JSON.parse(text); } catch { no("version.json is not JSON"); }
+  if (json === null || typeof json !== "object" || Array.isArray(json)) no("version.json is JSON, but not an object");
+  const want = process.argv[1];
+  if (json.version !== want) no("version.json says version " + show(json.version) + ", the tag is v" + want + ": this is not the build of that tag");
+  if (json.name !== "keepessence-web") no("version.json says name " + show(json.name) + ", not \"keepessence-web\": this is not a package of a release of the web repository");
+  if (typeof json.commit !== "string" || !/^[0-9a-f]{40}$/.test(json.commit)) no("version.json says commit " + show(json.commit) + ", which is not the full id of a commit: this is not a package of a release of the web repository");
+  console.log(json.version + " " + json.commit);
+});
+'
+# That check, run where nothing can come of the file: node of the application's image, the file on its input,
+# no network, nothing mounted, nothing writable.
+checked_version() {
+  docker run --rm -i --network none --read-only --cap-drop ALL --user "$uid:$gid" \
+    --entrypoint node "keepessence-core:$image_tag" -e "$version_check" "$2" < "$1"
+}
 
 # Is this directory a build that the application will start on, and the build of this tag?
 check_build() {
-  local dir=$1 tag=$2 name odd says
+  local dir=$1 tag=$2 name odd says status=0
   [ -f "$dir/index.html" ] && [ ! -L "$dir/index.html" ] || die "the build has no index.html at its top: the application would not start on it"
   for name in $config_files; do
     [ ! -e "$dir/$name" ] && [ ! -L "$dir/$name" ] || die "the build has $name at its top, a setting of the Workers asset server: the application would not start on it"
@@ -118,13 +154,32 @@ check_build() {
   odd=$(find "$dir" ! -type f ! -type d | head -n 5)
   [ -z "$odd" ] || die "the build holds something that is neither a file nor a folder (a symbolic link?): $(printf '%s' "$odd" | sed "s|^$dir/||" | tr '\n' ' ')"
   [ -f "$dir/version.json" ] || die "the build has no version.json: it does not say which version it is"
-  says=$(version_in "$dir/version.json")
-  [ "$says" = "${tag#v}" ] || die "version.json says version \"$says\", the tag is $tag: this is not the build of that tag"
-  says=$(said_in "$dir/version.json" name)
-  [ "$says" = keepessence-web ] || die "version.json says name \"$says\", not \"keepessence-web\": this is not a package of the web repository's release"
-  says=$(said_in "$dir/version.json" commit)
-  [[ "$says" =~ ^[0-9a-f]{40}$ ]] || die "version.json says commit \"$says\", which is not a commit's full id: this is not a package of the web repository's release"
+  [ "$(wc -c < "$dir/version.json")" -le 65536 ] || die "version.json is larger than 64 kB: this is not a package of the web repository's release"
+  says=$(checked_version "$dir/version.json" "${tag#v}") || status=$?
+  if [ "$status" = 3 ]; then die "$says"; fi
+  [ "$status" = 0 ] && [[ "$says" =~ ^[^\ ]+\ [0-9a-f]{40}$ ]] || die "could not read version.json in a container of keepessence-core:$image_tag (status $status): nothing was put in place"
+  build_says=$says
 }
+
+# A number of megabytes from the environment, or the default.
+megabytes() {
+  local n=${!1:-$2}
+  [[ "$n" =~ ^[1-9][0-9]{0,4}$ ]] || die "$1 is a number of megabytes, 1 to 99999: $n is not"
+  echo "$n"
+}
+# Where fetch works: see the head of this script.
+work_base() {
+  local base=${KE_WEB_TMP:-}
+  if [ -n "$base" ]; then
+    [ -d "$base" ] && [ -w "$base" ] || die "KE_WEB_TMP: $base is not a directory that $(id -un) can write"
+  else
+    base=$(dirname "$releases")
+    [ -d "$base" ] && [ -w "$base" ] && [ -x "$base" ] || base=$here
+  fi
+  echo "$base"
+}
+# A package may give its folders any mode, none at all too: ours first, then away with it.
+remove_work() { chmod -R u+rwx "$@" 2> /dev/null || true; rm -rf "$@"; }
 
 fetch() {
   [ $# -eq 2 ] || die "fetch needs a tag and the SHA-256 of its build: deploy/web.sh fetch v1.12.15 <64 hex digits>"
@@ -132,35 +187,53 @@ fetch() {
   a_tag "$tag"
   sha=$(printf '%s' "$sha" | tr 'A-F' 'a-f')
   [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || die "the SHA-256 is 64 hex digits (with or without sha256: in front)"
+  local max_download max_unpacked base stale size
+  max_download=$(megabytes KE_WEB_MAX_DOWNLOAD_MB 50)
+  max_unpacked=$(megabytes KE_WEB_MAX_UNPACKED_MB 200)
   settings; locked
+  # Before anything is downloaded: the image that reads the build, and the directory it goes to, are there.
+  releases_ready
 
-  work=$(mktemp -d)
+  base=$(work_base)
+  # Under the lock no other fetch is at work: one of these that is there was left by a fetch that was killed.
+  for stale in "$base"/.web-fetch.*; do
+    if [ -d "$stale" ] && [ ! -L "$stale" ]; then remove_work "$stale"; fi
+  done
+  work=$(mktemp -d "$base/.web-fetch.XXXXXX")
   # shellcheck disable=SC2064
-  trap "rm -rf '$work'" EXIT
+  trap "remove_work '$work'" EXIT
   url=${KE_WEB_DOWNLOAD:-$repo_downloads}/$tag/keepessence-web-$tag.tar.gz
   say "downloading $url"
   # https and nothing else, redirects included, unless the address was given by hand.
   local only=(--proto '=https' --proto-redir '=https')
   if [ -n "${KE_WEB_DOWNLOAD:-}" ]; then only=(); fi
-  curl -fsSL "${only[@]}" --retry 2 --max-time 300 --max-filesize 209715200 -o "$work/web.tar.gz" "$url" \
-    || die "could not download $url (is there a release $tag, with this file attached?)"
+  curl -fsSL "${only[@]}" --retry 2 --max-time 300 --max-filesize $((max_download * 1048576)) -o "$work/web.tar.gz" "$url" \
+    || die "could not download $url (is there a release $tag, with this file attached, of no more than $max_download MB?)"
+  # curl holds to that limit only when the server says the size beforehand.
+  size=$(wc -c < "$work/web.tar.gz")
+  [ "$size" -le $((max_download * 1048576)) ] || die "the file is $size bytes, more than $max_download MB (KE_WEB_MAX_DOWNLOAD_MB). Nothing was unpacked"
   have=$(sha256sum < "$work/web.tar.gz" | cut -d ' ' -f 1)
   [ "$have" = "$sha" ] || die "the SHA-256 does not match: the file is $have, expected $sha. Nothing was unpacked"
   say "sha256 matches: $have"
 
+  # How much it unpacks to, counted as it comes out of gzip and not one byte past the limit; nothing is written.
+  size=$( (gzip -dc "$work/web.tar.gz" 2> /dev/null || true) | head -c $((max_unpacked * 1048576 + 1)) | wc -c)
+  [ "$size" -le $((max_unpacked * 1048576)) ] || die "the file unpacks to more than $max_unpacked MB (KE_WEB_MAX_UNPACKED_MB). Nothing was unpacked"
   mkdir "$work/build"
   tar -xzf "$work/web.tar.gz" -C "$work/build" --no-same-owner --no-same-permissions || die "the file is not a tar.gz that unpacks"
+  # Whatever modes the package gave: this user can go through all of it. (Links found on the way are not followed.)
+  chmod -R u+rwX "$work/build"
   check_build "$work/build" "$tag"
-  say "the build is in order: $(find "$work/build" -type f | wc -l) files, version $(version_in "$work/build/version.json"), commit $(said_in "$work/build/version.json" commit)"
+  say "the build is in order: $(find "$work/build" -type f | wc -l) files, version ${build_says% *}, commit ${build_says#* }"
 
-  releases_ready
   # The container reads the build as another user.
   chmod a+rx "$work"; chmod -R a+rX "$work/build"
   local status=0
   in_releases '
     set -eu
-    if [ -e "/releases/$TAG" ]; then exit 4; fi
-    if [ -e "/releases/.tmp-$TAG" ]; then chmod -R u+w "/releases/.tmp-$TAG"; rm -rf "/releases/.tmp-$TAG"; fi
+    if [ -e "/releases/$TAG" ] || [ -L "/releases/$TAG" ]; then exit 4; fi
+    if [ -L "/releases/.tmp-$TAG" ]; then rm -f "/releases/.tmp-$TAG"; fi
+    if [ -e "/releases/.tmp-$TAG" ]; then chmod -R u+rwx "/releases/.tmp-$TAG"; rm -rf "/releases/.tmp-$TAG"; fi
     cp -R /build "/releases/.tmp-$TAG"
     chmod -R u=rX,go= "/releases/.tmp-$TAG"
     mv -T "/releases/.tmp-$TAG" "/releases/$TAG"
@@ -205,11 +278,13 @@ mounted() {
   # shellcheck disable=SC2086
   docker inspect --format '{{$n := .Name}}{{range .Mounts}}{{if eq .Destination "/web"}}{{$n}}{{"\t"}}{{.Source}}{{"\n"}}{{end}}{{end}}' $ids | sed '/^$/d; s|^/||'
 }
-# The names under web-releases with the version each says it is: "name<TAB>version", "-" when it does not say.
+# The names under web-releases with the version each says it is: "name<TAB>version", "-" when it does not say,
+# "link" for a symbolic link (which is not followed: not to see what it is, not to read a version).
 versions() {
   in_releases '
     cd /releases
     for d in * .tmp-*; do
+      if [ -L "$d" ]; then printf "%s\t%s\n" "$d" "link"; continue; fi
       [ -d "$d" ] || continue
       v=$(sed -n "s/.*\"version\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$d/version.json" 2> /dev/null | head -n 1)
       printf "%s\t%s\n" "$d" "${v:--}"
@@ -249,7 +324,8 @@ prune() {
   local keep=2 dry=0
   while [ $# -gt 0 ]; do
     case "$1" in
-      --keep) [ $# -ge 2 ] && [[ "$2" =~ ^[0-9]+$ ]] || die "--keep needs a number"; keep=$2; shift 2 ;;
+      # Four digits at most: a number the shell cannot count to would be compared as "no", and nothing would stay.
+      --keep) [ $# -ge 2 ] && [[ "$2" =~ ^[0-9]{1,4}$ ]] || die "--keep needs a number, 0 to 9999: nothing was removed"; keep=$((10#$2)); shift 2 ;;
       --dry-run) dry=1; shift ;;
       *) die "prune: unknown argument $1" ;;
     esac
@@ -275,7 +351,13 @@ prune() {
   for name in "${remove[@]}"; do
     # The name comes from a listing of the directory itself; all the same, never a path.
     [[ "$name" != */* ]] && [ "$name" != . ] && [ "$name" != .. ] || die "refusing to remove $name"
-    in_releases 'set -eu; chmod -R u+w "/releases/$NAME"; rm -rf "/releases/$NAME"' -e "NAME=$name" || die "could not remove $releases/$name"
+    # A link is removed as a link. chmod -R given a link would go to what it points to: a version being served.
+    in_releases '
+      set -eu
+      if [ -L "/releases/$NAME" ]; then rm -f "/releases/$NAME"; exit 0; fi
+      chmod -R u+rwx "/releases/$NAME"
+      rm -rf "/releases/$NAME"
+    ' -e "NAME=$name" || die "could not remove $releases/$name"
   done
   say "removed ${#remove[@]}"
 }

@@ -49,7 +49,14 @@
 # Going back to the image before is the same command with its tag.
 #
 # Interrupted (Ctrl-C, a closed terminal, a reboot): run the same command again, with the same tag. Without a tag
-# it would start the image before, because deploy/.env still names that one until an upgrade has succeeded.
+# it would start the image before, because deploy/.env still names that one until an upgrade has succeeded. The
+# same for --web: a run with --web that was interrupted is run again with the same --web DIR. Without it the next
+# run starts the application on KE_WEB_DIR of deploy/.env, which is still the web app from before: it would go
+# back to that one without saying so.
+#
+# deploy/.env is written once per run, at the end: every line that changes goes into a copy of the file, the copy
+# is written to the disk and takes the file's name in one step (same directory, same mode and owner). A run that
+# ends anywhere before that has left the file as it was, whole.
 #
 # Settings, from the environment: KE_UPGRADE_WAIT (seconds to wait for the new one, see above),
 # KE_UPGRADE_DRAIN (seconds between moving the proxy and stopping the old one, default 3),
@@ -78,9 +85,37 @@ compose() { docker compose -f "$here/docker-compose.yml" --env-file "$envfile" "
 quiet() { "$@" > /dev/null 2>&1; }
 
 env_get() { sed -n "s/^$1=//p" "$envfile" | tail -n 1; }
-env_set() {
-  if grep -q "^$1=" "$envfile"; then sed -i "s|^$1=.*|$1=$2|" "$envfile"; else printf '%s=%s\n' "$1" "$2" >> "$envfile"; fi
+# Writes NAME=VALUE lines into deploy/.env, all of them at once: a copy of the file with those lines changed (or
+# added at its end), written to the disk, then given the file's name. Nobody reads a file that has some of the
+# lines and not the others, and a value is written as it is, whatever characters are in it.
+env_write() {
+  local copy=$here/.env.upgrade-new line name pair
+  local -A new=() written=()
+  for pair in "$@"; do new[${pair%%=*}]=${pair#*=}; done
+  : > "$copy"
+  chmod --reference="$envfile" "$copy"
+  chown --reference="$envfile" "$copy" 2> /dev/null || true
+  while IFS= read -r line || [ -n "$line" ]; do
+    name=${line%%=*}
+    if [[ "$line" == *=* ]] && [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && [ -n "${new[$name]+set}" ]; then
+      printf '%s=%s\n' "$name" "${new[$name]}"
+      written[$name]=1
+    else
+      printf '%s\n' "$line"
+    fi
+  done < "$envfile" >> "$copy"
+  for pair in "$@"; do
+    name=${pair%%=*}
+    [ -n "${written[$name]+set}" ] || printf '%s\n' "$pair" >> "$copy"
+  done
+  sync "$copy"
+  mv -f "$copy" "$envfile"
+  sync "$here" 2> /dev/null || true
 }
+
+# An absolute path that is nothing but a path, as it will stand in deploy/.env: letters, digits and . _ @ + -, no /
+# at its end, and no part that is . or .. (deploy/web.sh prune tells directories by the last part of their path).
+a_web_dir() { [[ "$1" =~ ^/[A-Za-z0-9._/@+-]*[A-Za-z0-9._@+-]$ ]] && [[ "/$1/" != */./* ]] && [[ "/$1/" != */../* ]]; }
 
 # The colour the proxy sends to, from the file it reads. Empty: there is no such file yet.
 live() { [ -f "$upstream" ] && sed -n 's/^to core-\(blue\|green\):8801$/\1/p' "$upstream" | head -n 1 || true; }
@@ -151,8 +186,7 @@ while [ $# -gt 0 ]; do
     --web)
       [ $# -gt 0 ] || die "--web needs a directory"
       web=$1; shift
-      # An absolute path, written as it will stand in deploy/.env: nothing compose or sed would read as more than a path.
-      [[ "$web" =~ ^/[A-Za-z0-9._/@+-]*[A-Za-z0-9._@+-]$ ]] || die "--web: $web is not an absolute path of letters, digits and . _ @ + - (and no / at the end)"
+      a_web_dir "$web" || die "--web: $web is not an absolute path of letters, digits and . _ @ + - (no / at the end, no part that is . or ..)"
       ;;
     --live) colour=$(live); [ -n "$colour" ] || die "nothing serves yet: $upstream is not there"; echo "core-$colour"; exit 0 ;;
     -h | --help) sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
@@ -165,6 +199,8 @@ done
 [ -f "$here/app.env" ] || die "$here/app.env is not there (copy deploy/app.env.example)"
 exec 9> "$here/.upgrade.lock"
 flock -n 9 || die "another upgrade is running"
+# What the end of this run needs, asked now: the file can be replaced by a copy of itself.
+[ -w "$envfile" ] && [ -w "$here" ] || die "$envfile, or the directory it is in, cannot be written by $(id -un): the upgrade could not write down what it did. Nothing was changed"
 
 was=$(env_get KE_TAG)
 tag=${tag:-$was}
@@ -172,6 +208,11 @@ tag=${tag:-$was}
 quiet docker image inspect "keepessence-core:$tag" || die "there is no image keepessence-core:$tag on this machine. Build it from a checkout of that commit: KE_TAG=$tag docker compose -f deploy/docker-compose.yml --env-file deploy/.env build core"
 export KE_TAG=$tag # what `up` below starts; deploy/.env is changed at the end, when it is true
 web_was=$(env_get KE_WEB_DIR)
+# With --web the directory served until now is written back, as KE_WEB_DIR_BEFORE, and deploy/web.sh prune goes
+# by it: it has to be a path by the same rule as DIR. Empty is in order (nothing to go back to).
+if [ -n "$web" ] && [ -n "$web_was" ] && ! a_web_dir "$web_was"; then
+  die "KE_WEB_DIR of $envfile is \"$web_was\", which is not an absolute path of letters, digits and . _ @ + - (no / at the end, no part that is . or ..): it could not be kept as the directory to go back to. Correct that line by hand (to the directory that is mounted now: deploy/web.sh list), then run this again. Nothing was changed"
+fi
 # The same for the web directory: every container started from here on mounts it, and no other is started when
 # it is given (stop first is refused below).
 if [ -n "$web" ]; then export KE_WEB_DIR=$web; fi
@@ -235,7 +276,7 @@ elif [ "$stop_first" = 1 ]; then
     failed=$why
     show_log
     if back_on_the_image_before; then
-      env_set COMPOSE_PROFILES "$(profiles_with "$new")"
+      env_write "COMPOSE_PROFILES=$(profiles_with "$new")"
       die "core-$new on $tag $failed. core-$new now runs the image that served before ($was) and answers, $((SECONDS - held_since)) s after the proxy began to hold requests (it answers 502 to one it has held for $hold_seconds s); KE_TAG is unchanged. If $tag ran a migration before it failed, $was is now on the changed database"
     fi
     if [ -n "$old" ]; then
@@ -249,7 +290,11 @@ elif [ "$stop_first" = 1 ]; then
 else
   say "core-$old ($was) serves. Starting core-$new on $tag beside it"
   if [ -n "$web" ]; then say "core-$new is given the web app of $web (core-$old has ${web_was:-none})"; fi
-  start_new
+  # docker refuses to start it at all (the directory to mount is not there, for one): its own words are above.
+  if ! start_new; then
+    quiet compose stop "core-$new" || true
+    die "core-$new could not be started on $tag${web:+ with the web app of $web} (what docker said is above; a directory that is not there reads \"bind source path does not exist\"). core-$old ($was) served all along; nothing was changed"
+  fi
   if ! wait_until_it_answers "$new" $((SECONDS + wait_seconds)); then
     show_log
     quiet compose stop "core-$new" || true
@@ -267,11 +312,13 @@ through_the_proxy || die "the proxy is on core-$new, but a request through it wa
 # deploy/.env says what is true now: the tag, which colour `up`, `ps`, `stop` and `logs` mean, and, when this run
 # changed it, the web directory, with the one served before it.
 profiles=$(profiles_with "$new")
-env_set KE_TAG "$tag"
-env_set COMPOSE_PROFILES "$profiles"
+lines=("KE_TAG=$tag" "COMPOSE_PROFILES=$profiles")
 if [ -n "$web" ]; then
-  if [ "$web" != "$web_was" ] && [ -n "$web_was" ]; then env_set KE_WEB_DIR_BEFORE "$web_was"; fi
-  env_set KE_WEB_DIR "$web"
+  if [ "$web" != "$web_was" ] && [ -n "$web_was" ]; then lines+=("KE_WEB_DIR_BEFORE=$web_was"); fi
+  lines+=("KE_WEB_DIR=$web")
+fi
+env_write "${lines[@]}"
+if [ -n "$web" ]; then
   say "done: core-$new serves keepessence-core:$tag with the web app of $web (deploy/.env: KE_TAG=$tag, COMPOSE_PROFILES=$profiles, KE_WEB_DIR=$web)"
 else
   say "done: core-$new serves keepessence-core:$tag (deploy/.env: KE_TAG=$tag, COMPOSE_PROFILES=$profiles)"
