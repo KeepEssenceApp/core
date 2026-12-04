@@ -33,9 +33,9 @@ LIVE=$(deploy/upgrade.sh --live)      # core-blue 或 core-green；每次升级�
 - **不是 root。** 容器以 `KE_UID:KE_GID` 运行（compose 的 `user:`），定为 `10001:10001`。这只是一个数字：宿主机上和镜像里都不需要有这个用户，把三个目录 `chown` 给它就行。文件目录的驱动只认属主：uid 对不上，服务拒绝启动，这是要的结果。
 - **根文件系统只读**（`read_only: true`，`/tmp` 是内存盘），去掉全部 capability。库文件不可能误写进容器自己的那一层：没挂上数据目录时服务起不来。
 - **`app` 是反向代理（Caddy，固定在 `caddy:2.11.9-alpine`，有 arm64 版本），不是应用。** 它沿用了应用原来的服务名，所以 Cloudflare 那边的 `http://app:8801` 不用改。它只做一件事：把请求原样转给 `proxy/upstream` 里写的那个颜色。不缓存、不压缩、不改写，对请求体大小和响应时间没有限制；`x-forwarded-proto`、`cf-connecting-ip` 原样带给应用；应用的响应头原样带回（它自己的 `Via` 头去掉了）。同样以 `KE_UID:KE_GID` 运行、根文件系统只读、去掉全部 capability，自己不存任何东西。
-  - **切换时不丢正在处理的请求**：重新加载配置是平滑的，已经转给旧应用的请求由旧应用答完，之后到的才去新应用。
+  - **切换时不丢正在处理的请求**：重新加载配置时，已经转给旧应用的请求由旧应用答完，之后到的才去新应用。**但重新加载不是全无痕迹的**：它会关掉调用方连到代理的空闲连接，恰好在那一瞬间沿着已有连接发到的请求会被断开。调用方看到的是连接被关（不是 5xx），应用没收到这个请求，所以不会有执行了一半的写入；调用方重发即可。复核时故意连着重新加载 40 次，33,722 个请求里断了 39 个，大约每次重新加载一个；本机后来的走查里 7 次重新加载断了 9 个，最多的一次 4 个（6 个调用方，每个答完 15 毫秒内就在同一条连接上发下一个，这是最容易撞上的发法），每次库里的条数都和答了 201 的条数相等。一次升级只重新加载一次。隧道（`cloudflared`）碰到这种断开会不会自己重发，没有量过。
   - **应用连不上时把请求按住**：每 250 毫秒重连一次，最多 90 秒（Cloudflare 那边 100 秒放弃），连上了就照常转过去，调用方只是多等了一会儿；90 秒还连不上才回 502。
-  - **只有“没连上”才重试。** 请求一旦交给了应用，不管之后连接出什么事都不会再发第二遍（`lb_retry_match` 配成不匹配任何请求），所以不会有哪个写入被执行两次。
+  - **代理自己的重试只管“没连上”**（`lb_retry_match` 配成不匹配任何请求）。**交给了应用之后，还有一种情况会发第二遍**：请求是沿着代理和应用之间一条用过的连接发出去的，应用收下之后一个字节没回就断了连接（应用被杀、崩了）。这时代理底下的 HTTP 库会把**不带请求体的 `GET`、`HEAD`、`OPTIONS`**，以及**不带请求体、但带着 `Idempotency-Key` 的任何请求**在新连接上重发一次，这是库的行为，Caddy 没有开关。**不带请求体也不带 `Idempotency-Key` 的 `POST`、`PATCH`、`PUT`、`DELETE`（归档、标记、删除这一类）不会重发，带请求体的不管什么方法都不会重发**：应用只收到一次，调用方得到 502。会重发的那两类重复执行都无害：`GET` 不改数据；带 `Idempotency-Key` 的接口本来就按这个键去重（同一个键答同一个结果），客户端只在这类接口上带它。所以没有把代理和应用之间的连接改成一次一用。正常的停止不走到这一步：应用收到停止信号后把手上的请求答完才关连接（见下）。
 - **应用是两个服务，`core-blue` 和 `core-green`**，配置一模一样（同一个镜像、同样的挂载、环境变量和上限），平时只有一个在跑。**都不发布宿主机端口**，只在 compose 的内部网络里被代理连到。
 - **端口只发布在宿主机的 `127.0.0.1`**（缺省 8801，`KE_PORT` 可改），发布的是代理的端口：打它就是打正在服务的那个应用。对外的入口只有隧道，隧道走 compose 的内部网络连 `app:8801`。
 - **本机探活**：经代理，`curl -H 'x-forwarded-proto: https' http://127.0.0.1:8801/v1/meta`；绕过代理直接问某一个颜色（比如升级中途看新起来的那个），在它的容器里问：`$C exec -T core-green node -e "fetch('http://127.0.0.1:8801/v1/meta',{headers:{'x-forwarded-proto':'https'}}).then(r=>console.log(r.status))"`，或者从代理的容器里问：`$C exec -T app wget -qO- --header 'x-forwarded-proto: https' http://core-green:8801/v1/meta`。`upgrade.sh` 等新容器用的就是前一种。
@@ -51,6 +51,7 @@ LIVE=$(deploy/upgrade.sh --live)      # core-blue 或 core-green；每次升级�
 - **上限**：应用的每个容器内存 2g、1.5 个 CPU、512 个进程（升级时两个并排跑几秒，各有各的上限）；代理 256m、0.5 个 CPU；`cloudflared` 256m、0.5 个 CPU。这六个数在 `deploy/.env` 里可改。
 - **日志**：`json-file`，每个文件 10m，留 5 个。
 - **`restart: unless-stopped`**：崩了、机器重启后自己起来；`$C stop` 停掉的不会自己起来。
+- **应用怎么停。** 收到停止信号（`$C stop`、升级、机器关机）后：不再接新连接；正在答的请求答完，响应里带 `Connection: close`，答完就关这条连接；空下来的连接随时关；**10 秒后还没答完的请求被断开**（`deploy/app.env` 里的 `STOP_REQUESTS_MS` 可改，单位毫秒）；然后等后台的活（模型调用、已经开始的定时任务）做完，关库，退出码 0。compose 给容器 40 秒（`stop_grace_period`），到时还没退出就强杀。**升级时旧应用是在代理切走之后才停的，这 10 秒只关系到切走那一刻还没答完的请求**：一个跨过升级、此后超过 13 秒（切走后等的 3 秒加这 10 秒）还没传完的上传会被断开，调用方重传。`baf1e5c` 和它之前的镜像没有这一段：对方一直在用的连接它会一直等，直到 40 秒后被强杀。**手动 `$C stop $LIVE` 和升级不一样**：这时代理还指着它，它关掉空闲连接的那一刻，代理正沿着这条连接发过来的带请求体的请求会回 502（本机每秒两三百个请求时停 10 次碰到 0 到 1 个）；之后到的请求被代理按住，等 `$C start $LIVE`。
 - **健康检查**：应用的容器里每 30 秒请求一次 `/v1/meta`（带 `x-forwarded-proto: https`，和隧道发来的一样），200 才算健康。代理的健康检查是同一个请求经它自己转一遍：`app` 显示 healthy 的意思是“经代理打得到应用”，隧道等的就是这个。`TRUSTED_PROXY=1` 和 `ALLOW_HTTP=1` 一个都没设时，应用把所有请求都重定向到 https，谁也用不了，这时显示 unhealthy。
 
 ## 第一次部署
@@ -62,8 +63,8 @@ sudo chown 10001:10001 /srv/keepessence/{data,web,backups}
 sudo chmod 700 /srv/keepessence/{data,web,backups}
 
 # 2 代码：main 上指定的那个提交
-git clone https://github.com/KeepEssenceApp/core.git /srv/keepessence/core
-cd /srv/keepessence/core
+git clone https://github.com/KeepEssenceApp/core.git /srv/keepessence/app
+cd /srv/keepessence/app
 git checkout --detach <提交>
 
 # 3 三个 env 文件
@@ -298,7 +299,7 @@ sudo rsync -a --delete --chown=10001:10001 dist/ /srv/keepessence/web/
 升级不停机：新镜像在另一个颜色上起来，应答了，代理切过去，旧的再停。全程由 `deploy/upgrade.sh` 做，`deploy/.env` 里的 `KE_TAG` 和 `COMPOSE_PROFILES` 在切换成功之后由它改，不用手改。
 
 ```sh
-cd /srv/keepessence/core
+cd /srv/keepessence/app
 $C run --rm --no-deps core node dist/backup.mjs           # 先备份（见下）。新提交带的迁移在启动时自动跑，没有回头路
 git fetch origin
 git diff --stat HEAD <提交> -- migrations/                # 这次带不带迁移、是哪一类：决定下面用哪一条
@@ -321,11 +322,15 @@ $C ps; $C logs --tail 20 $(deploy/upgrade.sh --live)
 | 什么时候用 | 没有迁移；或者迁移只是新增：加表、加索引、加可空或带默认值的列 | 迁移重建表、删表删列、改名、改列的类型或约束；或者迁移要跑很久（见下） |
 | 顺序 | 起新的 → 等它应答 → 代理切过去 → 等 3 秒 → 停旧的 | 代理先指向新的（还没起，请求被按住）→ 停旧的（它把手上的请求答完）→ 起新的（跑迁移）→ 它一应答，按住的请求放行 |
 | 两个进程同时开着库 | 是，几秒 | 从不 |
-| 调用方看到的 | 没有变化 | 这段时间里的请求多等几秒到几十秒，不报错；从旧的停下到新的应答超过 90 秒时，等满 90 秒的请求回 502 |
-| 新的起不来（缺省等 120 秒，`KE_UPGRADE_WAIT` 可改） | 把新的停掉，退出码 1。旧的一直在服务，什么都没变 | 在新的那个颜色上把**原来的镜像**起起来，由它答掉被按住的请求；退出码 1，`KE_TAG` 没变，`COMPOSE_PROFILES` 换成这个颜色。中间这段请求被按住，不报错 |
+| 调用方看到的 | 除了重新加载那一瞬间可能断开的个别请求（见“容器是怎么跑的”），没有变化 | 这段时间里的请求多等几秒到几十秒，不报错。代理对一个请求最多按住 90 秒，到点回 502 |
+| 等新的多久 | 120 秒 | 从代理开始按住请求算起 60 秒（旧的停下用掉的时间也算在里面），留出 30 秒给原来的镜像接手，赶在第一个被按住的请求满 90 秒之前 |
+| 新的容器反复重启（一启动就退出） | 重启到第二次就不等了，一两秒 | 同左 |
+| 新的起不来 | 把新的停掉，退出码 1。旧的一直在服务，什么都没变 | 在新的那个颜色上把**原来的镜像**起起来，由它答掉被按住的请求；退出码 1，`KE_TAG` 没变，`COMPOSE_PROFILES` 换成这个颜色。中间这段请求被按住，不报错 |
+| 设了 `KE_UPGRADE_WAIT=N` | 等 N 秒 | 从新的启动算起等 N 秒，不再管 90 秒：给已知要跑很久的迁移用。按住超过 90 秒的请求回 502，新的起不来时原来的镜像接手也在 90 秒之后 |
 
 - **为什么新增的迁移可以重叠。** 新进程启动时跑迁移，这时旧进程还在同一个库上服务：旧代码不认识新表、新列、新索引，但也不受它们妨碍；之后几秒里新旧代码都读写这个库。重建表的迁移不行：旧代码会在表被换掉的中途读写它。**迁移只许新增**是现在的规矩，所以平时都走重叠切换；`--stop-first` 留给破例的那一次。
-- **迁移要跑很久时也走 `--stop-first`。** 迁移在一个事务里跑，这期间别的进程的写入要等锁，最多等 5 秒（`busy_timeout`），等不到就失败。在大表上建索引这一类，哪怕只是新增，重叠着跑会让旧进程的写入报错。
+- **迁移要跑很久时也走 `--stop-first`。** 迁移在一个事务里跑，这期间别的进程的写入要等锁，最多等 5 秒（`busy_timeout`），等不到就失败。在大表上建索引这一类，哪怕只是新增，重叠着跑会让旧进程的写入报错。**迁移估计超过 50 秒的，要带上 `KE_UPGRADE_WAIT=<秒数>`**：不带的话脚本在 60 秒处认定新的起不来，把正在跑迁移的容器换掉（迁移在事务里，被打断就整个回滚，库没变），换回原来的镜像。带上之后，按住超过 90 秒的请求会回 502，这是这种迁移免不了的，挑没人用的时候做。
+- **脚本被打断了（Ctrl-C、终端断了、机器重启）：用同一个标签把同一条命令再跑一遍。** 脚本每一步都是先看现在的样子再动手，重跑会从当前状态接着把这次升级做完。**不要不带参数重跑**：`deploy/.env` 里的 `KE_TAG` 要到升级成功的最后一步才改，这时它还是旧标签，不带参数就是“把旧镜像再起一遍”，等于换回去了。被打断时的状态：重叠切换在代理切过去之前被打断，旧的照常服务，旁边多一个起了一半或已经起来的新容器，不碍事；在切过去之后被打断，新的在服务，旧的可能还没停（两个都在库上，定时任务靠认领不会跑两遍），重跑会把它换下来。`--stop-first` 在旧的停下之后被打断，新的照常被 compose 起起来、应答后被按住的请求放行，只是 `deploy/.env` 没改；重跑一遍让它改过来。拿不准现在谁在服务：`deploy/upgrade.sh --live` 和 `$C ps -a`。
 - **定时任务不会跑两遍，也不会漏。** 每个进程都有自己的定时器，重叠的那几秒里如果正好跨过一分钟的开头，两个定时器同时响；每个进程先在库里认领这一分钟（整点还要认领这一小时），认领是一条带条件的写入，只有一个进程成功，成功的才跑。认领记在 `core_state` 的两行里（`cron.minute_claimed`、`cron.hourly_claimed`，值是最近认领的那一分钟、那一小时），每次是改值，不加行。所以重叠切换**不用避开整点**。`--stop-first` 中间有一段谁都没在跑：这段里要是跨过整点，这一小时的清理任务就跳过、不补，下一个整点照常；要避开的话，别在整点前一两分钟内开始。
 - **认领只在两个进程都带着这段代码时才管用。** `baf1e5c` 和它之前的镜像不认领、到点就跑；和它重叠，定时任务会跑两遍。所以从那样的镜像升上来的那一次不重叠（见“从单容器的布局迁过来”）；回退到那样的镜像、以及之后从它再升上来，都用 `--stop-first`。
 - **同一个镜像再起一遍**：`deploy/upgrade.sh` 不带参数，就是用 `KE_TAG` 现在的值走一遍重叠切换。改了 `deploy/app.env`、换了网页之后用它：新设置、新网页在另一个颜色上起来，切过去，不停机。
@@ -351,7 +356,7 @@ deploy/upgrade.sh <上一个标签>                             # 不用构建�
 `baf1e5c` 和它之前，`app` 这个服务就是应用本身，没有代理。迁到现在这个布局的那一次升级免不了几秒中断：旧容器占着 `app` 这个名字和宿主机的端口，代理要用同一个名字，而且旧镜像不认领定时任务，不能和新的重叠。之后的升级才是不停机的。
 
 ```sh
-cd /srv/keepessence/core
+cd /srv/keepessence/app
 $C run --rm --no-deps app node dist/backup.mjs            # 还是旧的 compose 文件：这时 app 是应用
 git fetch origin
 git checkout --detach <提交>                              # 从这里起 compose 文件是新的；正在跑的容器不受影响
@@ -364,7 +369,7 @@ $C ps
 
 `upgrade.sh` 认得出旧布局（`app` 的容器跑的是 `keepessence-core:…`），这一次它按下面的顺序做：
 
-1. 停旧的应用容器（它把手上的请求答完再退出）。**中断从这里开始。**
+1. 停旧的应用容器，**最多等 10 秒，到点强杀**（`KE_UPGRADE_LEGACY_STOP` 可改）。**中断从这里开始。** 旧镜像收到停止信号后不再接新连接，但对方一直在用的连接它会一直服务下去、等不到空闲，自己退不出来（见“容器是怎么跑的”里的“应用怎么停”）；compose 文件给的是 40 秒，这一步不用它，否则连不上的这一段可能长达 41 秒。被强杀时还在答的请求会被断开，在跑的后台活（模型调用）中断、下一轮定时任务重做；库是完整的。
 2. 在 `app` 这个名字上起代理（旧容器这时被换掉），指向还没起来的 `core-blue`。**连不上的中断到这里结束**：从这一刻起到的请求被代理按住。
 3. 起 `core-blue`（新镜像，启动时补跑迁移），等它应答；被按住的请求放行。
 4. 把 `deploy/.env` 里的 `KE_TAG` 改成新标签，加上 `COMPOSE_PROFILES=blue`；隧道的容器在的话是 `blue,tunnel`。
@@ -502,7 +507,7 @@ $C stop cloudflared                                       # 关掉对外的入�
 
 | | 线上 | 演练 |
 |---|---|---|
-| 检出目录（`deploy/.env`、`deploy/app.env`、`proxy/upstream`、升级的锁都在它里面） | `/srv/keepessence/core` | `/srv/keepessence-drill/core` |
+| 检出目录（`deploy/.env`、`deploy/app.env`、`proxy/upstream`、升级的锁都在它里面） | `/srv/keepessence/app` | `/srv/keepessence-drill/app` |
 | compose 项目名（容器名和网络名的前缀） | `keepessence`（compose 文件里的 `name:`） | `keepessence-drill`（演练的 `deploy/.env` 里的 `COMPOSE_PROJECT_NAME`） |
 | 三个目录 | `/srv/keepessence/{data,web,backups}` | `/srv/keepessence-drill/{data,web,backups}` |
 | 宿主机端口 | `127.0.0.1:8801` | `127.0.0.1:8811`（演练的 `deploy/.env` 里的 `KE_PORT`） |
@@ -520,8 +525,8 @@ sudo chmod 700 /srv/keepessence-drill/{data,web,backups}
 sudo cp -a /srv/keepessence/web/. /srv/keepessence-drill/web/
 
 # 2 演练自己的检出目录，停在演练起步的那个提交上（要演练迁布局，就是线上现在跑的那个提交）
-git clone https://github.com/KeepEssenceApp/core.git /srv/keepessence-drill/core
-cd /srv/keepessence-drill/core
+git clone https://github.com/KeepEssenceApp/core.git /srv/keepessence-drill/app
+cd /srv/keepessence-drill/app
 git checkout --detach <起步的提交>
 
 # 3 env 文件：不要拷线上的，从样例重新填
@@ -538,7 +543,7 @@ $C config | grep -E '^name:|published:|source: /'     # 必须是 name: keepesse
 $C ps -a                                              # 必须是空的。列出了线上的容器：项目名没生效，停手
 
 # 4 数据。空库：什么都不用做（见“从空库起步”）。要线上数据的一份拷贝：
-(cd /srv/keepessence/core && $C run --rm --no-deps core node dist/backup.mjs)      # 线上平时的备份命令；单容器的布局上服务名不是 core，是 `app`
+(cd /srv/keepessence/app && $C run --rm --no-deps core node dist/backup.mjs)      # 线上平时的备份命令；单容器的布局上服务名不是 core，是 `app`
 sudo ls /srv/keepessence/backups                                                   # 刚写出的那个目录名
 $C run --rm --no-deps -v /srv/keepessence/backups:/from:ro core \
   node dist/restore.mjs /from/<备份目录名> --to /data                              # 在演练的检出目录里；单容器的布局上同样是 `app`
@@ -555,7 +560,14 @@ docker compose ls                                     # keepessence 和 keepesse
 演练的 `deploy/app.env`：
 
 - **`SIGNING_KEY`、`ADMIN_SECRET` 新生成，不用线上的。** 这样演练签出的上传、下载地址在线上无效，线上的管理密钥也调不了演练的 `/admin/*`。登录用 `POST /admin/login-codes` 取验证码（带演练自己的 `ADMIN_SECRET`）。
-- **往外发的密钥都不填**：`LLM_API_KEY`、`RESEND_API_KEY`、`VAPID_PUBLIC_KEY` 和 `VAPID_PRIVATE_KEY`、`FEEDBACK_GITHUB_TOKEN`。演练实例有自己的定时任务，每分钟照常跑；库是线上的拷贝时，填了哪个密钥，它就会替线上的真实账户调模型、发邮件、发推送。读网页没有密钥可关：拷贝来的库里排着队的链接，演练实例会去读。
+- **往外发的密钥都不填**：`LLM_API_KEY`、`RESEND_API_KEY`、`VAPID_PUBLIC_KEY` 和 `VAPID_PRIVATE_KEY`、`FEEDBACK_GITHUB_TOKEN`。演练实例有自己的定时任务，每分钟照常跑；库是线上的拷贝时，填了哪个密钥，它就会替线上的真实账户调模型、发邮件、发推送。
+- **库是线上的拷贝时，先带 `CRON=0` 起。** 读网页用的服务地址和凭据不在 env 文件里，在库里（`core_state` 表 `fetch.settings` 这一行），跟着拷贝过来了：定时任务开着，演练实例就会拿线上的凭据去读拷贝来的库里排着队的链接。`CRON=0` 把每分钟和每小时的定时任务都关掉，接口照常。要验定时任务（比如认领）时，先把这一行清掉或改成假地址，再去掉 `CRON=0`、`deploy/upgrade.sh` 一次让应用重读：
+
+  ```sh
+  $C exec -T $(deploy/upgrade.sh --live) node -e 'const {DatabaseSync}=require("node:sqlite");const d=new DatabaseSync("/data/core.sqlite");console.log(d.prepare("DELETE FROM core_state WHERE key = ?").run("fetch.settings").changes)'      # 1；单容器的布局上服务名是 app
+  ```
+
+  清掉之后读网页回到没有配置读取服务时的样子（应用自己直接去取页面），所以队列里的链接它仍然会去取，只是不再用线上的凭据；一个请求都不想发出去，就一直留着 `CRON=0`。
 - `APP_ORIGIN=https://<测试主机名>`，`TRUSTED_PROXY=1`，`ALLOW_HTTP=0`（见“测试地址”）。其余照线上的填。
 
 **演练的隧道**（要经 Cloudflare 走一遍时）：在 Cloudflare 里**另建一条隧道**，公开主机名填测试主机名，服务同样是 `http://app:8801`（`app` 在演练自己的网络里解析到演练的代理，两套的网络互不相通）。新隧道的令牌填进演练的 `deploy/cloudflared.env`，然后照“正式切换：打开隧道”往演练的 `COMPOSE_PROFILES` 里加 `tunnel`、`$C up -d`。**绝不能拷线上的 `deploy/cloudflared.env`**：同一个令牌起两个 `cloudflared`，在 Cloudflare 看来是同一条隧道的两个副本，线上主机名的请求会有一部分被送进演练实例。
@@ -569,7 +581,7 @@ docker compose ls                                     # keepessence 和 keepesse
 **演练做完，拆掉：**
 
 ```sh
-cd /srv/keepessence-drill/core
+cd /srv/keepessence-drill/app
 COMPOSE_PROFILES=blue,green,tunnel $C down            # 光 $C down 会留下上次升级停着的那个颜色（Exited）
 docker ps -a --filter label=com.docker.compose.project=keepessence-drill      # 空的
 sudo rm -rf /srv/keepessence-drill                    # 演练的数据、备份、检出目录和三个 env 文件
@@ -599,7 +611,23 @@ sudo rm -rf /srv/keepessence-drill                    # 演练的数据、备份
 | 重叠 25 秒、跨过一分钟的开头（`KE_UPGRADE_DRAIN=25`） | 10414 | 0 | 0 | 204 毫秒 | 是；`cron.minute_claimed` 是这一分钟，认领只占一行 |
 | 退回单容器的布局（上面那几条命令） | 1865 | 0 | 521（连不上的 1.4 秒里） | 1.1 秒 | 是 |
 
-另外核对了：应用的两个容器没有发布任何宿主机端口，宿主机上只有代理的 `127.0.0.1:<端口>`；经代理的响应头和应用自己的一样（没有多出 `Via`）；不带 `x-forwarded-proto: https` 时照旧是 308；`$C run --rm --no-deps core node dist/backup.mjs` 用的是现成的镜像、不重新构建；`$C stop $LIVE` 之后发的请求被按住，`$C start $LIVE` 后 200（等了 6.8 秒）；`$C down` 再 `$C up -d` 回到同一个颜色，数据都在，之后还能接着升级。代理“只有没连上才重试”是单独验的：一个收下请求就断开连接的后端，`GET` 和 `POST` 各只收到一次，调用方得到 502。定时任务认领的测试在 `test-node/cron-claim.test.ts`：同一个库上两个连接、两个真的进程，每一分钟、每一小时恰好跑一遍，认领的行数不随时间增长。
+另外核对了：应用的两个容器没有发布任何宿主机端口，宿主机上只有代理的 `127.0.0.1:<端口>`；经代理的响应头和应用自己的一样（没有多出 `Via`）；不带 `x-forwarded-proto: https` 时照旧是 308；`$C run --rm --no-deps core node dist/backup.mjs` 用的是现成的镜像、不重新构建；`$C stop $LIVE` 之后发的请求被按住，`$C start $LIVE` 后 200（等了 6.8 秒）；`$C down` 再 `$C up -d` 回到同一个颜色，数据都在，之后还能接着升级。代理什么时候把请求发第二遍是单独验的（`r1-report/proxy-resend-check/`）：一个收下请求就断开连接的后端，每种请求之前先发一个正常应答的请求，让代理手上有一条用过的连接。不带请求体的 `GET` 到了两次；不带请求体、带 `Idempotency-Key` 的 `POST` 和 `DELETE` 各到了两次；不带请求体也不带这个头的 `POST`、`PATCH`、`PUT`、`DELETE`，以及带请求体的 `POST`、`PATCH`（带不带这个头）各只到一次；调用方得到的都是 502。定时任务认领的测试在 `test-node/cron-claim.test.ts`：同一个库上两个连接、两个真的进程，每一分钟、每一小时恰好跑一遍，认领的行数不随时间增长。
+
+复核之后改的几处在 `4031d06` 上又走了一遍（`r1-report/review-fixes-walk.sh`；同样 6 个调用方不停地发）。走完的记录是 `review-fixes-walk-steps-0-to-3.txt` 和 `review-fixes-walk-steps-4-to-9.txt`；之前有两遍停在走查自己过严的检查上（`…-run1-stopped-at-step-3.txt`、`…-run2-stopped-at-step-6.txt`），它们走完的前几步也算在下面头四行的次数里：
+
+| 步骤 | 结果 |
+|---|---|
+| 从单容器的布局迁过来，旧应用按原来的 40 秒停（`KE_UPGRADE_LEGACY_STOP=40`），三遍共 12 次 | 10 次连不上的一段 1.2 到 1.4 秒；2 次旧应用停不下来、40 秒时被强杀，连不上 41.3 秒和 41.6 秒（各约 12,190 个请求没得到应答）。没有 5xx |
+| 同上，按现在的 10 秒停，三遍共 18 次 | 15 次 1.2 到 1.4 秒；3 次旧应用停不下来，10 秒时被强杀，连不上 11.2 到 11.4 秒。没有 5xx |
+| 代理后面 `$C stop $LIVE`，复核时的镜像（`ddf2cbc`），三遍共 22 次 | 20 次 0.4 到 0.7 秒退出、退出码 0；2 次 40 秒后被强杀（退出码 137）。三个 502 |
+| 同上，现在的镜像，两遍共 20 次 | 20 次都是 0.4 秒退出、退出码 0。一个 502（见“应用怎么停”） |
+| 重叠切换、`--stop-first` 各一次 | 没有 5xx；重新加载那一瞬间各断了 2 个、3 个请求；201 的条数 = 库里的条数 |
+| `--stop-first`，新镜像一启动就退出（容器反复重启），不设 `KE_UPGRADE_WAIT` | 5 秒后原来的镜像在新颜色上应答，退出码 1，`KE_TAG` 没变。797 个请求，没有 5xx，没有没应答的，最慢的一个 16.3 秒（脚本 5 秒就换回去了，这个请求为什么又多等了 11 秒没有查清；改之前同一情形下 `KE_UPGRADE_WAIT=12` 时是 20.3 秒） |
+| `--stop-first`，新镜像起来了但一直不应答，不设 `KE_UPGRADE_WAIT` | 代理开始按住请求 62 秒后原来的镜像应答，退出码 1。798 个请求，没有 5xx，最慢的一个 64.8 秒 |
+| 重叠切换，同样两个起不来的镜像 | 反复重启的 3.6 秒后放弃，不应答的等满 `KE_UPGRADE_WAIT=15` 后放弃；旧的一直在服务，7878 个请求全部应答，最慢 0.25 秒 |
+| 升级被打断（结束脚本所在的整个进程组，相当于 Ctrl-C），再跑同一条命令 | 重叠切换在“代理切过去”那一步被打断、`--stop-first` 在旧的停下之后被打断：带同一个标签重跑都把升级做完，没有 5xx，201 的条数 = 库里的条数。打断后不带参数重跑：回到 `deploy/.env` 里的旧标签 |
+
+停止流程的测试在 `test-node/stop.test.ts`：6 个调用方在各自的连接上不停地发，同时发 SIGTERM，进程 3 秒内自己退出、退出码 0、答了 201 的条数等于库里的条数（三遍）；一个发了一半就不动的请求在 `STOP_REQUESTS_MS` 到点时被断开，退出码仍是 0；信号到的时候还在收的请求照常答完，响应带 `Connection: close`。这几条在改之前的代码上全部失败。
 
 没有核对过的：
 

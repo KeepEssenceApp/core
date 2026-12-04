@@ -4,13 +4,19 @@
 # application services, `core-blue` and `core-green`, and this proxy sends everything to the one named in the file
 # `upstream` beside this one. deploy/upgrade.sh rewrites that file and reloads the proxy.
 #
-#   - A reload is graceful: a request that is being answered stays with the application it went to and is answered
-#     by it; only requests that arrive afterwards go to the new one.
+#   - At a reload a request that is being answered stays with the application it went to and is answered by it;
+#     only requests that arrive afterwards go to the new one. A reload also closes the idle connections callers
+#     have to this proxy: a request sent down one at that very moment is cut off (the caller sees a closed
+#     connection, not a 5xx; the application never saw it). About one request per reload under a steady load.
 #   - When the application cannot be connected to (not started yet, being replaced), the request is held and the
 #     connection tried again every 250 ms, for up to 90 s, instead of being answered 502. 90 s because Cloudflare
 #     gives up on its side at 100 s.
-#   - Only a connection that could not be made is tried again. Once the application has the request it is never
-#     sent a second time, whatever happens to the connection: `lb_retry_match` below matches no request.
+#   - Caddy itself tries again only a connection that could not be made: `lb_retry_match` below matches no
+#     request. Underneath it, Go's HTTP transport sends a request a second time when it went down a connection
+#     that had been used before and the application closed it without a byte of response, and only if the request
+#     has no body and is a GET, HEAD or OPTIONS, or has no body and carries Idempotency-Key. Caddy has no switch
+#     for that. A request with a body, and a POST, PATCH, PUT or DELETE without a body and without that header,
+#     reaches the application once. Both kinds that can arrive twice are safe to repeat here.
 #   - Nothing is cached, rewritten or compressed, and there is no limit on a body or on how long a response takes.
 {
 	auto_https off
