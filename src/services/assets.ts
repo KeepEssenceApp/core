@@ -106,17 +106,35 @@ export function refStatement(env: Env, userId: string, assetId: string, delta: 1
   return env.DB.prepare("UPDATE assets SET refs = MAX(0, refs + ?) WHERE id = ? AND user_id = ?").bind(delta, assetId, userId);
 }
 
-/** Removes a stored asset that nothing refers to any more: the object, the row, and its bytes from the quota. */
+/**
+ * Removes an asset that nothing refers to any more: its row and its bytes from the quota, then the object.
+ *
+ * The row goes first, in one batch that looks at `refs` again as it writes; the object goes only when that batch
+ * removed the row. So a reference that arrives after the read below keeps both the row and the object, and of two
+ * removals of one asset only the one that removed the row takes its bytes off the quota. The other order (object
+ * first) cannot be made safe here: the object is not in the database, and D1 has no transaction that stays open
+ * across a call to the file store. Stopped between the two steps, this order leaves an object no row names, which
+ * costs disk and is written over by the next upload of the same bytes; the other order left a row whose file was gone.
+ */
 export async function deleteIfUnreferenced(env: Env, userId: string, assetId: string): Promise<void> {
   const asset = await env.DB.prepare("SELECT * FROM assets WHERE id = ? AND user_id = ?").bind(assetId, userId).first<AssetRow>();
   if (!asset || asset.refs > 0) return;
-  await env.FILES.delete(asset.r2_key);
-  await env.DB.batch([
-    env.DB.prepare("DELETE FROM assets WHERE id = ? AND user_id = ? AND refs = 0").bind(asset.id, userId),
-    ...(asset.status === "stored"
-      ? [env.DB.prepare("UPDATE users SET storage_bytes = MAX(0, storage_bytes - ?) WHERE id = ?").bind(asset.bytes, userId)]
-      : []),
+  // Both statements see the row as it is now, not as it was read: the bytes are those of a stored row that is still
+  // unreferenced, and nothing when there is no such row (the DELETE then removes nothing either, or a row that
+  // never counted).
+  const [, removed] = await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE users SET storage_bytes = MAX(0, storage_bytes - COALESCE(
+         (SELECT bytes FROM assets WHERE id = ? AND user_id = ? AND refs = 0 AND status = 'stored'), 0)) WHERE id = ?`,
+    ).bind(assetId, userId, userId),
+    env.DB.prepare("DELETE FROM assets WHERE id = ? AND user_id = ? AND refs = 0").bind(assetId, userId),
   ]);
+  if (!removed.meta.changes) return;
+  // The key is made of the user and the SHA-256, so the same bytes asked for again since the row went have a new
+  // row and the same object: it is that row's now.
+  const successor = await env.DB.prepare("SELECT id FROM assets WHERE user_id = ? AND sha256 = ?").bind(userId, asset.sha256).first();
+  if (successor) return;
+  await env.FILES.delete(asset.r2_key);
 }
 
 /** Cron: uploads never finished within an hour, and stored files nothing referred to for a day. */
