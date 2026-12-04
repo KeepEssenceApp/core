@@ -117,10 +117,13 @@ curl "http://localhost:8801/cdn-cgi/handler/scheduled?cron=0+*+*+*+*"     # 每�
 
 ```sh
 npm test            # 自动测试：在本地的 Workers 运行时里跑真实的 D1 和 R2
+npm run test:node   # 同一批测试，在 Node 上用本地的 SQLite 文件跑
 npm run typecheck   # 类型检查
 ```
 
 测试不联网，也不会调用真的模型：模型、网页、推送服务、发信服务都换成了测试里的假的。测试不读 `.dev.vars`。
+
+`npm run test:node` 跑 `test/` 里的 694 条：693 条通过，1 条不适用并跳过（`K9 claims: status reads only live claims for the requested user`）。它断言 `meta.rows_read`，这是 D1 才报的读取行数，SQLite 的驱动不提供，适配层也不凑一个数。它守的性质（查状态的那条语句只读该用户仍然有效的认领，不随全表变大）在 Node 上由 `test-node/d1-adapter.test.ts` 里的等价测试用查询计划来验。跳过的名单和原因写在 `vitest.node.config.ts`。
 
 ## 部署
 

@@ -97,14 +97,39 @@ describe("migrations", () => {
     expect((await db.prepare("SELECT name FROM d1_migrations ORDER BY id").all<{ name: string }>()).results.map((r) => r.name)).toEqual(all.map((m) => m.name));
   });
 
-  // test/claims.test.ts asserts `meta.rows_read` for this query, a number D1 reports and this driver does not.
-  // What that number stands for is checked here instead: the status read goes through the index, not the table.
-  it("the claims read of GET /v1/status uses an index", async () => {
+  // test/claims.test.ts (K9, "status reads only live claims for the requested user") asserts `meta.rows_read`, a
+  // number D1 reports and this driver does not, so that one test is skipped on Node (vitest.node.config.ts).
+  // The property it guards is checked here on SQLite's own terms, over the same rows: the read is a seek into the
+  // partial index of live claims, bounded by the user and the expiry, and never touches the table. Such a seek visits
+  // only the index entries of that user that have not expired, however many other rows the table holds.
+  it("the claims read of GET /v1/status seeks the user's live claims in the index and never scans", async () => {
     const db = new NodeD1Database(":memory:");
     applyMigrations(db, readMigrations("migrations"));
-    const plan = await db.prepare("EXPLAIN QUERY PLAN SELECT DISTINCT assistant_id FROM claims WHERE user_id = ? AND status = 'active' AND expires_at > ?").bind("reader", 0).all<{ detail: string }>();
-    const detail = plan.results.map((r) => r.detail).join("; ");
-    expect(detail).toMatch(/USING (COVERING )?INDEX/);
-    expect(detail).not.toMatch(/\bSCAN claims\b(?! USING)/);
+    const T0 = 1_800_000_000;
+    await db.batch([
+      db.prepare(`
+        WITH RECURSIVE history(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM history WHERE n < 512)
+        INSERT INTO claims (id, user_id, assistant_id, kind, refs, expires_at, status, created_at)
+        SELECT 'old-' || n, 'reader', 'stale', 'analysis', '[]', ?1 - 1, 'active', ?1 - 2 FROM history
+        UNION ALL SELECT 'other-' || n, 'other', 'unrelated', 'analysis', '[]', ?1 + 1, 'active', ?1 FROM history
+      `).bind(T0),
+      db.prepare(`
+        INSERT INTO claims (id, user_id, assistant_id, kind, refs, expires_at, status, created_at) VALUES
+          ('boundary', 'reader', 'at-expiry', 'analysis', '[]', ?1, 'active', ?1 - 1),
+          ('released', 'reader', 'released', 'analysis', '[]', ?1 + 1, 'released', ?1),
+          ('live-1', 'reader', 'busy', 'analysis', '[]', ?1 + 1, 'active', ?1),
+          ('live-2', 'reader', 'busy', 'analysis', '[]', ?1 + 2, 'active', ?1)
+      `).bind(T0),
+      db.prepare("ANALYZE"),
+    ]);
+    const sql = "SELECT DISTINCT assistant_id FROM claims WHERE user_id = ? AND status = 'active' AND expires_at > ?";
+    expect((await db.prepare(sql).bind("reader", T0).all()).results).toEqual([{ assistant_id: "busy" }]);
+    expect((await db.prepare(sql).bind("reader", T0 + 2).all()).results).toEqual([]);
+
+    const plan = await db.prepare(`EXPLAIN QUERY PLAN ${sql}`).bind("reader", T0).all<{ detail: string }>();
+    const steps = plan.results.map((r) => r.detail);
+    const reads = steps.filter((d) => /\bclaims\b/.test(d));
+    expect(reads).toEqual(["SEARCH claims USING COVERING INDEX claims_live_user_expiry_assistant (user_id=? AND expires_at>?)"]);
+    expect(steps.filter((d) => /^SCAN\b/.test(d))).toEqual([]);
   });
 });
