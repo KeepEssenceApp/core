@@ -144,6 +144,10 @@ export class NodeD1Database {
   #open(): DatabaseSync {
     const db = new DatabaseSync(this.#path, { enableForeignKeyConstraints: true, enableDoubleQuotedStringLiterals: true });
     if (this.#path !== ":memory:") {
+      // First, before anything that takes a lock: without it `journal_mode` below does not wait, and a process that
+      // opens the file while another one is opening or closing it (two servers side by side in an upgrade) fails
+      // with "database is locked" (test-node/durability.test.ts).
+      db.exec("PRAGMA busy_timeout = 5000");
       db.exec("PRAGMA journal_mode = WAL");
       // FULL: the log is synced to the disk at every commit, so a commit that was answered is still there after a
       // power cut or a crash of the machine. With NORMAL the log is synced only at a checkpoint: safe when the
@@ -152,7 +156,6 @@ export class NodeD1Database {
       // writes says it for itself (the driver's own default is FULL as well, which is what the tools that open the
       // file directly, like settleDatabase below, write with).
       db.exec("PRAGMA synchronous = FULL");
-      db.exec("PRAGMA busy_timeout = 5000");
     }
     this.#cache.clear();
     this.#counters = db.prepare("SELECT total_changes() AS total, last_insert_rowid() AS rowid");

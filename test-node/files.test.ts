@@ -183,7 +183,9 @@ describe("local file driver: write and read", () => {
     expect(await keys()).toEqual(["u/usr_A/k200"]);
     expect(text(await (await files.get("u/usr_A/k200"))!.arrayBuffer())).toBe("v200");
     expect(tree(root)).toEqual([".tmp/", "u/", "u/usr_A/", "u/usr_A/k200"]);
-  });
+    // 200 writes, each synced to the disk (the file and its directories): 16 s where a sync takes 12 ms, and more
+    // when the disk is busy with something else. Nothing in memory.
+  }, 60_000);
 });
 
 // A known difference from R2, kept: the file is opened at the first read, not by get(), so that an object nobody

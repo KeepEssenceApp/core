@@ -2,7 +2,7 @@
 // while two server processes have the same file open (an upgrade's overlap), so that a commit that was answered
 // survives a power cut (src/node/d1.ts). And the measurement of what that costs (src/node/tools/bench-commit.ts).
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { build } from "esbuild";
@@ -61,6 +61,79 @@ describe("a connection to a database file", () => {
       b.close();
     }
   });
+});
+
+describe("opening the file while another process has it", () => {
+  // The other process: one connection that commits without a pause ("writes"), or one that commits, closes and opens
+  // again without a pause ("reopens": the last connection to close folds the log in under an exclusive lock, which
+  // is what a server that stops does while the next one starts). It turns `synchronous` off for itself: what is
+  // tested is the lock, and the more often it is taken the better.
+  let dist: string;
+  let other: ChildProcess | undefined;
+  beforeAll(async () => {
+    dist = mkdtempSync(join(import.meta.dirname, "..", "node_modules", ".ke-test-open-"));
+    await build({
+      stdin: {
+        resolveDir: join(import.meta.dirname, "..", "src", "node"),
+        loader: "ts",
+        contents: `
+          import { NodeD1Database } from "./d1";
+          const [file, mode] = [process.argv[2]!, process.argv[3]!];
+          const open = () => { const db = new NodeD1Database(file); db.execute("PRAGMA synchronous = OFF", []); return db; };
+          let db = open();
+          db.script("CREATE TABLE IF NOT EXISTS written (pid INTEGER)");
+          console.log("ready");
+          for (;;) {
+            db.execute("INSERT INTO written (pid) VALUES (?)", [process.pid]);
+            if (mode === "reopens") { db.close(); db = open(); }
+          }
+        `,
+      },
+      outfile: join(dist, "other.mjs"), bundle: true, platform: "node", format: "esm", packages: "external", logLevel: "silent",
+    });
+  });
+  afterAll(() => rmSync(dist, { recursive: true, force: true }));
+  afterEach(async () => {
+    if (!other) return;
+    const gone = new Promise((done) => other!.on("close", done));
+    other.kill("SIGKILL");
+    await gone;
+    other = undefined;
+  });
+
+  for (const mode of ["writes", "reopens"]) {
+    it(`succeeds every time while the other ${mode} without a pause`, async () => {
+      const file = join(top, "core.sqlite");
+      other = spawn(process.execPath, [join(dist, "other.mjs"), file, mode], { stdio: ["ignore", "pipe", "inherit"] });
+      await new Promise<void>((ready, failed) => {
+        other!.stdout!.once("data", () => ready());
+        other!.on("close", () => failed(new Error("the other process ended before it wrote")));
+      });
+      const count = (db: NodeD1Database) => db.execute<{ n: number }>("SELECT count(*) AS n FROM written", []).results[0]!.n;
+      const failures: string[] = [];
+      let opened = 0;
+      let first = -1;
+      let last = -1;
+      const until = Date.now() + 1500;
+      while (Date.now() < until) {
+        try {
+          const db = new NodeD1Database(file);
+          try {
+            last = count(db);
+            if (first < 0) first = last;
+            opened++;
+          } finally {
+            db.close();
+          }
+        } catch (e) {
+          failures.push((e as Error).message);
+        }
+      }
+      expect([...new Set(failures)]).toEqual([]);
+      expect(opened).toBeGreaterThan(100);
+      expect(last).toBeGreaterThan(first); // the other one was writing all the while
+    });
+  }
 });
 
 describe("the server", () => {
@@ -170,5 +243,27 @@ describe("bench-commit", () => {
     expect(lines.some((l) => l.startsWith("fsync of 4 KB alone"))).toBe(true);
     expect(existsSync(join(top, "bench"))).toBe(true);
     expect(readdirSync(join(top, "bench"))).toEqual([]);
+    expect(lines.some((l) => l.startsWith("found "))).toBe(false);
+  });
+
+  it("says so when a run that was killed left its directory behind, and leaves it there", () => {
+    const left = join(top, "bench", "bench-commit-KiLLed");
+    mkdirSync(left, { recursive: true });
+    writeFileSync(join(left, "full.sqlite"), "what the killed run had written");
+    writeFileSync(join(top, "bench", "bench-commit.txt"), "not one of its directories");
+    const lines: string[] = [];
+    const before = process.env.MIGRATIONS_DIR;
+    process.env.MIGRATIONS_DIR = MIGRATIONS;
+    try {
+      expect(main(["--dir", join(top, "bench"), "--n", "5", "--sync", "full"], (line) => lines.push(line))).toBe(0);
+    } finally {
+      if (before === undefined) delete process.env.MIGRATIONS_DIR;
+      else process.env.MIGRATIONS_DIR = before;
+    }
+    expect(lines.filter((l) => l.startsWith("found "))).toEqual([
+      `found ${left}: left by an earlier run that was killed, or by one still running. Not removed; remove it by hand`,
+    ]);
+    expect(readdirSync(join(top, "bench")).sort()).toEqual(["bench-commit-KiLLed", "bench-commit.txt"]);
+    expect(readFileSync(join(left, "full.sqlite"), "utf8")).toBe("what the killed run had written");
   });
 });

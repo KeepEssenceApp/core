@@ -12,9 +12,13 @@
 // volume). A temporary directory in memory (tmpfs) syncs in no time and says nothing. The directory made is removed
 // at the end; nothing else is touched. Not part of the server: nothing starts it.
 //
+// A run that is killed (SIGKILL, the container removed, the power) cannot remove its directory: `bench-commit-…`
+// stays under --dir. The next run prints a line for each one it finds there and leaves it alone (it may belong to a
+// run that is still going); removing it is done by hand.
+//
 // A whole save request is more than this one commit: the rate limit and the claim of the idempotency key are
 // commits of their own before it (src/services/guard.ts). The claim is made here too, untimed.
-import { closeSync, fsyncSync, mkdirSync, mkdtempSync, openSync, rmSync, writeSync } from "node:fs";
+import { closeSync, fsyncSync, mkdirSync, mkdtempSync, openSync, readdirSync, rmSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { NodeD1Database } from "../d1";
@@ -119,6 +123,9 @@ export function main(argv: string[], print: (line: string) => void = console.log
   }
   dir = resolve(dir);
   mkdirSync(dir, { recursive: true });
+  for (const name of readdirSync(dir).filter((n) => n.startsWith("bench-commit-")).sort()) {
+    print(`found ${join(dir, name)}: left by an earlier run that was killed, or by one still running. Not removed; remove it by hand`);
+  }
   const work = mkdtempSync(join(dir, "bench-commit-"));
   const fmt = (ms: number) => ms.toFixed(3).padStart(9);
   const row = (name: string, t: Timing) => `${name.padEnd(28)}${fmt(t.p50)}${fmt(t.p95)}${fmt(t.p99)}${fmt(t.max)}${fmt(t.mean)}`;

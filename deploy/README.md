@@ -255,7 +255,7 @@ sudo ls -la /srv/keepessence/data                            # 目录 drwx------
 
 **V2 启动时对这个库做什么**（`src/node/server.ts`、`data-dir.ts`、`d1.ts`、`migrate.ts`、`files.ts`）：
 
-1. 把数据目录收成 0700、库文件（连同已有的 `-wal`、`-shm`）收成 0600，然后打开库，设 `journal_mode = WAL`、`synchronous = FULL`、`busy_timeout = 5000`，并把读回来的值打在日志里（`database /data/core.sqlite: journal_mode wal, synchronous 2`，2 就是 `FULL`）。`FULL` 是每次提交都把日志落盘：答复过的提交，断电或系统崩溃之后还在（`NORMAL` 只保证进程被杀时不丢，断电时最近几次提交可能回滚）。这个设置是每个连接自己的，不记在库文件里：升级时并排的两个进程各设各的；跑着旧镜像（`NORMAL`）的那个进程在并排的几秒里的提交，由新进程的下一次提交或下一次检查点一起落盘。导入做出来的库不是 WAL 模式，第一次启动改成 WAL，旁边出现 `core.sqlite-wal` 和 `core.sqlite-shm`，所以数据目录对 `KE_UID` 必须可写。
+1. 把数据目录收成 0700、库文件（连同已有的 `-wal`、`-shm`）收成 0600，然后打开库，依次设 `busy_timeout = 5000`、`journal_mode = WAL`、`synchronous = FULL`（等锁的 5 秒排在第一句：另一个进程正在开库或关库的那一刻，后面两句也等，不直接报 `database is locked`），并把读回来的值打在日志里（`database /data/core.sqlite: journal_mode wal, synchronous 2`，2 就是 `FULL`）。`FULL` 是每次提交都把日志落盘：答复过的提交，断电或系统崩溃之后还在（`NORMAL` 只保证进程被杀时不丢，断电时最近几次提交可能回滚）。这个设置是每个连接自己的，不记在库文件里：升级时并排的两个进程各设各的；跑着旧镜像（`NORMAL`）的那个进程在并排的几秒里的提交，由新进程的下一次提交或下一次检查点一起落盘。导入做出来的库不是 WAL 模式，第一次启动改成 WAL，旁边出现 `core.sqlite-wal` 和 `core.sqlite-shm`，所以数据目录对 `KE_UID` 必须可写。
 2. 迁移：`d1_migrations` 表没有就建；读出里面记的文件名；镜像的 `/app/migrations` 里没记过的文件按名字顺序逐个执行并记进去（按“哪些没跑过”判断，不按最大编号）。有执行的，日志里有 `migrations applied: …` 一行；一个都不用跑就没有这一行。**库里必须有 `d1_migrations`**：没有的话 V2 把它当空库从 `0001_init.sql` 跑起，撞上已有的表（`table users already exists`），启动失败。
 3. 不做的事：不做完整性检查；不重建 `notes_fts`；不动 `_cf_METADATA` 这类 D1 自己的表。
 4. 打开文件目录 `/data/files`：没有就建（0700），连同 `.tmp`；目录不属于 `KE_UID` 就启动失败。
@@ -497,6 +497,8 @@ synchronous = NORMAL (1)        0.119    0.174   26.861   30.865    0.580
 - 在演练实例里跑（“在同一台机器上另起一套演练实例”）：和线上同一块盘，又不和线上的服务抢写。服务器上 1000 次是一两秒的事。
 - 上面的数字是开发机的（btrfs，落盘一次约 12 毫秒），只说明输出的样子。一次完整的存入请求不止这一次提交：限流计数、占住幂等键各是之前的一次提交（`src/services/guard.ts`），`FULL` 下每次提交落一次盘。
 - 它不在启动路径上：镜像的 `CMD` 和 `upgrade.sh` 都不调它。
+- **被强杀之后要手动删。** 正常结束（包括出错退出）会删掉自己的目录；被 `kill -9`、容器被删、断电时删不了，`bench-commit-…` 留在数据目录里。下一次跑时每个留下的目录打印一行 `found /data/bench-commit-…: left by an earlier run that was killed, or by one still running. Not removed; remove it by hand`，不自动删（它分不清是留下的还是另一次正在跑的）。确认没有别的量测在跑，手动删：`$C run --rm --no-deps core sh -c 'rm -rf /data/bench-commit-*'`。
+- **`FULL` 之下写入的上限和两个进程并排时的等锁**（复核 `b4f3d5c` 时量的，不是这个脚本的输出）：一个库同一时刻只有一个提交在写，`FULL` 下每次提交落一次盘，所以写入上限大约是“1 除以落盘一次的时间”：开发机（落盘一次约 12 毫秒）约 80 次提交每秒，服务器按 0.5 毫秒算约 2,000 次。升级时两个进程并排、两边都不停地写（`FULL` 对 `FULL`）时，一边会等满 5 秒的 `busy_timeout`，出 1 到 2 次 `SQLITE_BUSY`；每边约 30 次提交每秒时最长等 115 毫秒，0 次。线上的写入量远低于这个。
 
 ### 在镜像的构建段里跑测试（arm64 上的 `npm run test:node`）
 
