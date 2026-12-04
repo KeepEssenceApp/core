@@ -62,6 +62,9 @@ closeToOthers(dataDir, database);
 const db = new NodeD1Database(database);
 const applied = applyMigrations(db, readMigrations(resolve(process.env.MIGRATIONS_DIR || "migrations")));
 if (applied.length > 0) console.log(`migrations applied: ${applied.join(", ")}`);
+// Read back from the connection the requests are served on, not repeated from the code that set it.
+const durability = db.durability();
+console.log(`database ${database}: journal_mode ${durability.journalMode}, synchronous ${durability.synchronous}`);
 
 const env: Env = { DB: db as unknown as D1Database, FILES: openFiles(process.env.FILES_DIR || join(dataDir, "files")) };
 if (process.env.WEB_DIR) env.WEB = openWeb(resolve(process.env.WEB_DIR));
