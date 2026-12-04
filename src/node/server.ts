@@ -17,12 +17,16 @@
 //                   Then the caller's address is that header, and the peer of the connection when it is missing.
 //                   Otherwise it is always the peer: a client could name any address and slip past the rate limits.
 //                   See request.ts.
+//   STOP_REQUESTS_MS  default 10000: how long, after SIGTERM or SIGINT, the requests being answered have to finish.
+//                   Those left then are cut off, and the process exits. See `stop` at the end of this file.
 import "./globals";
+import type { Server, ServerResponse } from "node:http";
 import { join, resolve } from "node:path";
 import { serve, type HttpBindings } from "@hono/node-server";
 import { runHourly, runMinute } from "../cron";
 import type { Env } from "../env";
 import { handle } from "../index";
+import { tickWork } from "./cron-claim";
 import { NodeD1Database } from "./d1";
 import { closeToOthers, unfinishedRestore } from "./data-dir";
 import { openFiles } from "./files";
@@ -78,23 +82,39 @@ const ctx = { waitUntil: keep, passThroughOnException() {}, props: {} } as unkno
 
 const trustedProxy = process.env.TRUSTED_PROXY === "1";
 
+// The responses being written, from the request's arrival until the response is finished or its connection gone.
+const answering = new Set<ServerResponse>();
+let stopping = false;
+/** The connection of this response is closed after it, and the peer told so: nothing more arrives on it. */
+function lastOnItsConnection(response: ServerResponse): void {
+  if (!response.headersSent) response.setHeader("Connection", "close");
+}
+
 const server = serve(
   {
-    fetch: (request, bindings) =>
-      handle(incoming(request, { peer: (bindings as HttpBindings).incoming?.socket?.remoteAddress, trustedProxy }), env, ctx),
+    fetch: (request, bindings) => {
+      const { incoming: message, outgoing } = bindings as Partial<HttpBindings>;
+      if (outgoing) {
+        answering.add(outgoing);
+        outgoing.once("close", () => answering.delete(outgoing));
+        // A request that came in on an open connection after the stop began is answered, and is the last one there.
+        if (stopping) lastOnItsConnection(outgoing);
+      }
+      return handle(incoming(request, { peer: message?.socket?.remoteAddress, trustedProxy }), env, ctx);
+    },
     port: Number(process.env.PORT || 8801),
     hostname: process.env.HOST || "127.0.0.1",
     overrideGlobalObjects: false,
   },
   (info) => console.log(`keepessence core listening on http://${info.address}:${info.port} (data in ${dataDir})`),
-);
+) as Server;
 
 // Workers' cron triggers: "* * * * *" and "0 * * * *". One timer, set to the start of each minute.
+// Another server process on the same database (the other one of an upgrade) has the same timer: each claims the
+// minute, and the hour, before running its work, and only the one that got the claim runs it (cron-claim.ts).
 let timer: NodeJS.Timeout | undefined;
 function tick(): void {
-  const at = new Date();
-  keep(runMinute(env));
-  if (at.getUTCMinutes() === 0) keep(runHourly(env));
+  for (const started of tickWork(env.DB, Date.now(), { minute: () => runMinute(env), hourly: () => runHourly(env) })) keep(started);
   schedule();
 }
 function schedule(): void {
@@ -102,13 +122,32 @@ function schedule(): void {
 }
 if (process.env.CRON !== "0") schedule();
 
-let stopping = false;
+// SIGTERM (`docker stop`, an upgrade) and SIGINT. In order:
+//   1. No new connection is accepted, and the connections nobody is using are closed.
+//   2. A request that is being answered is answered. Its response says `Connection: close` and the connection is
+//      closed after it. Without that, a caller that keeps its connection and goes on sending on it (a reverse
+//      proxy, the tunnel) is never idle, and the process would wait for it until it is killed.
+//   3. A connection that became idle in between (its response had begun before the stop) is closed within 100 ms.
+//   4. After STOP_REQUESTS_MS (default 10 s) the requests still being answered are cut off.
+//   5. The background work is waited for (model calls, the scheduled work that had started), the database is
+//      closed, exit status 0. Whoever stops the process decides how long that may take (compose: stop_grace_period).
+const asked = Number(process.env.STOP_REQUESTS_MS || NaN);
+const stopRequestsMs = Number.isFinite(asked) && asked >= 0 ? asked : 10_000;
 async function stop(signal: string): Promise<void> {
   if (stopping) return;
   stopping = true;
   console.log(`${signal}: stopping`);
   clearTimeout(timer);
-  await new Promise<void>((done) => server.close(() => done()));
+  const closed = new Promise<void>((done) => server.close(() => done()));
+  for (const response of answering) lastOnItsConnection(response);
+  const idle = setInterval(() => server.closeIdleConnections(), 100);
+  const cut = setTimeout(() => {
+    console.log(`${answering.size} request(s) still being answered after ${stopRequestsMs} ms: their connections are closed`);
+    server.closeAllConnections();
+  }, stopRequestsMs);
+  await closed;
+  clearInterval(idle);
+  clearTimeout(cut);
   await Promise.allSettled([...background]);
   db.close();
   process.exit(0);
