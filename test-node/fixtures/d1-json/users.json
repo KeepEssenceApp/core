@@ -1,0 +1,50 @@
+[
+  {
+    "results": [
+      {
+        "id": "usr_zlw2pofvq8PMGPPI",
+        "email": "ann@example.com",
+        "timezone": "Australia/Sydney",
+        "lang": "en",
+        "storage_bytes": 190017,
+        "notify": 1,
+        "rules": "",
+        "preference": null,
+        "expiry_options": "[7,30,90,365]",
+        "role_analysis": "ast_l2DiRy6V-8hEbRx9",
+        "role_digest": "ast_l2DiRy6V-8hEbRx9",
+        "role_deep_read": null,
+        "role_deep_dive": null,
+        "calendar_enabled": 0,
+        "calendar_secret": null,
+        "created_at": 1796356584911,
+        "suspended_at": null,
+        "always_my_language": 0
+      },
+      {
+        "id": "usr_rLKrbb_qoGw7Wcsy",
+        "email": "bob@example.com",
+        "timezone": "Australia/Sydney",
+        "lang": "en",
+        "storage_bytes": 908,
+        "notify": 1,
+        "rules": "",
+        "preference": null,
+        "expiry_options": "[7,30,90,365]",
+        "role_analysis": "ast_qo7QmF6nR7jyDZMg",
+        "role_digest": "ast_qo7QmF6nR7jyDZMg",
+        "role_deep_read": null,
+        "role_deep_dive": null,
+        "calendar_enabled": 0,
+        "calendar_secret": null,
+        "created_at": 1796356584949,
+        "suspended_at": null,
+        "always_my_language": 0
+      }
+    ],
+    "success": true,
+    "meta": {
+      "duration": 0
+    }
+  }
+]

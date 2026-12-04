@@ -1,0 +1,62 @@
+[
+  {
+    "results": [
+      {
+        "id": "ast_6vxdZ6Sckbnt-AGJ",
+        "user_id": "usr_zlw2pofvq8PMGPPI",
+        "name": "Dispatch assistant",
+        "kind": "scheduled",
+        "steps": "[\"triage\"]",
+        "built_in": "dispatch",
+        "client_id": null,
+        "runs_at": null,
+        "connected_at": 1796356584911,
+        "last_seen_at": null,
+        "revoked_at": null
+      },
+      {
+        "id": "ast_l2DiRy6V-8hEbRx9",
+        "user_id": "usr_zlw2pofvq8PMGPPI",
+        "name": "Built-in assistant",
+        "kind": "scheduled",
+        "steps": "[\"analysis\",\"digest\"]",
+        "built_in": "worker",
+        "client_id": null,
+        "runs_at": null,
+        "connected_at": 1796356584911,
+        "last_seen_at": null,
+        "revoked_at": null
+      },
+      {
+        "id": "ast_sbSv-ndw_9B2iy1n",
+        "user_id": "usr_rLKrbb_qoGw7Wcsy",
+        "name": "Dispatch assistant",
+        "kind": "scheduled",
+        "steps": "[\"triage\"]",
+        "built_in": "dispatch",
+        "client_id": null,
+        "runs_at": null,
+        "connected_at": 1796356584949,
+        "last_seen_at": null,
+        "revoked_at": null
+      },
+      {
+        "id": "ast_qo7QmF6nR7jyDZMg",
+        "user_id": "usr_rLKrbb_qoGw7Wcsy",
+        "name": "Built-in assistant",
+        "kind": "scheduled",
+        "steps": "[\"analysis\",\"digest\"]",
+        "built_in": "worker",
+        "client_id": null,
+        "runs_at": null,
+        "connected_at": 1796356584949,
+        "last_seen_at": null,
+        "revoked_at": null
+      }
+    ],
+    "success": true,
+    "meta": {
+      "duration": 0
+    }
+  }
+]

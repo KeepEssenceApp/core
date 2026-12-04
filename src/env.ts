@@ -1,8 +1,9 @@
+import type { FileStore } from "./files";
 import { CONTRACT } from "./generated/contract";
 
 export interface Env {
   DB: D1Database;
-  FILES: R2Bucket;
+  FILES: FileStore;
   WEB?: Fetcher;
 
   APP_ORIGIN?: string;
@@ -48,7 +49,7 @@ export interface Env {
   /** A token that may create issues in FEEDBACK_GITHUB_REPO, and nothing more. */
   FEEDBACK_GITHUB_TOKEN?: string;
   EMAIL_FROM?: string;
-  /** Optional: the platform's own mail sending (a `send_email` binding). Used before RESEND_API_KEY. */
+  /** Optional: the platform's own mail sending (a `send_email` binding). Used only when RESEND_API_KEY is not set. */
   EMAIL?: { send(message: { to: string; from: string; subject: string; text: string; html?: string }): Promise<unknown> };
 
   /** Tests only: replaces every outbound request (pages, model, push, mail, client metadata). */

@@ -1,0 +1,52 @@
+[
+  {
+    "results": [
+      {
+        "item_id": "itm_qCF61Wdey1JJGc_D",
+        "user_id": "usr_zlw2pofvq8PMGPPI",
+        "kind": "source",
+        "value": "web",
+        "set_by": "core"
+      },
+      {
+        "item_id": "itm_PFqGwXwXp5mz2OZG",
+        "user_id": "usr_zlw2pofvq8PMGPPI",
+        "kind": "source",
+        "value": "web",
+        "set_by": "core"
+      },
+      {
+        "item_id": "itm_40_j2ES3jq3LGPHb",
+        "user_id": "usr_zlw2pofvq8PMGPPI",
+        "kind": "source",
+        "value": "web",
+        "set_by": "core"
+      },
+      {
+        "item_id": "itm_Rk17qbtXIgwrsmho",
+        "user_id": "usr_zlw2pofvq8PMGPPI",
+        "kind": "source",
+        "value": "web",
+        "set_by": "core"
+      },
+      {
+        "item_id": "itm_4AhrtrARCMt90KxO",
+        "user_id": "usr_rLKrbb_qoGw7Wcsy",
+        "kind": "source",
+        "value": "web",
+        "set_by": "core"
+      },
+      {
+        "item_id": "itm_p7HHI4ManUaY_KsI",
+        "user_id": "usr_rLKrbb_qoGw7Wcsy",
+        "kind": "source",
+        "value": "web",
+        "set_by": "core"
+      }
+    ],
+    "success": true,
+    "meta": {
+      "duration": 0
+    }
+  }
+]

@@ -1,0 +1,193 @@
+// Stopping the server (SIGTERM) while requests keep coming in on connections that stay open: it exits by itself,
+// soon, with status 0, and what it answered 201 is in the database (the end of src/node/server.ts).
+import { spawn, type ChildProcess } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { connect } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { build } from "esbuild";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { NodeD1Database } from "../src/node/d1";
+
+const ADMIN = "stop-test-admin-secret";
+const json = { "content-type": "application/json" };
+
+let dist: string;
+let top: string;
+let child: ChildProcess | undefined;
+beforeAll(async () => {
+  // Bundled as `npm run build:node` bundles it. Under node_modules, so that the packages it loads are found.
+  dist = mkdtempSync(join(import.meta.dirname, "..", "node_modules", ".ke-test-stop-"));
+  await build({
+    entryPoints: { server: join(import.meta.dirname, "..", "src", "node", "server.ts") },
+    outdir: dist, outExtension: { ".js": ".mjs" }, bundle: true, platform: "node", format: "esm", packages: "external", logLevel: "silent",
+  });
+});
+afterAll(() => rmSync(dist, { recursive: true, force: true }));
+beforeEach(() => {
+  top = mkdtempSync(join(tmpdir(), "ke-stop-"));
+});
+afterEach(() => {
+  child?.kill("SIGKILL");
+  child = undefined;
+  rmSync(top, { recursive: true, force: true });
+});
+
+/** A server on a new data directory, a signed-in user, and what is needed to watch it stop. */
+async function start(settings: Record<string, string> = {}) {
+  const started = spawn(process.execPath, [join(dist, "server.mjs")], {
+    env: {
+      PATH: process.env.PATH ?? "", DATA_DIR: join(top, "data"), PORT: "0", CRON: "0",
+      MIGRATIONS_DIR: join(import.meta.dirname, "..", "migrations"), ALLOW_HTTP: "1", APP_ORIGIN: "http://127.0.0.1",
+      ADMIN_SECRET: ADMIN, SIGNING_KEY: "stop-test-signing-key-0123456789abcdef0123456789abcdef",
+      SAVE_RATE_PER_MINUTE: "100000000", PUBLIC_RATE_PER_10_MIN: "100000000", ...settings,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  child = started;
+  let out = "";
+  const exited = new Promise<{ status: number | null; signal: string | null; at: number }>((done) =>
+    started.on("close", (status, signal) => done({ status, signal, at: Date.now() })),
+  );
+  const port = await new Promise<number>((found, failed) => {
+    const take = (chunk: Buffer) => {
+      out += chunk.toString();
+      const m = /listening on http:\/\/[^:]+:(\d+)/.exec(out);
+      if (m) found(Number(m[1]));
+    };
+    started.stdout!.on("data", take);
+    started.stderr!.on("data", take);
+    void exited.then(() => failed(new Error(`the server exited before it listened:\n${out}`)));
+  });
+  const base = `http://127.0.0.1:${port}`;
+  const admin = { ...json, authorization: `Bearer ${ADMIN}` };
+  const call = async (path: string, headers: Record<string, string>, body: unknown) => {
+    const r = await fetch(base + path, { method: "POST", headers, body: JSON.stringify(body) });
+    const text = await r.text();
+    if (r.status !== 201) throw new Error(`POST ${path}: ${r.status} ${text}`);
+    return JSON.parse(text) as Record<string, string>;
+  };
+  await call("/admin/invites", admin, { email: "ann@example.com" });
+  const { code } = await call("/admin/login-codes", admin, { email: "ann@example.com" });
+  const { credential } = await call("/v1/auth/sessions", json, {
+    email: "ann@example.com", code, device_name: "test", client: "web", timezone: "UTC",
+  });
+  const items = () => {
+    const db = new NodeD1Database(join(top, "data", "core.sqlite"));
+    try {
+      return db.execute<{ n: number }>("SELECT count(*) AS n FROM items", []).results[0]!.n;
+    } finally {
+      db.close();
+    }
+  };
+  return { server: started, port, base, auth: { authorization: `Bearer ${credential}` }, exited, items, out: () => out };
+}
+
+describe("SIGTERM while requests keep coming", () => {
+  // Each caller sends its next request as soon as the one before is answered, so its connection is never idle:
+  // what a reverse proxy or the tunnel does. Before, the server waited for such a connection until it was killed.
+  it.each([1, 2, 3])("exits by itself with status 0, well inside the limit, and every 201 is in the database (run %i)", async () => {
+    const s = await start();
+    let stop = false;
+    let written = 0;
+    let answered = 0;
+    const afterTheSignal: string[] = [];
+    let signalled = 0;
+    const caller = async (c: number) => {
+      for (let i = 0; !stop; i++) {
+        try {
+          const write = i % 2 === 0;
+          const r = write
+            ? await fetch(`${s.base}/v1/items`, {
+                method: "POST", headers: { ...s.auth, ...json, "idempotency-key": `stop-${c}-${i}` },
+                body: JSON.stringify({ kind: "text", text: `stop ${c} ${i}` }),
+              })
+            : await fetch(`${s.base}/v1/meta`);
+          await r.text();
+          answered++;
+          if (write && r.status === 201) written++;
+          if (signalled) afterTheSignal.push(`${r.status} ${r.headers.get("connection")}`);
+        } catch {
+          if (signalled) return; // the server is gone, or going: nothing more to send
+          throw new Error("a request failed before the server was told to stop");
+        }
+      }
+    };
+    const callers = Array.from({ length: 6 }, (_, c) => caller(c));
+    // Until the callers are well under way, however slow the machine.
+    for (let waited = 0; answered < 120 && waited < 15_000; waited += 50) await new Promise((r) => setTimeout(r, 50));
+    expect(answered).toBeGreaterThanOrEqual(120);
+    signalled = Date.now();
+    s.server.kill("SIGTERM");
+    const exit = await s.exited;
+    stop = true;
+    await Promise.all(callers);
+
+    expect(exit).toMatchObject({ status: 0, signal: null });
+    // Nothing here takes long to answer: far from the 10 s after which requests are cut off.
+    expect(exit.at - signalled).toBeLessThan(3000);
+    expect(s.out()).not.toContain("still being answered");
+    // A request answered after the signal was answered in full, and told that its connection ends there.
+    // A request answered after the signal was answered in full. (Whether it was told `Connection: close` depends on
+    // whether its response had begun when the signal reached the server: the last case below pins that down.)
+    for (const line of afterTheSignal) expect(line).toMatch(/^(200|201) (close|keep-alive)$/);
+    expect(afterTheSignal.filter((line) => line.endsWith(" close")).length).toBeLessThanOrEqual(callers.length);
+    expect(written).toBeGreaterThan(20);
+    expect(s.items()).toBe(written);
+  });
+
+  it("a request that does not finish is cut off after STOP_REQUESTS_MS, and the exit status is still 0", async () => {
+    const s = await start({ STOP_REQUESTS_MS: "1500" });
+    // An upload that stalls: the head and half of the body, then nothing.
+    const socket = connect(s.port, "127.0.0.1");
+    const ended = new Promise<number>((done) => {
+      socket.on("error", () => {});
+      socket.on("close", () => done(Date.now()));
+    });
+    socket.write(
+      `POST /v1/items HTTP/1.1\r\nhost: 127.0.0.1\r\nauthorization: ${s.auth.authorization}\r\ncontent-type: application/json\r\n` +
+        `idempotency-key: stalled\r\ncontent-length: 400\r\n\r\n{"kind":"text","text":"`,
+    );
+    await new Promise((r) => setTimeout(r, 300));
+    const signalled = Date.now();
+    s.server.kill("SIGTERM");
+    // Stopping, it takes no new connection.
+    await new Promise((r) => setTimeout(r, 200));
+    await expect(fetch(`${s.base}/v1/meta`)).rejects.toThrow();
+
+    const exit = await s.exited;
+    expect(exit).toMatchObject({ status: 0, signal: null });
+    expect(exit.at - signalled).toBeGreaterThanOrEqual(1400);
+    expect(exit.at - signalled).toBeLessThan(4000);
+    expect((await ended) - signalled).toBeGreaterThanOrEqual(1400);
+    expect(s.out()).toContain("1 request(s) still being answered after 1500 ms: their connections are closed");
+    expect(s.items()).toBe(0);
+  });
+
+  it("a request that was arriving when the signal came is answered, told `Connection: close`, and the process exits right after it", async () => {
+    const s = await start();
+    // A request whose body is still arriving when the signal comes.
+    const socket = connect(s.port, "127.0.0.1");
+    let got = "";
+    socket.on("data", (chunk) => (got += chunk.toString()));
+    const closed = new Promise<void>((done) => socket.on("close", () => done()));
+    const body = JSON.stringify({ kind: "text", text: "arrived in two parts" });
+    socket.write(
+      `POST /v1/items HTTP/1.1\r\nhost: 127.0.0.1\r\nauthorization: ${s.auth.authorization}\r\ncontent-type: application/json\r\n` +
+        `idempotency-key: two-parts\r\ncontent-length: ${Buffer.byteLength(body)}\r\n\r\n${body.slice(0, 10)}`,
+    );
+    await new Promise((r) => setTimeout(r, 300));
+    const signalled = Date.now();
+    s.server.kill("SIGTERM");
+    await new Promise((r) => setTimeout(r, 500));
+    socket.write(body.slice(10));
+    await closed;
+    const exit = await s.exited;
+
+    expect(got).toMatch(/^HTTP\/1\.1 201 /);
+    expect(got.toLowerCase()).toContain("\r\nconnection: close\r\n");
+    expect(exit).toMatchObject({ status: 0, signal: null });
+    expect(exit.at - signalled).toBeLessThan(3000);
+    expect(s.items()).toBe(1);
+  });
+});
