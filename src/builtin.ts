@@ -366,7 +366,7 @@ export async function analyseForUser(env: Env, userId: string, origin: string): 
   const actor = await builtinActor(env, userId, "worker");
   if (!actor) return 0;
   if (!modelConfigured(env)) {
-    console.warn("analysis skipped: no credential (LLM_API_KEY is not set)");
+    console.warn("analysis skipped: no credential (LLM_API_KEY is not set), or outbound is off");
     return 0;
   }
   const user = await getUser(env, userId);

@@ -4,7 +4,7 @@
 // The one fixed credential, the connect credential, is created in handlers/settings.ts; here it can only be given up.
 import { CONTRACT } from "../generated/contract";
 import { HOUR, MINUTE, now } from "../clock";
-import { num, outbound, type Env } from "../env";
+import { num, outbound, outboundOff, type Env } from "../env";
 import { ApiError, err } from "../errors";
 import { ok, type AssistantRow, type Cx, type Handler, type Result, type Step } from "../types";
 import { b64url, newId, parseJson, randomToken, sha256Hex } from "../util";
@@ -95,10 +95,15 @@ interface Client {
 async function resolveClient(env: Env, clientId: string): Promise<Client | null> {
   const row = await env.DB.prepare("SELECT * FROM oauth_clients WHERE client_id = ?").bind(clientId).first<any>();
   const isDocument = /^https:\/\/[^/]+\/.+/.test(clientId);
-  if (row && (!isDocument || now() - row.created_at < HOUR)) {
+  // Outbound off: a document fetched before is used as it was stored, however old; it cannot be fetched again.
+  if (row && (!isDocument || now() - row.created_at < HOUR || outboundOff(env))) {
     return { client_id: row.client_id, client_name: row.client_name, client_uri: row.client_uri, redirect_uris: parseJson<string[]>(row.redirect_uris, []) };
   }
   if (!isDocument || !isPublicUrl(clientId)) return null;
+  if (outboundOff(env)) {
+    console.log("outbound off: a client metadata document was not fetched; the client is not known");
+    return null;
+  }
   try {
     const abort = new AbortController();
     const timer = setTimeout(() => abort.abort(), 5000);

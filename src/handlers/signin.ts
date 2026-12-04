@@ -1,7 +1,7 @@
 // Meta and sign-in by email code. The operator's side (invitations, hand-out codes) is in handlers/admin.ts.
 import { CONTRACT } from "../generated/contract";
 import { MINUTE, now } from "../clock";
-import { LIMITS, num, outbound, type Env } from "../env";
+import { LIMITS, num, outbound, outboundOff, type Env } from "../env";
 import { err, type Lang } from "../errors";
 import { validTimezone } from "../time";
 import { ok, type Handler } from "../types";
@@ -74,6 +74,11 @@ async function noteMail(env: Env, result: string): Promise<void> {
 
 async function mailCode(env: Env, email: string, code: string, lang: Lang): Promise<void> {
   if (!mailConfigured(env)) return; // no mail provider: the operator hands the code out
+  if (outboundOff(env)) {
+    // The code exists and works; it is not mailed. The operator hands it out (POST /admin/login-codes).
+    console.log("outbound off: a sign-in code was not mailed");
+    return;
+  }
   const { subject, text } = MAIL_TEXT[lang](code, LIMITS.login_code_minutes);
   try {
     // A Resend key, when set, comes first: the platform's own binding reaches only verified

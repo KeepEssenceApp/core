@@ -4,7 +4,7 @@
 import { forwardPending } from "./handlers/feedback";
 import { DAY, MINUTE, now } from "./clock";
 import { analyseForUser, digestForUser, dispatchForUser, modelConfigured } from "./builtin";
-import { LIMITS, num, type Env } from "./env";
+import { LIMITS, num, outboundOff, type Env } from "./env";
 import { purgeItemStatements } from "./handlers/items";
 import { cleanAssets, deleteIfUnreferenced, refStatement } from "./services/assets";
 import { keepHandledLines } from "./services/digests";
@@ -39,6 +39,7 @@ async function step(name: string, fn: () => Promise<unknown>): Promise<void> {
 
 /** Links whose content never arrived (the request that saved them ended early). */
 export async function fetchFallback(env: Env): Promise<void> {
+  if (outboundOff(env)) return; // the links wait, and no attempt is counted against them
   const rows = await env.DB.prepare(
     `UPDATE items SET fetch_attempts = fetch_attempts + 1
      WHERE id IN (SELECT id FROM items WHERE fetch_state = 'pending' AND archived_at IS NULL AND created_at <= ?
@@ -66,6 +67,7 @@ export async function fetchFallback(env: Env): Promise<void> {
  * meanwhile is not asked about, and its job is cancelled (below).
  */
 export async function pollVideos(env: Env): Promise<void> {
+  if (outboundOff(env)) return; // the items wait; one whose time runs out meanwhile ends as "not read" afterwards
   const rows = await env.DB.prepare(
     `SELECT id, user_id, url, body, fetch_job, fetch_deadline FROM items
      WHERE fetch_state = 'video_wait' AND archived_at IS NULL AND user_id ${NOT_SUSPENDED} ORDER BY created_at LIMIT ?`,
@@ -79,6 +81,7 @@ export async function pollVideos(env: Env): Promise<void> {
 
 /** Items archived (expired, or deleted with the copy kept) while their video was being read: the runner is told to stop. */
 export async function cancelVideos(env: Env): Promise<void> {
+  if (outboundOff(env)) return; // the job stays noted on the item and is cancelled afterwards
   const rows = await env.DB.prepare("SELECT id, user_id, fetch_job FROM items WHERE fetch_job IS NOT NULL AND archived_at IS NOT NULL LIMIT ?")
     .bind(POLLS_PER_RUN)
     .all<Pick<ItemRow, "id" | "user_id" | "fetch_job">>();
@@ -216,7 +219,26 @@ async function cleanTables(env: Env): Promise<void> {
   ]);
 }
 
+/**
+ * Outbound off: what is waiting for the switch, in one line an hour. Counts only.
+ */
+export async function reportWaiting(env: Env): Promise<void> {
+  if (!outboundOff(env)) return;
+  const n = async (sql: string): Promise<number> => (await env.DB.prepare(sql).first<{ n: number }>())?.n ?? 0;
+  const pages = await n("SELECT count(*) AS n FROM items WHERE fetch_state = 'pending' AND archived_at IS NULL");
+  const videos = await n("SELECT count(*) AS n FROM items WHERE fetch_state = 'video_wait' AND archived_at IS NULL");
+  const unsorted = await n("SELECT count(*) AS n FROM items WHERE triaged_at IS NULL AND archived_at IS NULL");
+  const unanalysed = await n("SELECT count(*) AS n FROM items WHERE triaged_at IS NOT NULL AND analysed_at IS NULL AND archived_at IS NULL");
+  const batches = await n("SELECT count(*) AS n FROM notify_batches");
+  const feedback = await n("SELECT count(*) AS n FROM feedback WHERE issue_url IS NULL");
+  console.log(
+    `outbound off: waiting are ${pages} pages to read, ${videos} videos being read, ${unsorted} items not sorted and ${unanalysed} not analysed, ` +
+      `${batches} notifications, ${feedback} feedback entries not passed on`,
+  );
+}
+
 export async function runHourly(env: Env): Promise<void> {
+  await step("waiting", () => reportWaiting(env));
   await step("expire", () => expireItems(env));
   await step("archive", () => cleanArchive(env));
   await step("queue", () => cleanQueue(env));

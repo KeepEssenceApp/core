@@ -1,7 +1,7 @@
 // The model client of the built-in assistants: one request in the Anthropic Messages API
 // format, with a hard time limit. Returns null on any failure; the caller then leaves the work
 // for later (or for the core's defaults).
-import { outbound, type Env } from "../env";
+import { outbound, outboundOff, type Env } from "../env";
 
 export interface ModelReply {
   text: string;
@@ -79,7 +79,7 @@ export function modelFor(env: Env, role: ModelRole): { model: string; effort: Ef
 }
 
 export function modelConfigured(env: Env): boolean {
-  return Boolean(env.LLM_API_KEY);
+  return Boolean(env.LLM_API_KEY) && !outboundOff(env);
 }
 
 /** What a call to the model cost, as the model said it. Only ever what the model said: nothing is made up for a call that got no answer. */
@@ -118,6 +118,7 @@ function usageOf(data: any, model: string): ModelCost | null {
 
 export async function askModel(env: Env, req: ModelRequest): Promise<ModelAnswer> {
   const none = (failure: string): ModelAnswer => ({ reply: null, cost: null, failure });
+  if (outboundOff(env)) return none("outbound off");
   if (!env.LLM_API_KEY) return none("no credential");
   const base = (env.LLM_BASE_URL || "https://api.anthropic.com").replace(/\/+$/, "");
   const { model, effort } = modelFor(env, req.role);

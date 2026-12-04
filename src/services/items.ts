@@ -1,7 +1,7 @@
 // Items: saving helpers, the views the reading clients get, counts, and the page fetch result.
 import { CONTRACT } from "../generated/contract";
 import { DAY, MINUTE, now } from "../clock";
-import { LIMITS, num, type Env } from "../env";
+import { LIMITS, num, outboundOff, type Env } from "../env";
 import type { Lang } from "../errors";
 import { localDay } from "../time";
 import type { AssistantRow, ItemRow, UserRow } from "../types";
@@ -198,6 +198,11 @@ function readTitle(page: { title: string; heading?: string; site: string; text: 
  * items whose first attempt never finished.
  */
 export async function fetchItemContent(env: Env, item: Pick<ItemRow, "id" | "user_id" | "url" | "title" | "title_from" | "body">): Promise<void> {
+  if (outboundOff(env)) {
+    // Not a failed read: the item stays `pending`, and the minute job reads it once the switch is on again.
+    console.log("outbound off: a page was not read; the item waits");
+    return;
+  }
   const got = item.url ? await fetchContent(env, item.url) : null;
   const page = got?.page ?? null;
   // A video that was not read (too long, not to be had) is part of how the item ended; one that is

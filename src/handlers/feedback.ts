@@ -1,7 +1,7 @@
 // Feedback from a user to the operator of this deployment. Stored here; passed on to an issue
 // tracker (a GitHub repository) when the operator configured one.
 import { now } from "../clock";
-import { LIMITS, outbound, type Env } from "../env";
+import { LIMITS, outbound, outboundOff, type Env } from "../env";
 import { err } from "../errors";
 import { rateLimit } from "../services/guard";
 import { ok, type Handler, type UserRow } from "../types";
@@ -47,7 +47,8 @@ export const sendFeedback: Handler = async (cx) => {
     .bind(id, user.id, user.email, client, place, (b.doing ?? "").trim(), wrong, (b.wish ?? "").trim(), user.lang, now())
     .run();
   // Passing it on must not make the user wait or fail: the minute job tries again.
-  if (forwardingConfigured(cx.env)) {
+  if (forwardingConfigured(cx.env) && outboundOff(cx.env)) console.log("outbound off: feedback was stored and not passed on");
+  else if (forwardingConfigured(cx.env)) {
     const job = forwardOne(cx.env, id).catch(() => {});
     if (cx.exec) cx.exec.waitUntil(job);
   }
@@ -74,7 +75,8 @@ export function issueOf(r: FeedbackRow): { title: string; body: string; labels: 
 /** Passes one entry on. Records where it went, or why it did not go. */
 export async function forwardOne(env: Env, id: string): Promise<boolean> {
   const r = await env.DB.prepare("SELECT * FROM feedback WHERE id = ? AND issue_url IS NULL").bind(id).first<FeedbackRow>();
-  if (!r || !forwardingConfigured(env)) return false;
+  // Outbound off: the entry is kept, no attempt is counted, and the minute job passes it on afterwards.
+  if (!r || !forwardingConfigured(env) || outboundOff(env)) return false;
   let problem = "";
   try {
     const res = await outbound(env, `https://api.github.com/repos/${env.FEEDBACK_GITHUB_REPO}/issues`, {
@@ -105,7 +107,7 @@ export async function forwardOne(env: Env, id: string): Promise<boolean> {
 
 /** The minute job: entries that have not gone out yet, a few at a time. */
 export async function forwardPending(env: Env): Promise<number> {
-  if (!forwardingConfigured(env)) return 0;
+  if (!forwardingConfigured(env) || outboundOff(env)) return 0;
   const rows = await env.DB.prepare("SELECT id FROM feedback WHERE issue_url IS NULL AND forward_attempts < ? ORDER BY rowid LIMIT 5")
     .bind(FORWARD_ATTEMPTS_MAX)
     .all<{ id: string }>();
