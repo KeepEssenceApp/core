@@ -4,6 +4,9 @@
   "private": true,
   "type": "module",
   "license": "AGPL-3.0-only",
+  "engines": {
+    "node": ">=26 <27"
+  },
   "scripts": {
     "gen": "node scripts/gen-contract.mjs",
     "gen:vapid": "node scripts/gen-vapid.mjs",

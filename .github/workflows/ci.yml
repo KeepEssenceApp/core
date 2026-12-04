@@ -11,7 +11,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 26
           cache: npm
       - run: npm ci
       - name: Generated contract module is up to date
@@ -20,6 +20,9 @@ jobs:
           git diff --exit-code src/generated
       - run: npm run typecheck
       - run: npm test
+      # V2: the same tests on Node with SQLite, plus the tests of the Node adapters (test-node/).
+      - run: npm run test:node
+      - run: npm run build:node
 
   # The page runner (runner/): its own dependencies, and a real headless Chromium for its tests.
   runner:

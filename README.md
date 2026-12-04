@@ -47,7 +47,7 @@ The KeepEssence server: self-hostable on your own Cloudflare account.
 
 ## 本地开发
 
-需要 Node 22。
+需要 Node 26（长期支持线；`package.json` 的 `engines` 写的是 `>=26 <27`）。
 
 ```sh
 npm install
@@ -112,6 +112,22 @@ curl "http://localhost:8801/cdn-cgi/handler/scheduled?cron=0+*+*+*+*"     # 每�
 ```
 
 没配 `LLM_API_KEY` 时内置助手什么都不做，这不算出错：条目照样能存入，等 10 分钟后核心自己补上初筛的缺省值，解读要等有助手来做。
+
+## 在 Node 上运行（V2）
+
+同一套代码不经 Workers，直接在 Node 上跑：数据库是本地的 SQLite 文件，文件放本地目录，定时任务由进程里的定时器触发。
+
+```sh
+npm run build:node                          # 打包成 dist/server.mjs
+ALLOW_HTTP=1 SIGNING_KEY=... ADMIN_SECRET=... npm run start:node   # http://127.0.0.1:8801，数据在 ./data
+```
+
+- **Node 版本固定在 26 的长期支持线。** 数据库驱动是 Node 自带的 `node:sqlite`，它绑定数字的方式和 D1 一样，换别的大版本前要先重跑 `test-node/` 里对照 D1 的那些测试。
+- 数据库只经过 `src/node/d1.ts` 访问，HTMLRewriter 只在 `src/node/globals.ts` 里引用 `html-rewriter-wasm`；别处不直接引用这两个包。
+- 配置从环境变量读，名字和 `wrangler.toml` 里的 `[vars]`、密钥相同；另外有 `PORT`、`HOST`、`DATA_DIR`、`DB_PATH`、`FILES_DIR`、`MIGRATIONS_DIR`、`CRON`、`TRUSTED_PROXY`，说明在 `src/node/server.ts` 开头。
+- **只监听本机。** `HOST` 缺省是 `127.0.0.1`，要对外监听必须显式设置。
+- **调用方的地址。** 缺省用连接的对端地址，客户端发来的转发头一律丢掉。设了 `TRUSTED_PROXY=1`（前面只有 Cloudflare 的隧道）才信 `cf-connecting-ip` 这一个头，头缺失时退回对端地址；`x-forwarded-for`、`x-real-ip` 任何时候都不信。此时外层是不是 HTTPS 看 `x-forwarded-proto`。
+- `WEB`（网页应用）和 `EMAIL`（Cloudflare 的发信）在 Node 上没有：非接口路径返回 404，登录验证码只经 Resend（`RESEND_API_KEY` 加 `EMAIL_FROM`）发出。
 
 ## 测试
 

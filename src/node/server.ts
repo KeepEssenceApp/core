@@ -3,13 +3,15 @@
 //
 // Settings come from the process environment (the names of wrangler.toml's [vars] and secrets), plus:
 //   PORT            default 8801
-//   HOST            default 127.0.0.1
+//   HOST            default 127.0.0.1: only this machine can connect. Listening on any other address has to be
+//                   asked for here.
 //   DATA_DIR        default ./data; holds core.sqlite and files/ unless DB_PATH or FILES_DIR say otherwise
 //   MIGRATIONS_DIR  default ./migrations; applied at start
 //   CRON            "0" turns the scheduled work off (default: on)
-//   TRUSTED_PROXY   "1" when a reverse proxy in front sets cf-connecting-ip / x-forwarded-for and
-//                   x-forwarded-proto. Otherwise those headers are taken from nobody: a client could
-//                   name any address and slip past the rate limits.
+//   TRUSTED_PROXY   "1" when the only way in is a reverse proxy that sets cf-connecting-ip (a Cloudflare tunnel).
+//                   Then the caller's address is that header, and the peer of the connection when it is missing.
+//                   Otherwise it is always the peer: a client could name any address and slip past the rate limits.
+//                   See request.ts.
 import "./globals";
 import { mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -20,6 +22,7 @@ import { handle } from "../index";
 import { NodeD1Database } from "./d1";
 import { openFiles } from "./files";
 import { applyMigrations, readMigrations } from "./migrate";
+import { incoming } from "./request";
 
 // The Workers runtime is always in UTC.
 process.env.TZ = "UTC";
@@ -58,38 +61,11 @@ function keep(promise: Promise<unknown>): void {
 const ctx = { waitUntil: keep, passThroughOnException() {}, props: {} } as unknown as ExecutionContext;
 
 const trustedProxy = process.env.TRUSTED_PROXY === "1";
-const PROXY_HEADERS = ["cf-connecting-ip", "x-forwarded-for", "x-forwarded-proto", "x-real-ip"];
-
-/**
- * The request as the application sees it on Workers: a plain Request (the server's own is a lightweight stand-in
- * that cannot be copied with `new Request(request)`), the caller's address in cf-connecting-ip, the outside
- * scheme in the URL.
- */
-function incoming(request: Request, bindings: HttpBindings): Request {
-  const url = new URL(request.url);
-  const headers = new Headers(request.headers);
-  if (trustedProxy) {
-    if (headers.get("x-forwarded-proto")?.split(",")[0]?.trim() === "https") url.protocol = "https:";
-  } else {
-    for (const name of PROXY_HEADERS) headers.delete(name);
-    const address = bindings.incoming?.socket?.remoteAddress;
-    if (address) headers.set("cf-connecting-ip", address);
-  }
-  const hasBody = request.method !== "GET" && request.method !== "HEAD";
-  return new Request(url, {
-    method: request.method,
-    headers,
-    body: hasBody ? request.body : undefined,
-    redirect: "manual",
-    signal: request.signal,
-    // Node asks for this when the body is a stream.
-    ...(hasBody ? { duplex: "half" } : {}),
-  } as RequestInit);
-}
 
 const server = serve(
   {
-    fetch: (request, bindings) => handle(incoming(request, bindings as HttpBindings), env, ctx),
+    fetch: (request, bindings) =>
+      handle(incoming(request, { peer: (bindings as HttpBindings).incoming?.socket?.remoteAddress, trustedProxy }), env, ctx),
     port: Number(process.env.PORT || 8801),
     hostname: process.env.HOST || "127.0.0.1",
     overrideGlobalObjects: false,
