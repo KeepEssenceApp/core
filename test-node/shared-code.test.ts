@@ -1,3 +1,6 @@
+// Kept only for the transition: when the Workers tests (`npm test`) are retired, this file and tsconfig.src.json
+// are deleted together and the tsconfig files become one.
+//
 // The code outside src/node/ still runs on Workers, where there is no `process`, no `Buffer` and no `node:` module.
 // The type check cannot say so for the two globals: @cloudflare/workers-types declares both as `any`
 // (`declare var process: any`), so they type-check everywhere. tsconfig.src.json catches a `node:` import; this

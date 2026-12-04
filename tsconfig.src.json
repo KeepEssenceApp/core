@@ -1,4 +1,7 @@
 {
+  // Kept only for the transition: when the Workers tests (`npm test`) are retired, this file and
+  // test-node/shared-code.test.ts are deleted together and the tsconfig files become one.
+  //
   // The code that runs on both Workers and Node (src/ without src/node/), checked on its own with the Workers
   // types only. tsconfig.json cannot give this guarantee by itself: the tests import vitest, whose types bring
   // Node's in (`/// <reference types="node" />` in vite), so a `node:` import type-checks there whatever `types`

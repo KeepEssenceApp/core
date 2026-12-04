@@ -32,6 +32,14 @@ describe("the caller's address on Node", () => {
     expect(new URL(r.url).protocol).toBe("https:");
   });
 
+  it("behind a trusted proxy stays http when x-forwarded-proto is http or missing", () => {
+    const { "x-forwarded-proto": _, ...rest } = spoofed;
+    for (const headers of [{ ...rest, "x-forwarded-proto": "http" }, rest]) {
+      const r = incoming(get(headers), { peer: "127.0.0.1", trustedProxy: true });
+      expect(new URL(r.url).protocol).toBe("http:");
+    }
+  });
+
   it("behind a trusted proxy falls back to the peer when cf-connecting-ip is missing or empty", () => {
     const { "cf-connecting-ip": _, ...rest } = spoofed;
     for (const headers of [rest, { ...rest, "cf-connecting-ip": " " }]) {
