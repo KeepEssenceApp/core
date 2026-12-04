@@ -23,6 +23,7 @@ import { serve, type HttpBindings } from "@hono/node-server";
 import { runHourly, runMinute } from "../cron";
 import type { Env } from "../env";
 import { handle } from "../index";
+import { tickWork } from "./cron-claim";
 import { NodeD1Database } from "./d1";
 import { closeToOthers, unfinishedRestore } from "./data-dir";
 import { openFiles } from "./files";
@@ -90,11 +91,11 @@ const server = serve(
 );
 
 // Workers' cron triggers: "* * * * *" and "0 * * * *". One timer, set to the start of each minute.
+// Another server process on the same database (the other one of an upgrade) has the same timer: each claims the
+// minute, and the hour, before running its work, and only the one that got the claim runs it (cron-claim.ts).
 let timer: NodeJS.Timeout | undefined;
 function tick(): void {
-  const at = new Date();
-  keep(runMinute(env));
-  if (at.getUTCMinutes() === 0) keep(runHourly(env));
+  for (const started of tickWork(env.DB, Date.now(), { minute: () => runMinute(env), hourly: () => runHourly(env) })) keep(started);
   schedule();
 }
 function schedule(): void {
