@@ -2,7 +2,7 @@
 // and the server does not start on a data directory a restore is at work in or stopped half way in
 // (src/node/data-dir.ts).
 import { execFileSync, spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { build } from "esbuild";
@@ -120,7 +120,9 @@ describe("a restore at work in the data directory, or one that stopped half way"
     const cwd = process.cwd();
     process.chdir(top);
     try {
-      expect(unfinishedRestore("data", "disk/core.sqlite")).toContain(join(elsewhere, ".restore-x"));
+      // A relative path is taken from the working directory, which the system names by its real path: not the
+      // one `top` was given by when the temporary directory is a symbolic link (macOS: /var -> /private/var).
+      expect(unfinishedRestore("data", "disk/core.sqlite")).toContain(join(realpathSync(elsewhere), ".restore-x"));
       expect(unfinishedRestore("disk", "disk/core.sqlite")).toContain(".restore-x");
     } finally {
       process.chdir(cwd);

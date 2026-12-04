@@ -27,10 +27,11 @@
 // is not written again; one that is there with other content (a copy that broke off) is replaced.
 import { createHash } from "node:crypto";
 import { createReadStream, existsSync, lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
-import { join, resolve, sep } from "node:path";
+import { join, sep } from "node:path";
 import { Readable } from "node:stream";
 import { readDatabase } from "./d1";
 import { LocalFiles } from "./files";
+import { realPathOf } from "./real-path";
 
 /** `u/{account id}/{sha256}` and nothing else. */
 export const ASSET_KEY = /^u\/([A-Za-z0-9_-]+)\/([0-9a-f]{64})$/;
@@ -102,7 +103,8 @@ export async function importFiles(source: string, target: string, dbPath: string
   if (!existsSync(source) || !lstatSync(source).isDirectory()) throw new FilesImportError(`${source}: not a directory`);
   if (!existsSync(dbPath)) throw new FilesImportError(`${dbPath}: no such database`);
   const from = realpathSync(source);
-  const to = existsSync(target) ? realpathSync(target) : resolve(target);
+  // Also when the file directory is not there yet: a path to it through a symbolic link is still inside the copy.
+  const to = realPathOf(target);
   if (from === to || from.startsWith(to + sep) || to.startsWith(from + sep)) {
     throw new FilesImportError("the copy of the bucket and the file directory must not be the same directory or lie inside one another");
   }
