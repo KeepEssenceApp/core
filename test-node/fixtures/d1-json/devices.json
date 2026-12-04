@@ -1,0 +1,32 @@
+[
+  {
+    "results": [
+      {
+        "id": "dev_Ztd9JK5gViEVOT5P",
+        "user_id": "usr_zlw2pofvq8PMGPPI",
+        "name": "V1 的设备 'ann@example.com'",
+        "client": "web",
+        "tier": "manage",
+        "credential_hash": "8e8db69a625c70262ef5b201482cf56d4aad3937da4b6820b01c825e901030b1",
+        "created_at": 1796356584914,
+        "last_used_at": 1796356584969,
+        "revoked_at": null
+      },
+      {
+        "id": "dev_20fjbB4sUdEs_-IZ",
+        "user_id": "usr_rLKrbb_qoGw7Wcsy",
+        "name": "V1 的设备 'bob@example.com'",
+        "client": "web",
+        "tier": "manage",
+        "credential_hash": "cb8fc65b099a180f3e0dfaee3150cbafeb3e5ff60a610b935d1d4c421cae31ca",
+        "created_at": 1796356584951,
+        "last_used_at": 1796356585158,
+        "revoked_at": null
+      }
+    ],
+    "success": true,
+    "meta": {
+      "duration": 0
+    }
+  }
+]

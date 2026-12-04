@@ -1,0 +1,55 @@
+[
+  {
+    "results": [
+      {
+        "id": 1,
+        "name": "0001_init.sql",
+        "applied_at": "2026-12-04 03:56:21"
+      },
+      {
+        "id": 2,
+        "name": "0002_notes_fts.sql",
+        "applied_at": "2026-12-04 03:56:21"
+      },
+      {
+        "id": 3,
+        "name": "0003_admin.sql",
+        "applied_at": "2026-12-04 03:56:21"
+      },
+      {
+        "id": 4,
+        "name": "0004_analysis_attempts.sql",
+        "applied_at": "2026-12-04 03:56:21"
+      },
+      {
+        "id": 5,
+        "name": "0005_login_code_lang.sql",
+        "applied_at": "2026-12-04 03:56:22"
+      },
+      {
+        "id": 6,
+        "name": "0006_feedback.sql",
+        "applied_at": "2026-12-04 03:56:22"
+      },
+      {
+        "id": 7,
+        "name": "0007_fetch.sql",
+        "applied_at": "2026-12-04 03:56:22"
+      },
+      {
+        "id": 8,
+        "name": "0008_video.sql",
+        "applied_at": "2026-12-04 03:56:22"
+      },
+      {
+        "id": 9,
+        "name": "0009_always_my_language.sql",
+        "applied_at": "2026-12-04 03:56:23"
+      }
+    ],
+    "success": true,
+    "meta": {
+      "duration": 0
+    }
+  }
+]

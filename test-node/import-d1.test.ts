@@ -3,8 +3,12 @@
 // The two fixtures are real exports of one local V1 database (migrations 0001..0009, two accounts, items, a note):
 //   fixtures/d1-export.sql     `wrangler d1 export DB --local --table <each table>`: D1's own format. Made with
 //                              --table because D1 refuses to export a database that has an FTS5 table whole.
-//   fixtures/sqlite3-dump.sql  `sqlite3 <the same database> .dump`: what `--compatibility sqlite3_cli_only` writes.
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+//   fixtures/sqlite3-dump.sql  `sqlite3 <the same database> .dump`: what `--compatibility sqlite3_cli_only` writes
+//                              (wrangler 4.167 takes that option with --remote only, so not made by wrangler).
+//   fixtures/d1-json/          one file for each table, written by wrangler itself:
+//                              `wrangler d1 execute DB --local --json --command "SELECT * FROM <table>"`, on a local
+//                              D1 that d1-export.sql was loaded into. The 33 tables and `sqlite_sequence`.
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -204,6 +208,81 @@ describe("import: the sqlite3 dump of the same database", () => {
   });
 });
 
+describe("import: the whole database as `wrangler d1 export --compatibility sqlite3_cli_only` writes it", () => {
+  // What V1's export of production looked like (2026-12-04): the format of `sqlite3 .dump`, every index and
+  // d1_migrations in it, and at the end PRAGMA writable_schema=ON with an INSERT INTO sqlite_schema for notes_fts.
+  it("the fixture has that shape: indexes, d1_migrations, the virtual table through sqlite_schema, its shadow tables", () => {
+    const kinds = splitStatements(CLI).map((s) => classify(s.sql));
+    expect(kinds.filter((k) => k.kind === "create-other").length).toBeGreaterThan(20);
+    expect(kinds.some((k) => k.kind === "create-table" && k.name === "d1_migrations")).toBe(true);
+    expect(kinds.some((k) => k.kind === "insert" && k.name === "sqlite_schema")).toBe(true);
+    expect(kinds.filter((k) => k.kind === "create-table" && /^notes_fts_/.test(k.name!)).map((k) => k.name).sort()).toEqual([
+      "notes_fts_config", "notes_fts_content", "notes_fts_data", "notes_fts_docsize", "notes_fts_idx",
+    ]);
+    expect(CLI).toMatch(/^PRAGMA writable_schema=ON;$/m);
+  });
+
+  it("of all of it only the INSERTs of the ordinary tables run: every row the export has is there, and no more", () => {
+    const { report, out } = run(CLI);
+    const ordinary = new Map<string, number>();
+    let passedOver = 0;
+    for (const s of splitStatements(CLI)) {
+      const k = classify(s.sql);
+      if (k.kind !== "insert") continue;
+      if (/^(notes_fts|sqlite_)/.test(k.name!)) passedOver++;
+      else ordinary.set(k.name!, (ordinary.get(k.name!) ?? 0) + 1);
+    }
+    expect(passedOver).toBeGreaterThan(5);
+    for (const [table, n] of ordinary) {
+      // d1_migrations also gets a row for each migration the import applies on top.
+      expect([table, report.rows[table]]).toEqual([table, n + (table === "d1_migrations" ? report.appliedNow.length : 0)]);
+    }
+    for (const [table, n] of Object.entries(report.rows)) if (!ordinary.has(table) && table !== "notes_fts") expect([table, n]).toEqual([table, 0]);
+    // The shadow tables hold what the full-text table written from the notes made, not the export's copy: the
+    // export's notes_fts_data row 137438953473 came from production's index and is not carried over as it was.
+    expect(report.rebuilt).toEqual({ notes_fts: report.rows.notes });
+    expect(query(out, "SELECT note_id FROM notes_fts WHERE notes_fts MATCH 'zebra'")).toHaveLength(1);
+    expect(query<{ integrity_check: string }>(out, "PRAGMA integrity_check")[0]!.integrity_check).toBe("ok");
+    expect(query(out, "INSERT INTO notes_fts(notes_fts) VALUES('integrity-check')")).toEqual([]);
+  });
+
+  it("the indexes are the migrations', each held against the export's; one that production does not have is said", () => {
+    const line = CLI.split("\n").find((l) => /^CREATE (UNIQUE )?INDEX /.test(l))!;
+    const { sql, out } = place(CLI.replace(`${line}\n`, ""));
+    // An index the export lacks is not a reason to stop: the migrations make it, and the import says nothing of it.
+    const report = importD1(sql, out, MIGRATIONS);
+    expect(report.schemaDifferences).toEqual([]);
+    const name = classify(line).name!;
+    expect(query(out, `SELECT name FROM sqlite_schema WHERE type = 'index' AND name = '${name}'`)).toHaveLength(1);
+    // One that is not as the migrations make it stops the import.
+    const changed = place(CLI.replace(line, line.replace(/\)\s*;$/, ", id);")));
+    expect(changed.sql).not.toBe(sql);
+    expect(() => importD1(changed.sql, changed.out, MIGRATIONS)).toThrow(new RegExp(`${name} is not as the migrations make it`));
+    expect(existsSync(changed.out)).toBe(false);
+  });
+});
+
+describe("import: the file it writes is for its owner only", () => {
+  const mode = (path: string) => (statSync(path).mode & 0o777).toString(8);
+  it("0600 whatever the umask, for both forms, and again when an existing file is replaced", () => {
+    const before = process.umask(0o022);
+    try {
+      const a = run(D1);
+      expect(mode(a.out)).toBe("600");
+      const b = place(CLI);
+      writeFileSync(b.out, "x", { mode: 0o644 });
+      importD1(b.sql, b.out, MIGRATIONS, { overwrite: true });
+      expect(mode(b.out)).toBe("600");
+      const out = join(dir, `out-json-mode-${++seq}.sqlite`);
+      importD1("test-node/fixtures/d1-json", out, MIGRATIONS);
+      expect(mode(out)).toBe("600");
+      expect(leftovers()).toEqual([]);
+    } finally {
+      process.umask(before);
+    }
+  });
+});
+
 describe("import: what is not the application's is left out", () => {
   it("tables of D1 itself and the planner's statistics", () => {
     const extra = [
@@ -256,14 +335,18 @@ describe("import: what stops it, with nothing written", () => {
     fails(D1.split("\n").filter((l) => !l.startsWith('INSERT INTO "d1_migrations"')).join("\n"), /no rows of d1_migrations/);
   });
 
-  it("a migration this code does not have, or one skipped in the middle", () => {
+  it("a migration this code does not have", () => {
     fails(`${D1}\nINSERT INTO "d1_migrations" ("id","name","applied_at") VALUES(10,'0099_from_the_future.sql','2026-12-04 03:56:23');`, /migrations this code does not: 0099_from_the_future\.sql/);
-    fails(D1.split("\n").filter((l) => !l.includes("'0005_login_code_lang.sql'")).join("\n"), /skipped migrations that come before its last one: 0005_login_code_lang\.sql/);
+  });
+
+  it("rows of a migration the export does not name as applied: the table is not what the others make", () => {
+    // 0005 adds login_codes.lang. Without its row the file counts as not run, and the export's table has a column too many.
+    fails(D1.split("\n").filter((l) => !l.includes("'0005_login_code_lang.sql'")).join("\n"), /login_codes is not as the migrations make it/);
   });
 
   it("a statement that is not one of an export", () => {
-    fails(`${D1}\nUPDATE users SET email = 'x';\n`, /line 409: not a statement of an export: UPDATE users/);
-    fails(`${D1}\nDROP TABLE users;\n`, /not a statement of an export: DROP TABLE users/);
+    fails(`${D1}\nUPDATE users SET email = 'x';\n`, /line 409: not a statement of an export: UPDATE \.\.\.$/);
+    fails(`${D1}\nDROP TABLE users;\n`, /not a statement of an export: DROP \.\.\.$/);
   });
 
   it("a table no migration makes", () => {
@@ -292,7 +375,7 @@ describe("import: what stops it, with nothing written", () => {
 
   it("a row that cannot be inserted, with its line", () => {
     const line = D1.split("\n").find((l) => l.startsWith('INSERT INTO "users"'))!;
-    fails(`${D1}\n${line}\n`, /line 409: UNIQUE constraint failed: users\.\w+\n {2}INSERT INTO "users"/);
+    fails(`${D1}\n${line}\n`, /^line 409: a row of users could not be inserted: UNIQUE constraint failed: users\.\w+$/);
   });
 
   it("a row that points to a row that is not there (today's schema declares no foreign key; this one does)", () => {
@@ -339,7 +422,7 @@ describe("import: the command line", () => {
     const print = (line: string) => void lines.push(line);
     expect(main([sql, out, "--migrations", "migrations"], print)).toBe(0);
     const text = lines.join("\n");
-    expect(text).toMatch(/migrations applied in the export \(9\): 0001_init\.sql \.\. 0009_always_my_language\.sql/);
+    expect(text).toMatch(/migrations applied in the export \(9\): 0001_init\.sql, .*, 0009_always_my_language\.sql$/m);
     expect(text).toMatch(/migrations applied now \(1\): 0013_claims_live_user_expiry_assistant\.sql/);
     expect(text).toMatch(/integrity check: ok\nforeign key check: ok/);
     expect(text).toMatch(/^ +6 {2}items$/m);
@@ -359,5 +442,239 @@ describe("import: the command line", () => {
     expect(main([bad.sql, bad.out], print)).toBe(1);
     expect(lines.join("\n")).toMatch(/^import failed: line 409/);
     expect(existsSync(bad.out)).toBe(false);
+  });
+});
+
+// ---- the second form of an export: a directory with one JSON file for each table ----
+
+const JSON_DIR = "test-node/fixtures/d1-json";
+/** A copy of the fixture directory to change, and a path for the database. */
+function jsonPlace(change: (at: string) => void = () => {}): { at: string; out: string } {
+  const at = join(dir, `json-${++seq}`);
+  cpSync(JSON_DIR, at, { recursive: true });
+  change(at);
+  return { at, out: join(dir, `out-${seq}.sqlite`) };
+}
+const wrangler = (rows: unknown[]): string => JSON.stringify([{ results: rows, success: true, meta: { duration: 0 } }], null, 2);
+const rowsOf = (at: string, table: string): Record<string, unknown>[] => JSON.parse(readFileSync(join(at, `${table}.json`), "utf8"))[0].results;
+/** Every row of every table with the storage class of every value, in the order of the rows. */
+function everything(path: string): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  for (const { name } of query<{ name: string }>(path, "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'notes_fts_%' ORDER BY name")) {
+    const columns = query<{ name: string }>(path, `PRAGMA table_info("${name}")`).map((c) => `"${c.name}"`);
+    out[name] = query(path, `SELECT ${columns.map((c) => `${c}, typeof(${c})`).join(", ")} FROM "${name}" ORDER BY rowid`).map((r) => JSON.stringify(r));
+  }
+  // SQLite's own table: its rows lie in the order the counters were first used, which is not data.
+  out.sqlite_sequence?.sort();
+  return out;
+}
+
+describe("import: a directory with one JSON file for each table", () => {
+  const json = jsonPlace();
+  const report = importD1(json.at, json.out, MIGRATIONS);
+  const d1 = run(D1);
+
+  it("gives the database the SQL export of the same data gives: every row, every value with its storage class, the schema, the counters", () => {
+    expect(report.source).toBe("json");
+    expect(report.files).toBe(34);
+    expect(report.appliedBefore).toEqual(d1.report.appliedBefore);
+    expect(report.appliedNow).toEqual(["0013_claims_live_user_expiry_assistant.sql"]);
+    expect(report.rows).toEqual(d1.report.rows);
+    expect(report.schemaDifferences).toEqual([]);
+    const mine = everything(json.out);
+    const theirs = everything(d1.out);
+    // The tenth row of d1_migrations is written by each import at its own time.
+    mine.d1_migrations = mine.d1_migrations!.slice(0, 9);
+    theirs.d1_migrations = theirs.d1_migrations!.slice(0, 9);
+    expect(mine).toEqual(theirs);
+    expect(mine.users).toHaveLength(2);
+    expect(schema(json.out)).toEqual(schema(d1.out));
+    expect(existsSync(`${json.out}-wal`)).toBe(false);
+    expect(leftovers()).toEqual([]);
+  });
+
+  it("whole numbers are stored as integers, not as the REAL a bound number would be", () => {
+    expect(query(json.out, "SELECT typeof(created_at) AS a, typeof(storage_bytes) AS b, typeof(notify) AS c FROM users LIMIT 1")).toEqual([{ a: "integer", b: "integer", c: "integer" }]);
+    expect(query(json.out, "SELECT typeof(seq) AS t FROM sqlite_sequence")).toEqual([{ t: "integer" }, { t: "integer" }]);
+  });
+
+  it("the full-text table is written from the notes and finds them; sqlite_sequence is taken over, not copied", () => {
+    expect(report.rebuilt).toEqual({ notes_fts: 1 });
+    expect(query(json.out, "SELECT note_id FROM notes_fts WHERE notes_fts MATCH 'zebra'")).toHaveLength(1);
+    expect(report.skipped).toEqual({ "sqlite_sequence (taken over at the end)": 2 });
+    expect(query(json.out, "SELECT name, seq FROM sqlite_sequence ORDER BY name")).toEqual([{ name: "admin_audit", seq: 4 }, { name: "d1_migrations", seq: 10 }]);
+  });
+
+  it("without sqlite_sequence.json the counters are those of the rows", () => {
+    const p = jsonPlace((at) => rmSync(join(at, "sqlite_sequence.json")));
+    importD1(p.at, p.out, MIGRATIONS);
+    expect(query(p.out, "SELECT name, seq FROM sqlite_sequence ORDER BY name")).toEqual([{ name: "admin_audit", seq: 4 }, { name: "d1_migrations", seq: 10 }]);
+  });
+
+  it("a notes_fts.json is not imported; it is held against the rows written from the notes, and only counts are said", () => {
+    const note = rowsOf(JSON_DIR, "notes")[0]!;
+    const row = { note_id: note.id, user_id: note.user_id, title: note.title, body: note.body };
+    const same = jsonPlace((at) => writeFileSync(join(at, "notes_fts.json"), wrangler([row])));
+    const a = importD1(same.at, same.out, MIGRATIONS);
+    expect(a.notes).toEqual(["notes_fts.json: its 1 rows are the rows written again from the source table"]);
+    expect(a.rows.notes_fts).toBe(1);
+    const other = jsonPlace((at) => writeFileSync(join(at, "notes_fts.json"), wrangler([{ ...row, body: "an older body" }, { ...row, note_id: "note_gone" }])));
+    const b = importD1(other.at, other.out, MIGRATIONS);
+    expect(b.notes).toEqual(["notes_fts.json: 2 of its 2 rows are not among the rows written again from the source table, and 1 of those are not in it (kept: the rows written again)"]);
+    expect(b.rows.notes_fts).toBe(1);
+    expect(query(other.out, "SELECT body FROM notes_fts")).toEqual([{ body: note.body }]);
+  });
+
+  it("bytes come as an array of numbers and are stored as a BLOB; lines before the JSON are passed over", () => {
+    const migrations = [{ name: "0001_b.sql", queries: ["CREATE TABLE b (id TEXT PRIMARY KEY, data BLOB, ratio REAL, n INTEGER)"] }];
+    const at = join(dir, `json-${++seq}`);
+    mkdirSync(at);
+    writeFileSync(join(at, "d1_migrations.json"), `a newer version of wrangler is available\n${wrangler([{ id: 1, name: "0001_b.sql", applied_at: "2026-12-04 03:56:21" }])}`);
+    writeFileSync(join(at, "b.json"), wrangler([{ id: "x", data: [0, 255, 16], ratio: 2, n: 9007199254740991 }, { id: "y", data: null, ratio: 0.5, n: -1 }]));
+    const out = join(dir, `out-${seq}.sqlite`);
+    importD1(at, out, migrations);
+    expect(query(out, "SELECT id, hex(data) AS data, typeof(data) AS kind, ratio, typeof(ratio) AS r, n, typeof(n) AS i FROM b ORDER BY id")).toEqual([
+      { id: "x", data: "00FF10", kind: "blob", ratio: 2, r: "real", n: 9007199254740991, i: "integer" },
+      { id: "y", data: "", kind: "null", ratio: 0.5, r: "real", n: -1, i: "integer" },
+    ]);
+  });
+
+  it("the command line takes the directory where it takes the file, and prints the names to write files for", () => {
+    const p = jsonPlace();
+    const lines: string[] = [];
+    expect(main([p.at, p.out], (l) => void lines.push(l))).toBe(0);
+    const text = lines.join("\n");
+    expect(text).toMatch(/\(34 files, one for each table\)/);
+    expect(text).toMatch(/schema: every file has the columns of its table, and no table is without its file/);
+    expect(text).toMatch(/^ +53 {2}in all/m);
+    lines.length = 0;
+    expect(main(["--print-names"], (l) => void lines.push(l))).toBe(0);
+    expect(lines).toEqual(exportTables(MIGRATIONS));
+    expect(lines.map((n) => `${n}.json`).sort()).toEqual(readdirSync(JSON_DIR).filter((n) => n !== "sqlite_sequence.json").sort());
+    const empty = join(dir, `json-${++seq}`);
+    mkdirSync(empty);
+    expect(main([empty, join(dir, "never.sqlite")], () => {})).toBe(2);
+  });
+});
+
+describe("import: what stops a directory, with nothing written", () => {
+  function fails(change: (at: string) => void, message: RegExp, options = {}): string {
+    const { at, out } = jsonPlace(change);
+    let said = "";
+    try {
+      importD1(at, out, MIGRATIONS, options);
+    } catch (e) {
+      expect(e).toBeInstanceOf(ImportError);
+      said = (e as Error).message;
+    }
+    expect(said).toMatch(message);
+    expect(existsSync(out)).toBe(false);
+    expect(leftovers()).toEqual([]);
+    return said;
+  }
+  const rewrite = (table: string, change: (rows: Record<string, unknown>[]) => unknown[]) => (at: string) =>
+    writeFileSync(join(at, `${table}.json`), wrangler(change(rowsOf(at, table))));
+
+  it("a table without its file; no d1_migrations.json", () => {
+    fails((at) => rmSync(join(at, "devices.json")), /the table devices has no file devices\.json: its rows are missing/);
+    fails((at) => rmSync(join(at, "d1_migrations.json")), /no rows of d1_migrations \(d1_migrations\.json\)/);
+  });
+
+  it("a file that holds wrangler's error instead of rows, half a file, two results", () => {
+    fails((at) => writeFileSync(join(at, "items.json"), JSON.stringify({ error: { text: "no such table: items: SQLITE_ERROR" } })), /^items\.json: not the result of a query that succeeded \(it holds an error; the query was refused\)$/);
+    fails((at) => writeFileSync(join(at, "items.json"), readFileSync(join(at, "items.json"), "utf8").slice(0, 300)), /^items\.json: not JSON/);
+    fails((at) => writeFileSync(join(at, "items.json"), JSON.stringify([{ results: [], success: true }, { results: [], success: true }])), /^items\.json: 2 results; one is expected/);
+  });
+
+  it("a file for a table no migration makes", () => {
+    fails((at) => writeFileSync(join(at, "extra.json"), wrangler([{ id: "a" }])), /^extra\.json: the table extra is in no migration/);
+  });
+
+  it("columns that are not the table's, unless that is allowed", () => {
+    const more = rewrite("users", (rows) => rows.map((r) => ({ ...r, nickname: "n" })));
+    fails(more, /users\.json has columns the migrations do not make: nickname \(left out\)/);
+    const less = rewrite("users", (rows) => rows.map(({ always_my_language: _, ...r }) => r));
+    fails(less, /users\.json lacks columns the migrations make: always_my_language \(they get their default\)/);
+    const p = jsonPlace((at) => (more(at), rewrite("devices", (rows) => rows.map(({ name: _, ...r }) => r))(at)));
+    expect(() => importD1(p.at, p.out, MIGRATIONS)).toThrow(/devices\.json lacks columns[^]*users\.json has columns/);
+    const q = jsonPlace(less);
+    const report = importD1(q.at, q.out, MIGRATIONS, { allowSchemaDifference: true });
+    expect(report.schemaDifferences).toHaveLength(1);
+    expect(query(q.out, "SELECT always_my_language AS v FROM users")).toEqual([{ v: 0 }, { v: 0 }]);
+  });
+
+  it("a number JSON cannot carry, a value SQLite does not store, a row unlike the others", () => {
+    fails(rewrite("users", (rows) => [{ ...rows[0], created_at: 2 ** 60 }, rows[1]]), /^users\.json, row 1, column created_at: a whole number too large for JSON to carry exactly$/);
+    fails(rewrite("users", (rows) => [rows[0], { ...rows[1], rules: { a: 1 } }]), /^users\.json, row 2, column rules: a value that is not text, a number, null or bytes$/);
+    fails(rewrite("users", (rows) => [rows[0], { id: rows[1]!.id }]), /^users\.json, row 2: not the columns of the other rows$/);
+  });
+
+  it("a row that cannot be inserted: its file and number, and nothing of the row", () => {
+    const said = fails(rewrite("users", (rows) => [...rows, rows[0]]), /^users\.json, row 3: could not be inserted: UNIQUE constraint failed: users\.\w+$/);
+    expect(said).not.toMatch(/@|usr_/);
+  });
+});
+
+describe("import: which migrations ran is read by name, not by the highest number", () => {
+  // Production: 0001..0009 and 0013. 0010..0012 are on branches that merge later.
+  const later = { name: "0010_later.sql", queries: ["ALTER TABLE users ADD COLUMN later TEXT NOT NULL DEFAULT 'set by 0010'"] };
+  const WITH_0010 = [...MIGRATIONS.slice(0, 9), later, MIGRATIONS[9]!];
+  const row13 = { id: 10, name: "0013_claims_live_user_expiry_assistant.sql", applied_at: "2026-12-04 05:00:00" };
+  const sql13 = `${D1}\nINSERT INTO "d1_migrations" ("id","name","applied_at") VALUES(10,'${row13.name}','${row13.applied_at}');\n`;
+  const json13 = (at: string) => writeFileSync(join(at, "d1_migrations.json"), wrangler([...rowsOf(at, "d1_migrations"), row13]));
+
+  it("an export that has 0013: nothing is left to apply, in either form, and 0013 is not run a second time", () => {
+    const a = run(sql13);
+    const p = jsonPlace(json13);
+    const b = importD1(p.at, p.out, MIGRATIONS);
+    for (const [report, out] of [[a.report, a.out], [b, p.out]] as const) {
+      expect(report.appliedBefore).toHaveLength(10);
+      expect(report.appliedNow).toEqual([]);
+      expect(query(out, "SELECT name, applied_at FROM d1_migrations WHERE id = 10")).toEqual([{ name: row13.name, applied_at: row13.applied_at }]);
+      expect(query(out, "SELECT count(*) AS n FROM sqlite_schema WHERE name = 'claims_live_user_expiry_assistant'")).toEqual([{ n: 1 }]);
+    }
+    expect(everything(a.out)).toEqual(everything(p.out));
+  });
+
+  it("an export that has 0013 and not a file with a smaller number: that file, and only it, is applied", () => {
+    const p = jsonPlace(json13);
+    const a = place(sql13);
+    for (const [report, out] of [[importD1(a.sql, a.out, WITH_0010), a.out], [importD1(p.at, p.out, WITH_0010), p.out]] as const) {
+      expect(report.appliedNow).toEqual(["0010_later.sql"]);
+      expect(query(out, "SELECT name FROM d1_migrations ORDER BY id").map((r: any) => r.name)).toEqual([...MIGRATIONS.map((m) => m.name), "0010_later.sql"]);
+      expect(query(out, "SELECT later FROM users")).toEqual([{ later: "set by 0010" }, { later: "set by 0010" }]);
+    }
+  });
+
+  it("an export that stopped at 0009: both are applied, in the order of their names", () => {
+    expect(run(D1).report.appliedNow).toEqual(["0013_claims_live_user_expiry_assistant.sql"]);
+    const a = place(D1);
+    expect(importD1(a.sql, a.out, WITH_0010).appliedNow).toEqual(["0010_later.sql", "0013_claims_live_user_expiry_assistant.sql"]);
+  });
+});
+
+describe("import: nothing of a row is in what it says", () => {
+  const SECRET = "fetch-key-5ecret";
+  it("a statement that breaks off in the middle of a row", () => {
+    const { sql, out } = place(`${D1}\nINSERT INTO "core_state" ("key","value") VALUES('fetch.settings','${SECRET}' oops '${SECRET}');\n`);
+    let said = "";
+    try {
+      importD1(sql, out, MIGRATIONS);
+    } catch (e) {
+      said = (e as Error).message;
+    }
+    expect(said).toMatch(/^line 409: a row of core_state could not be inserted: /);
+    expect(said).not.toContain(SECRET);
+    expect(said).not.toContain("oops");
+  });
+
+  it("a line that is not SQL at all, and the report of an import that worked", () => {
+    const { sql, out } = place(`${D1}\n${SECRET} is not a statement;\n`);
+    expect(() => importD1(sql, out, MIGRATIONS)).toThrow(/^line 409: not a statement of an export$/);
+    const good = place(`${D1}\nINSERT INTO "core_state" ("key","value","updated_at") VALUES('fetch.settings','${SECRET}',1);\n`);
+    const lines: string[] = [];
+    expect(main([good.sql, good.out], (l) => void lines.push(l))).toBe(0);
+    expect(lines.join("\n")).not.toContain(SECRET);
+    expect(lines.join("\n")).not.toMatch(/@example\.com|usr_/);
   });
 });

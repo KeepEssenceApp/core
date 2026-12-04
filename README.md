@@ -198,16 +198,38 @@ npm ci && npm run build        # 产出 dist/：index.html、assets/、sw.js、m
 
 ### 从 V1 迁数据库
 
-`node dist/import-d1.mjs <导出的 .sql> <要写出的 core.sqlite>`（`npm run build:node` 之后就有；`--migrations` 缺省是 `./migrations`）。输入是 `wrangler d1 export` 写出的 SQL 文件，输出是 V2 用的 SQLite 文件。做法和依据写在 `src/node/import-d1.ts` 开头，要点：
+`node dist/import-d1.mjs <导出> <要写出的 core.sqlite>`（`npm run build:node` 之后就有；`--migrations` 缺省是 `./migrations`；只需要 Node 和仓库，不需要 wrangler）。输出是 V2 用的 SQLite 文件。做法和依据写在 `src/node/import-d1.ts` 开头，要点：
 
-- **导出要逐张表点名。** 库里有全文检索的虚拟表 `notes_fts`（0002），D1 对这样的库整库导出直接报错：`cannot export databases with Virtual Tables (fts5)`。办法是用 `--table` 把其余的表逐张列出来，名单由工具从迁移文件算出：
+- **导出文件按密钥对待，用完删除。** 里面有明文的取页服务密钥（`core_state` 表）、登录验证码和全部用户内容。工具自己不把任何一行的内容打出来：报告和报错里只有表名、列名、行号（SQL 文件的第几行、JSON 文件的第几条）和计数；SQLite 的语法错误会引用出错处的原文，这一段也去掉了。
+- **`<导出>` 有两种形式，都能读，结果是同一个库**（同一个 V1 库的两种导出，导入后逐表逐行逐值、连同每个值的存储类型比较过，没有不同）：
+
+  （a）**一个 SQL 文件**，`wrangler d1 export` 写的。库里有全文检索的虚拟表 `notes_fts`（0002），Cloudflare 的文档写明这样的库不支持标准导出，所以首选是：
 
   ```sh
-  wrangler d1 export keepessence-core --remote --output export.sql $(node dist/import-d1.mjs --print-tables)
+  wrangler d1 export keepessence-core --remote --output export.sql --compatibility sqlite3_cli_only
   ```
 
-  本机验证用的是 `--local`。对线上库这样导出能不能绕过这个报错，本机验证不了（不碰线上），演练时要先确认；不行的话退路是 `--compatibility sqlite3_cli_only`（等同 `sqlite3 .dump` 的格式，只支持 `--remote`），这种格式工具也能读，测试用同一个库的 `sqlite3 .dump` 覆盖了。
-- **表结构不取导出文件的，取迁移文件的。** `--table` 的导出里一条索引都没有（V1 有 26 条），虚拟表也没有。工具先从导出文件的 `d1_migrations` 读出线上跑到了哪一步，用这些迁移文件建好表、索引和 `notes_fts`，再只执行导出文件里的 `INSERT`；导出文件里的每条 `CREATE TABLE` 都拿来和迁移建出的表比对，不一样就停下（说明线上的表被手工改过），`--allow-schema-difference` 才继续。结构里该有的表在导出里缺了（`--table` 漏列）也算不一致。
+  它的输出等同 `sqlite3 .dump`：整库，含每条索引、`d1_migrations`、虚拟表的影子表，末尾用 `PRAGMA writable_schema=ON` 加一条 `INSERT INTO sqlite_schema` 登记 `notes_fts`。**对线上库这条命令是成功的**（2026-12-04 由 V1 那边实测：4.5 秒，1.67 MB）。工具读它时，建表、建索引的语句只比对不执行，`notes_fts` 及其影子表的语句、`sqlite_schema` 那一条、`PRAGMA`、`BEGIN`/`COMMIT` 全部跳过，执行的只有普通表的 `INSERT`。这个选项 wrangler 4.167 只接受 `--remote`（对本地库报 `--compatibility sqlite3_cli_only is only supported for remote exports`），所以本机的测试和走查用的是同一个库的 `sqlite3 .dump`（`test-node/fixtures/sqlite3-dump.sql`），**线上那份真实输出本机没有读过**。D1 自己的格式（`--table` 逐张点名，名单用 `node dist/import-d1.mjs --print-tables` 打出）工具也能读。
+
+  **有了这份整库 SQL，更直接的办法是不经过这个工具**：`(umask 077; sqlite3 core.sqlite < export.sql)` 把它原样导成库文件，V2 在它上面启动，按 `d1_migrations` 里没有的文件名补跑迁移。这是首选，本工具是退路（导出只能逐表、或直接导出来的库起不来时用）。两者的区别：直接导入照搬线上的表结构和全文索引，不做比对；本工具用迁移文件建结构、逐表核对行数、重建全文索引。本机用 sqlite3 3.54 把上面那份 `.dump` 直接导入过：退出码 0，`integrity_check` 是 `ok`，全文检索能查到。那份 `.dump` 里换行是用 `unistr()` 写的，sqlite3 命令行 3.50 起才认；线上导出是否也这样写没有见过，服务器上的 sqlite3 版本先看一眼。
+
+  （b）**一个目录，每张表一个 `<表名>.json`**，SQL 导出被拒时的退路。每个文件是一次查询的原样输出：
+
+  ```sh
+  mkdir export && for t in $(node dist/import-d1.mjs --print-names) sqlite_sequence; do
+    wrangler d1 execute keepessence-core --remote --json --command "SELECT * FROM $t" > export/$t.json
+  done
+  ```
+
+  `--print-names` 打出的是 32 张普通表加 `d1_migrations`，一行一个。格式是 wrangler 4.167 对本地库实际打出来的：`[{"results":[{列名: 值, …}, …],"success":true,"meta":{…}}]`；查询失败时 wrangler 写的是 `{"error":{…}}`，这样的文件工具拒收并点名。做法：先用迁移文件建好空库，再按表把行灌进去。
+  - 每个文件的列必须正好是那张表的列，每张表都要有文件（`d1_migrations.json` 没有就不知道线上跑到哪一步，直接停）；多列、少列、缺文件都算“和迁移不一致”，停下，`--allow-schema-difference` 才继续。
+  - JSON 里整数和小数是同一种数：整数按 `INTEGER` 存回去，其余照原样；`BLOB` 是字节数组（现在的表里没有 `BLOB` 列）。超过 2^53 的整数 JSON 带不准，遇到就停（现在最大的是毫秒时间戳）。
+  - `sqlite_sequence.json` 可有可无：有就把 `AUTOINCREMENT` 的计数对齐到线上的值，没有就是已导入行的最大值。
+  - `notes_fts` 不从输入读，从 `notes` 重建（见下表）。目录里如果也放了 `notes_fts.json`（D1 不能导出它，但 `SELECT * FROM notes_fts` 本机是能查的），工具不导入它，只拿它和重建的结果比一下，报告里写一句行数是否一致。
+  - **33 次查询不是同一个时间点。** 导出期间 V1 还在写的话，各表之间可能对不上。要在 V1 停写之后导。
+- **`d1_migrations` 这张表一定要带上。** 它记着线上跑过哪些迁移。没有它，本工具直接停（不知道数据属于哪一版结构）；把一个没有这张表的库文件直接交给 V2，V2 会把迁移从头跑一遍，在第一个文件上就失败、起不来（`table users already exists`）。整库导出自带它；逐表导出时别把它漏了（`--print-tables`、`--print-names` 的名单里都有它）。
+- **写出的库文件权限是 0600**，不看 umask（导入过程中的临时文件也是）。它和导出文件装的是同样的东西。
+- **表结构不取导出文件的，取迁移文件的。** `--table` 的导出里一条索引都没有（V1 有 26 条），虚拟表也没有，JSON 里更是只有行。工具先从导出的 `d1_migrations` 读出线上跑过哪些迁移，用这些迁移文件建好表、索引和 `notes_fts`，再只执行导出文件里的 `INSERT`（或灌 JSON 的行）；导出文件里的每条 `CREATE TABLE` 都拿来和迁移建出的表比对，不一样就停下（说明线上的表被手工改过），`--allow-schema-difference` 才继续。结构里该有的表在导出里缺了（`--table` 漏列）也算不一致。
 - **跳过的内容和依据**（每一类跳过了多少条，结果里都列出）：
 
   | 导出文件里的 | 怎么处理 | 依据 |
@@ -218,14 +240,15 @@ npm ci && npm run build        # 产出 dist/：index.html、assets/、sw.js、m
   | 名字以 `_cf_` 开头的表（`_cf_KV`、`_cf_METADATA`） | 整张跳过 | D1 自己的内部表。这个前缀是 D1 保留的：它的导出代码自己就跳过这些表（miniflare 的 `dumpSql.ts`，和线上是同一份逻辑），用户的语句碰这些名字会被拒绝。里面没有应用的数据 |
   | `sqlite_sequence` | 不照搬，导入完再对齐 | SQLite 给 `AUTOINCREMENT` 列记的计数（`d1_migrations.id`、`admin_audit.seq`）。只往高处对齐，不会低于已导入的行 |
   | `sqlite_stat1` 等、`ANALYZE` | 跳过 | 查询计划用的统计，是从数据算出来的，不是数据 |
-  | `notes_fts` 和它的影子表（`notes_fts_data`、`_idx`、`_content`、`_docsize`、`_config`），以及 `INSERT INTO sqlite_schema …` | 跳过，导入后从 `notes` 重新写入 | D1 导不出虚拟表。写入的四列和核心保存笔记时写的一样（`services/notes.ts`） |
+  | `notes_fts` 和它的影子表（`notes_fts_data`、`_idx`、`_content`、`_docsize`、`_config`），以及 `INSERT INTO sqlite_schema …` | 跳过，导入后从 `notes` 重新写入 | 这张表没有触发器，只由代码写：保存笔记时 `services/notes.ts` 写一行 `(note_id, user_id, title, body)`，值就是这条笔记自己的四个字段；笔记没有修改和单独删除，另外唯一动它的是删账户（连同 `notes` 一起按 `user_id` 删）。重建用的是同样的四列、同样的值，按 `notes` 的顺序。代码里那次写入失败是被吞掉的，所以线上可能比重建的少几行，不会多 |
   | `d1_migrations` | **保留** | 不是 D1 的内部表，是 wrangler 记迁移进度的表；V2 的迁移（`src/node/migrate.ts`）用同一张表、同样的列，所以能接着往下跑 |
-  | 其他任何语句（`UPDATE`、`DELETE`、`DROP`、`ALTER` …） | 停下并报行号 | 导出文件里不该有 |
+  | 其他任何语句（`UPDATE`、`DELETE`、`DROP`、`ALTER` …） | 停下并报行号（只报行号和语句的第一个关键字） | 导出文件里不该有 |
 
-- **补跑迁移**：导入完，没跑过的迁移照服务启动时的同一段代码补上（线上停在 0009，补的是 0013）。
+- **迁移进度按“哪些文件没跑过”算，不按最大编号。** 线上是 0001–0009，可能加 0013；0010–0012 在还没合并的分支上，编号更小、以后才来。导入完，`d1_migrations` 里没有名字的迁移文件照服务启动时的同一段代码（`src/node/migrate.ts`，逐个文件名比对）补上：导出停在 0009 就补 0013；已经有 0013 就一个都不补（报告里是 `migrations applied now (0): none`）；以后仓库里多了 0010–0012，补的就正好是这三个，0013 不重跑。两种状态、两种输入都在本机走过（`test-node/migrate.test.ts`、`test-node/import-d1.test.ts`）。
 - **检查**：每张表“执行了多少条 INSERT”和“表里有多少行”必须相等；`PRAGMA integrity_check` 必须是 `ok`；`PRAGMA foreign_key_check` 不能有结果（现在的表结构里一条外键都没有声明，这项眼下查不出东西，留着是为了以后）；最后打印每张表的行数。
 - **可以重复运行**：目标文件已经在（或者旁边有它的 `-wal`、`-shm`）就拒绝，什么都不动，退出码 2；加 `--overwrite` 才替换。全程写在 `<目标>.importing` 里，全部检查通过才改名成目标文件，中途失败不留下任何文件，退出码 1。**导入时服务不能开着用这个文件。**
-- 整个导出文件一次读进内存。测试用户的量没有问题；文件到几百 MB 时要改成分段读。
+- 没有主键是整数的表，行在 SQLite 里的 `rowid` 两种导出都不带，导入后按原来的顺序重新编号。代码里用到 `rowid` 的地方（反馈的转发顺序和后台反馈列表的翻页序号、邀请列表的并列排序）只依赖先后，先后不变；反馈的翻页序号本身在中间删过行时会变小。
+- 整个导出一次读进内存。测试用户的量没有问题；文件到几百 MB 时要改成分段读。
 
 ### 从 V1 迁文件
 

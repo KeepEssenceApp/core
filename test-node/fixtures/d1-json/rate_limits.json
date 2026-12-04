@@ -1,0 +1,28 @@
+[
+  {
+    "results": [
+      {
+        "key": "sign-in:d4481dd56f1c882efc19c0dc393e8894",
+        "win": 2993927,
+        "count": 2,
+        "expires_at": 1796356800000
+      },
+      {
+        "key": "save:dev_Ztd9JK5gViEVOT5P",
+        "win": 29939276,
+        "count": 4,
+        "expires_at": 1796356620000
+      },
+      {
+        "key": "save:dev_20fjbB4sUdEs_-IZ",
+        "win": 29939276,
+        "count": 2,
+        "expires_at": 1796356620000
+      }
+    ],
+    "success": true,
+    "meta": {
+      "duration": 0
+    }
+  }
+]
