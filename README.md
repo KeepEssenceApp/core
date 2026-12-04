@@ -377,4 +377,6 @@ Workers 免费档每次调用只有很少的 CPU 时间和 50 次数据库查询
 
 ## 参与
 
+版本由 `main` 上的提交信息决定，在 `main` 的检查（`ci`）通过之后发布（`.github/workflows/release.yml`），而且**只从检查通过的那个提交发布**：发布的那一刻 `main` 已经又往前走了的话，这一次什么都不发，等后一个提交自己的检查通过时一起发。所以 `main` 上后一个提交的检查没过时，前一个提交也发不出去，要等 `main` 上再有一个检查通过的提交。
+
 见 [贡献指南](https://github.com/KeepEssenceApp/.github/blob/main/CONTRIBUTING.md)。安全问题见 [安全说明](https://github.com/KeepEssenceApp/.github/blob/main/SECURITY.md)。许可证：[AGPL-3.0](LICENSE)。

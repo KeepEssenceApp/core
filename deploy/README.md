@@ -321,7 +321,7 @@ sudo ls -la /srv/keepessence/data                            # 目录 drwx------
     v1.12.16/
 ```
 
-`deploy/.env` 的 `KE_WEB_DIR` 记着现在服务的是哪个目录，`KE_WEB_DIR_BEFORE` 记着上一个。三件事都由 `deploy/web.sh` 做（宿主机上只用到 `curl`、`tar`、`sha256sum`、`flock` 和 docker；不用 git、rsync、Node，也不用 `sudo`：目录里的活是在应用镜像的一个容器里以 `10001:10001` 做的，没有网络，只有 `web-releases` 可写）：
+`deploy/.env` 的 `KE_WEB_DIR` 记着现在服务的是哪个目录，`KE_WEB_DIR_BEFORE` 记着上一个。三件事都由 `deploy/web.sh` 做（宿主机上只用到 `curl`、`tar`、`gzip`、`sha256sum`、`flock` 和 docker；不用 git、rsync、Node，也不用 `sudo`：目录里的活是在应用镜像的一个容器里以 `10001:10001` 做的，没有网络，只有 `web-releases` 可写）：
 
 ```sh
 cd /srv/keepessence/app
@@ -343,20 +343,23 @@ deploy/web.sh list                            # 有哪些版本；哪个是 .env
 deploy/web.sh prune --dry-run                 # 清理旧版本之前先看会删哪些；去掉 --dry-run 才删
 ```
 
-- **`fetch` 依次做**：匿名下载（只走 https）→ sha256 对不上就停，不解包 → 解到临时目录 → 检查顶层有 `index.html`，没有 `_headers`、`_redirects`、`.assetsignore`、`_worker.js`（有这些或没有 `index.html`，服务拒绝启动，见仓库 README 的“同一个域名下的网页和接口”），里面只有文件和目录（没有符号链接），`version.json` 写的是 `{"name":"keepessence-web","version":"<不带 v 的 tag>","commit":"<40 位提交号>"}`（名字不对、版本不是这个 tag、提交号不是 40 位十六进制，都拒绝）→ 以 `10001:10001` 拷进 `web-releases/.tmp-<tag>`，改成只读，再改名成 `web-releases/<tag>`。哪一步不对都以退出码 1 结束，不留东西。**`web-releases/<tag>` 已经在了就拒绝，不覆盖**：先弄清它为什么在（`list` 看谁在用）。
-- **`use` 就是 `deploy/upgrade.sh --web <目录>`**（重叠切换，和“同一个镜像再起一遍”是同一个动作，只是新颜色挂的是新目录），切换成功之后由 `upgrade.sh` 在写 `KE_TAG` 的同一处把 `KE_WEB_DIR` 写进 `deploy/.env`，原来的值记成 `KE_WEB_DIR_BEFORE`。然后打印新应用启动日志里的那一行（`web app: 18 files, … bytes, version 1.12.15, read from /web`）、它挂的目录和 `version.json`。从外面核对：`curl -s https://<主机名>/version.json`，或 `/admin/overview` 的 `config.web_version`。
-- **新目录有问题（没有 `index.html`、读不了、不存在）**：新颜色起不来，被停掉，退出码 1；旧颜色一直在服务，发的还是原来的网页，`deploy/.env` 没变。
+- **`fetch` 依次做**：先看应用的镜像和 `web-releases` 在不在 → 匿名下载（只走 https，最多 50 MB）→ sha256 对不上就停，不解包 → 解开之后超过 200 MB 的不解（解之前过一遍 gzip 数出来的，不落盘）→ 解到临时目录 → 检查顶层有 `index.html`，没有 `_headers`、`_redirects`、`.assetsignore`、`_worker.js`（有这些或没有 `index.html`，服务拒绝启动，见仓库 README 的“同一个域名下的网页和接口”），里面只有文件和目录（没有符号链接），`version.json` 是 `{"name":"keepessence-web","version":"<不带 v 的 tag>","commit":"<40 位提交号>"}`：**真的按 JSON 解析**（在应用镜像的一个容器里用 node，文件从标准输入给它，没有网络、什么都不挂），不是 JSON、不是一个对象、名字不对、版本不是这个 tag、提交号不是 40 位小写十六进制，都拒绝；只是文字里含这几个词的不算 → 以 `10001:10001` 拷进 `web-releases/.tmp-<tag>`，改成只读，再改名成 `web-releases/<tag>`。哪一步不对都以退出码 1 结束，不留东西。**`web-releases/<tag>` 已经在了就拒绝，不覆盖**：先弄清它为什么在（`list` 看谁在用）。
+- **`fetch` 的两个上限和临时目录**：`KE_WEB_MAX_DOWNLOAD_MB`（缺省 50）、`KE_WEB_MAX_UNPACKED_MB`（缺省 200），环境变量，单位 MB。临时目录（下载的包和解开的内容）设了 `KE_WEB_TMP` 就建在那里；没设时建在 `web-releases` 旁边（同一个文件系统；执行的人在那里能写的话），否则建在 `deploy/` 里。**不放 `/tmp`**（可能是内存盘），除非 `KE_WEB_TMP` 指过去。名字是 `.web-fetch.<随机>`，`fetch` 不管怎么结束都删掉它，包里的目录是什么权限（哪怕 000）都删得掉；`fetch` 被杀掉留下的，下一次 `fetch` 开始时清掉。
+- **`use` 就是 `deploy/upgrade.sh --web <目录>`**（重叠切换，和“同一个镜像再起一遍”是同一个动作，只是新颜色挂的是新目录），切换成功之后由 `upgrade.sh` 在写 `KE_TAG` 的同一处把 `KE_WEB_DIR` 写进 `deploy/.env`，原来的值记成 `KE_WEB_DIR_BEFORE`。`.env` 这一次要改的几行（`KE_TAG`、`COMPOSE_PROFILES`、`KE_WEB_DIR`、`KE_WEB_DIR_BEFORE`）**一次写完**：写进同一个目录里的一份拷贝，落盘，再改名顶替原文件（权限和属主不变），所以不会有“写了前两行、后两行没写”的 `.env`。然后打印新应用启动日志里的那一行（`web app: 18 files, … bytes, version 1.12.15, read from /web`）、它挂的目录和 `version.json`。从外面核对：`curl -s https://<主机名>/version.json`，或 `/admin/overview` 的 `config.web_version`。
+- **新目录有问题（没有 `index.html`、读不了、不存在）**：新颜色起不来，被停掉，退出码 1；旧颜色一直在服务，发的还是原来的网页，`deploy/.env` 没变。目录不存在时 docker 根本不启动容器，脚本在 docker 的原话（`bind source path does not exist`）后面补一句 `core-<颜色> (<标签>) served all along; nothing was changed`。
+- **`--web` 只收“就是一条路径”的绝对路径**：字母、数字和 `. _ @ + -`，末尾没有 `/`，中间没有 `.` 或 `..` 这样的段（`prune` 按路径的最后一段认目录，`…/v1.12.15/.` 它认不出来）。`.env` 里**原来的** `KE_WEB_DIR` 要被记成 `KE_WEB_DIR_BEFORE`，所以带 `--web` 时它也要过同一条规则：不合（带空格、`|`、`&`、末尾有 `/`……）就在动任何东西之前拒绝，把那一行手工改对（`deploy/web.sh list` 看现在挂的是哪个目录）再来。
+- **带着 `--web` 的升级被打断了，重跑时也要带同一个 `--web <目录>`**（`deploy/web.sh use <同一个 tag>` 就是）。`KE_WEB_DIR` 和 `KE_TAG` 一样，要到成功的最后一步才写；不带 `--web` 重跑，新起的应用挂的是 `.env` 里还没改的那个目录，等于悄悄退回了旧网页。
 - **`--web` 不和 `--stop-first` 一起用**（脚本直接拒绝；从单容器的布局迁过来的那一次也拒绝，它本身就是先停后起）。理由：先停后起的路上，新镜像起不来时是原来的镜像在新颜色上顶上、请求一直被按着；带着新网页的话，要么旧镜像顶上时带的是新网页，要么得连网页一起换回去，而且“起不来”分不清是镜像的事还是目录的事，这些都发生在调用方等着的时候。重叠切换里同样的问题不用任何人等就查出来了。所以分两步：先 `deploy/upgrade.sh --stop-first <标签>`，再 `deploy/web.sh use <tag>`。
 - **核心和网页一起换**：没有重建表的迁移时可以一步，`deploy/upgrade.sh --web /srv/keepessence/web-releases/<tag> <标签>`。新网页要用到核心的新接口时，分开做就**先升核心，再换网页**；回退反过来，先退网页，再退核心。`deploy/upgrade.sh <标签>`（不带 `--web`）不动网页：它读的是 `.env` 里的 `KE_WEB_DIR`。
 - **每次换网页都换了一次应用进程**：代理重新加载的那一瞬间可能有个别请求被断开，旧进程 40 秒内没做完的后台的活会被打断、下一轮重做（见“容器是怎么跑的”）。所以不必每个 tag 都上线。
-- **`prune` 不会删**：`.env` 的 `KE_WEB_DIR` 指着的、`KE_WEB_DIR_BEFORE` 记着的、这台机器上任何容器（在跑的和停着的，包括演练那一套的）挂着的；其余的里面再留最新的 2 个（`--keep N` 可改）。`.env` 指着的目录没了，应用下次起不来，备份的一次性命令（它挂的是同一组目录）也起不来。升级正在跑的时候 `prune` 拒绝执行。
+- **`prune` 不会删**：`.env` 的 `KE_WEB_DIR` 指着的、`KE_WEB_DIR_BEFORE` 记着的、这台机器上任何容器（在跑的和停着的，包括演练那一套的）挂着的；其余的里面再留最新的 2 个（`--keep N` 可改，N 是 0 到 9999；别的写法在动任何东西之前拒绝）。有人手放在 `web-releases` 里的符号链接按名字和别的一样算，删它就是删这个链接：不跟过去，不改也不读它指的东西。`.env` 指着的目录没了，应用下次起不来，备份的一次性命令（它挂的是同一组目录）也起不来。升级正在跑的时候 `prune` 拒绝执行。
 - 已经打开的页面继续跑旧的 JS，直到刷新。切换之后旧版本的带哈希名的文件不在了，请求它们拿到的是 `index.html`（单页回退，200 加 `text/html`，不是 404：核对上线时别把它当成“文件取到了”，看 `Content-Type`）；网页自己会重新载入一次。
 
 **不要往正在用的目录里换文件**（`rsync`、`cp` 进 `KE_WEB_DIR` 指的目录，或者把一个版本目录删了重建）。服务只在启动时把网页读进内存一次，所以换了文件当时看不出变化；但这些文件会在这个容器下一次重启时生效，不管那次重启是谁、为什么触发的（崩溃、内存超限、机器重启），重启要是撞在拷贝中途，读到的是半套文件。新版本只进新目录，上线只经 `use`。同样的理由不用符号链接当 `KE_WEB_DIR`：Docker 在容器每次启动时重新解析挂载源，链接一翻，下一次计划外的重启就把新版本发出去了，`docker inspect` 里还看不出实际读的是哪一版。
 
 ### Release 没有附件的旧版本怎么办
 
-web 仓库从开始带附件的那个版本起才能用 `fetch`。更早的 tag（比如要退回 v1.12.14），或者附件还没有的时候非上不可的版本，在容器里从那个提交的源码构建，再照同样的规矩放进版本目录（web v1.12.15 就是这样备的）。这是手工的路，`fetch` 做的每一项检查都要自己做；需要 `sudo`，构建时要连 npm。
+web 仓库从开始带附件的那个版本起才能用 `fetch`。更早的 tag（比如要退回 v1.12.14），或者附件还没有的时候非上不可的版本，可以这样备：在容器里从那个提交的源码构建，再照同样的规矩放进版本目录。这是手工的路，`fetch` 做的每一项检查都要自己做；需要 `sudo`，构建时要连 npm；用到的只有 `curl`、`tar`、`cp`、`chown`、`chmod`、`mv` 和 docker，不需要 rsync，也不需要 git。web v1.12.15 是在还没有 `web.sh` 的时候照这个办法手工备的：容器里 `npm ci && npm run build`，核对文件数、字节数（17 个文件、723,109 字节）和整包的指纹，`cp -R` 之后 `chown`、`chmod`（属主 10001，目录 700、文件 600），最后 `mv -T` 改名到位。
 
 ```sh
 TAG=v1.12.14; COMMIT=b7b87bf482101df6e5cbf005ee7f29da511d0349   # 那个 tag 的完整提交号，由定下这次上线的人给
@@ -570,6 +573,8 @@ docker run --rm keepessence-core:test npm run test:node
 docker image rm keepessence-core:test
 ```
 
+这个镜像里没有 `curl`，所以 `test-node/deploy.test.ts` 里要真的下载一个包的 5 条（名字以 `fetch:` 开头的）在这里被跳过，测不到；`deploy/web.sh fetch` 本来也是在宿主机上跑的，这 5 条在有 `curl` 的机器上跑（开发机、CI）。不为它往镜像里装 `curl`。
+
 ## 正式切换：打开隧道
 
 隧道是在 Cloudflare 一侧管理的那种（只有一个令牌，这里没有配置文件）。在 Cloudflare 的隧道设置里把公开主机名指到服务 `http://app:8801`。
@@ -596,8 +601,11 @@ $C stop cloudflared                                       # 关掉对外的入�
 | 检出目录（`deploy/.env`、`deploy/app.env`、`proxy/upstream`、升级的锁都在它里面） | `/srv/keepessence/app` | `/srv/keepessence-drill/app` |
 | compose 项目名（容器名和网络名的前缀） | `keepessence`（compose 文件里的 `name:`） | `keepessence-drill`（演练的 `deploy/.env` 里的 `COMPOSE_PROJECT_NAME`） |
 | 三个目录 | `/srv/keepessence/{data,web,backups}` | `/srv/keepessence-drill/{data,web,backups}` |
+| 网页的版本目录 | `/srv/keepessence/web-releases` | `/srv/keepessence-drill/web-releases` |
 | 宿主机端口 | `127.0.0.1:8801` | `127.0.0.1:8811`（演练的 `deploy/.env` 里的 `KE_PORT`） |
 | 隧道 | 线上的隧道和主机名 | 另建的一条隧道、它自己的令牌、测试主机名 |
+
+**演练和线上各用各的 `web-releases`。** `deploy/web.sh` 缺省用 `KE_DATA_DIR` 旁边的那个，两套的数据目录不同，自然就分开了；不要用 `KE_WEB_RELEASES` 把演练指到线上的那个目录上。`prune` 只读它自己那份 `deploy/.env`：两套共用一个目录时，从一边 `prune`，另一边 `.env` 里记着、但这会儿没有容器挂着的那个版本（它的 `KE_WEB_DIR_BEFORE`，回退要用的）可能被删掉。
 
 **项目名是要害。** compose 靠项目名认哪些容器是自己的，而 compose 文件里写死了 `name: keepessence`。第二个检出目录不改项目名的话，在它里面 `$C ps -a` 列出来的就是线上的容器，`$C up -d` 或 `deploy/upgrade.sh` 会按演练目录的设置把线上的容器重建一遍。`deploy/.env` 里的 `COMPOSE_PROJECT_NAME` 盖过 compose 文件里的 `name:`（`baf1e5c` 那一版的 compose 文件同样），`$C` 和 `deploy/upgrade.sh` 读的都是这个文件，所以写这一行就够，不用改命令。**第 3 步的核对不过，不要往下做。**
 
@@ -738,6 +746,8 @@ sudo rm -rf /srv/keepessence-drill                    # 演练的数据、备份
 没得到应答的都是代理重新加载那一瞬间被关掉的连接（调用方看到连接被关，不是 5xx），和“容器是怎么跑的”里写的一样。切换的那一刻，拿到旧首页、紧接着去取它引用的文件、而这时已经切过去的请求，七步里一共 2 个，拿到的是首页（单页回退），浏览器里就是重新载入一次。另外核对了：`fetch` 对同一个 tag 第二次、sha256 不对、顶层有 `_headers`、有符号链接、没有 `index.html`、`version.json` 的版本不是这个 tag、没有这个 Release 这七种情况都拒绝，退出码 1，`web-releases` 里和临时目录里什么都没留下；版本目录是 `10001:10001`、目录 500、文件 400，10001 自己也写不进去；切换之后新容器的挂载源就是版本目录，启动日志那一行、`/version.json`（`application/json`）和 `/admin/overview` 的 `config.web_version` 都是新版本；`prune` 留下了 `.env` 指着的、上一个、容器挂着的和其余里最新的两个，升级正在跑时拒绝执行，清理之后备份用的一次性容器照常起得来。
 
 web#100 合并之后（web `main` `8146f43a`）又核对了一遍格式：用 web 仓库自己的打包脚本（`dev/release-tarball.mjs`）在那个提交上做出 `keepessence-web-v1.12.16.tar.gz` 和它的 `.sha256`（18 个文件；`sha256sum -c` 通过），`web.sh fetch v1.12.16 <那个数>` 用真的 docker 把它放进了 `web-releases/v1.12.16`（`10001:10001`，目录 500、文件 400，`version.json` 的三项原样）。“宿主机上没有 git 时”的那个函数在本机（x86_64）对着公开的核心仓库走了一遍 `clone`、`checkout --detach`、`fetch`、`diff --stat … -- migrations/`、`rev-parse --short`：结果和宿主机的 git 读同一个目录得到的一样，文件属主是目录的属主。
+
+复核之后改的几处（`prune --keep`、`.env` 一次写完、符号链接、`version.json` 按 JSON 解析、两个上限和临时目录）由 `test-node/deploy.test.ts` 守着：两个脚本在一份临时拷贝里真的跑，`docker` 换成一个记下每次调用的替身，容器里跑的那几段脚本和 node 的检查在本机原样执行。另外用真的 docker 和一个已有的应用镜像（x86_64）看过：包里带一个权限 000 的目录时 `fetch` 照常放进 `web-releases/<tag>`（目录 500、文件 400），临时目录没有留下；`version.json` 只是含那几个词的文字时回 `version.json is not JSON`、退出码 1；`prune --keep 99999999999999999999 --dry-run` 被拒绝、退出码 1；`web-releases` 里指向另一个版本目录的符号链接被 `prune` 删掉之后，那个版本目录的内容和权限没变。带着这些改动的七步走查没有重跑。
 
 没有在这次走查里核对的：从 GitHub 真的下载一个 Release 附件（web 仓库还没有带附件的版本；`fetch` 的下载那一行只在 `file://` 上跑过）；arm64；经过隧道；容器里的 git 在服务器上（那里检出目录的属主、能不能拉到 `alpine/git:v2.54.1` 没有看过）。
 
