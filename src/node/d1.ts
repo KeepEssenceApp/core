@@ -388,6 +388,23 @@ export function inspectDatabase(path: string): DatabaseSummary {
   }
 }
 
+/**
+ * Folds the log of the database at `path`, which nothing has open, into the file, so that the file alone is the
+ * database. A file that is no database, or a damaged one, is left as it is.
+ */
+export function settleDatabase(path: string): void {
+  try {
+    const db = new DatabaseSync(path);
+    try {
+      db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    } finally {
+      db.close();
+    }
+  } catch {
+    // Nothing to fold in.
+  }
+}
+
 /** Whether another connection, a running service, has the database at `path` open. */
 export function databaseInUse(path: string): boolean {
   const db = new DatabaseSync(path);
