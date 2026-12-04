@@ -6,7 +6,8 @@
 //   HOST            default 127.0.0.1: only this machine can connect. Listening on any other address has to be
 //                   asked for here.
 //   DATA_DIR        default ./data; holds core.sqlite and files/ unless DB_PATH or FILES_DIR say otherwise. Made 0700
-//                   at every start, and the database file 0600 (data-dir.ts).
+//                   at every start, and the database file 0600 (data-dir.ts). A `.restore-…` in it, left by a restore
+//                   that is running or stopped half way, stops the start (exit status 1).
 //   MIGRATIONS_DIR  default ./migrations; applied at start
 //   CRON            "0" turns the scheduled work off (default: on)
 //   WEB_DIR         the built web app (the `dist` of the web repository). Set: every request that is not the core's
@@ -23,7 +24,7 @@ import { runHourly, runMinute } from "../cron";
 import type { Env } from "../env";
 import { handle } from "../index";
 import { NodeD1Database } from "./d1";
-import { closeToOthers } from "./data-dir";
+import { closeToOthers, unfinishedRestore } from "./data-dir";
 import { openFiles } from "./files";
 import { applyMigrations, readMigrations } from "./migrate";
 import { incoming } from "./request";
@@ -45,6 +46,13 @@ const SETTINGS = [
 
 const dataDir = resolve(process.env.DATA_DIR || "data");
 const database = process.env.DB_PATH || join(dataDir, "core.sqlite");
+// A restore at work in the data directory, or one that stopped half way: nothing is opened or made, not even the
+// directory. With `restart: unless-stopped` the container comes back and says it again until the restore is done.
+const restoring = unfinishedRestore(dataDir, database);
+if (restoring) {
+  console.error(restoring);
+  process.exit(1);
+}
 // 0700 and 0600, whatever the umask: the database is every user's content.
 closeToOthers(dataDir, database);
 const db = new NodeD1Database(database);

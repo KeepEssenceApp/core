@@ -7,8 +7,8 @@
 //                   The service on that directory must be stopped; a database that is open is refused.
 // Run it as the user the service runs as: what it writes belongs to whoever runs it. The copy is checked against the
 // manifest, and each file against its name (the SHA-256 of its content), before the data directory is changed.
-// A restore with --force that dies half way leaves DATA_DIR/.restore-… behind: do not start the service, run the
-// same command again. See backup.ts.
+// A restore that dies half way leaves DATA_DIR/.restore-… behind: the service refuses to start on that directory
+// until the same command (with --force) has been run again. See backup.ts.
 import { parseArgs } from "node:util";
 import { describe, restoreData } from "./backup";
 

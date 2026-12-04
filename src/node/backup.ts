@@ -20,6 +20,7 @@ import { constants, createReadStream } from "node:fs";
 import { chmod, copyFile, mkdir, mkdtemp, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { databaseInUse, inspectDatabase, settleDatabase, snapshotDatabase } from "./d1";
+import { RESTORE_STAGE } from "./data-dir";
 
 const DATABASE = "core.sqlite";
 const FILES = "files";
@@ -251,8 +252,11 @@ export interface RestoreOptions {
   step?: (name: string) => void;
 }
 
-/** What a restore leaves in the data directory while it works, and for good when it dies half way. */
-const STAGE = ".restore-";
+/**
+ * What a restore leaves in the data directory while it works, and for good when it dies half way. The server does
+ * not start while the first of the two is there (unfinishedRestore in data-dir.ts).
+ */
+const STAGE = RESTORE_STAGE;
 const REPLACED = ".replaced-";
 
 /**
@@ -265,7 +269,9 @@ const REPLACED = ".replaced-";
  * one's place in one rename; the old files move to `.replaced-…` and the new ones in, two renames; only then is
  * anything old deleted. So at every moment `core.sqlite` is a whole database, the old or the new, never one with the
  * other's log, and no file of either is gone before the new ones are in place. A restore that dies in between leaves
- * `.restore-…` (and `.replaced-…`) there: the same command again finishes the job and removes them.
+ * `.restore-…` (and `.replaced-…`) there: the same command again finishes the job and removes them. `.restore-…` is
+ * made before anything else and removed last, so it is there for as long as the data directory is not one to
+ * serve from, and the server refuses to start on it.
  */
 export async function restoreData(
   options: RestoreOptions,
@@ -358,7 +364,7 @@ export async function restoreData(
     }
     throw new Error(
       `${e instanceof Error ? e.message : String(e)}\nthe restore stopped half way: ${join(dataDir, DATABASE)} is a whole database, the old or the new one, ` +
-        `and what was not put in place yet is in ${stage}. Do not start the service: run the same command again${replaced ? "" : " with --force"}`,
+        `and what was not put in place yet is in ${stage}. The service does not start while it is there: run the same command again${replaced ? "" : " with --force"}`,
       { cause: e },
     );
   }
