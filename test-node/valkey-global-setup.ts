@@ -1,7 +1,8 @@
 // Once per `npm run test:node`, before any test: find the Valkey the tests of test-node/ use.
 //   KE_VALKEY_URL set       that one. If nothing answers there the run fails: an address that was given and does
 //                           not work is a mistake, not a reason to skip.
-//   not set, Docker here    a throwaway container (valkey-docker.ts), removed at the end.
+//   not set, Docker here    a throwaway container (valkey-docker.ts), removed at the end. Before it is started, the
+//                           containers an earlier, killed run left behind are removed.
 //   neither                 the tests that need Valkey are skipped, and the end of the run says how many.
 //   KE_VALKEY_REQUIRED=1    (CI) no test that needs Valkey may be skipped: without a Valkey the run fails here,
 //                           before any test, and the exit status is not 0.
@@ -10,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TestProject } from "vitest/node";
 import { valkeyAnswers } from "../src/node/valkey";
-import { hasDocker, startValkeyContainer, type ValkeyContainer } from "./valkey-docker";
+import { hasDocker, removeLeftoverValkeyContainers, startValkeyContainer, type ValkeyContainer } from "./valkey-docker";
 
 export interface ProvidedValkey {
   /** Empty when there is no Valkey for this run. */
@@ -31,6 +32,10 @@ export default async function setup(project: TestProject) {
   const required = process.env.KE_VALKEY_REQUIRED === "1";
   const given = process.env.KE_VALKEY_URL ?? "";
   const docker = hasDocker();
+  if (docker) {
+    const removed = removeLeftoverValkeyContainers();
+    if (removed.length > 0) console.log(`Valkey: removed ${removed.length} container${removed.length === 1 ? "" : "s"} an earlier test run left behind: ${removed.join(", ")}`);
+  }
   let container: ValkeyContainer | undefined;
   let url = "";
   let why = "";

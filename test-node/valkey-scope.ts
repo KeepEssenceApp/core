@@ -1,6 +1,11 @@
 // What keeps two test processes apart on one Valkey. No vitest in here: the second process of the "two test
 // processes" test (fixtures/valkey-peer.ts) uses the same code outside vitest.
+import { randomBytes } from "node:crypto";
 import { openValkey, type Valkey } from "../src/node/valkey";
+
+// Drawn once per process. The process id alone does not tell two test processes apart: in a container it is nearly
+// always the same number, and several containers may run these tests against one Valkey at the same time.
+const TOKEN = randomBytes(6).toString("hex");
 
 export interface ValkeyScope {
   db: number;
@@ -8,13 +13,15 @@ export interface ValkeyScope {
 }
 
 /**
- * A logical database by vitest's worker number, and a prefix by process id. Processes running at the same time
- * have different worker numbers, so different databases, as long as there are fewer workers than databases; the
- * prefix keeps them apart beyond that, and on channels, which are not divided by database. Database 0 is left alone.
+ * A logical database by vitest's worker number, and a prefix by process id and this process's random token (the
+ * same answer every time it is asked in one process). Processes of one run have different worker numbers, so
+ * different databases, as long as there are fewer workers than databases; the prefix keeps them apart beyond that,
+ * from the processes of other runs on the same Valkey, and on channels, which are not divided by database.
+ * Database 0 is left alone.
  */
 export function valkeyScope(poolId: number, pid: number, databases = 16): ValkeyScope {
   const db = databases > 1 ? 1 + ((Math.max(1, poolId) - 1) % (databases - 1)) : 0;
-  return { db, prefix: `ke-test:${pid}:` };
+  return { db, prefix: `ke-test:${pid}-${TOKEN}:` };
 }
 
 export function openScoped(url: string, scope: ValkeyScope): Valkey {

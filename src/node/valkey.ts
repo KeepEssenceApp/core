@@ -10,6 +10,13 @@
 //   blocking()  a connection of its own for each loop of blocking reads (BLPOP, XREADGROUP BLOCK ...), so that a
 //               read that waits does not hold up anything else.
 // Valkey being away is never fatal here: every connection keeps trying to reconnect, forever.
+//
+// The gate. A command timeout alone is not enough: when Valkey has stopped answering (the connection is open, nothing
+// comes back) every command would wait the whole COMMAND_TIMEOUT_MS. So after one command on the request path that
+// failed or timed out, nothing more is tried for a while (VALKEY_GATE_MS, setValkeyGateMs()): every command on the
+// request path fails at once with ValkeyUnavailable. When that time is over one PING is sent as a probe, and only its
+// answer opens the gate again; no caller waits for the probe. There is one gate for the whole process, it runs on
+// real time (not the application's clock: it is about the network), and resetValkeyGate() puts it back.
 import { Redis, type RedisOptions } from "ioredis";
 
 export type ValkeyConnection = Redis;
@@ -20,8 +27,122 @@ export const COMMAND_TIMEOUT_MS = 1000;
 export const BLOCKING_GRACE_MS = 1000;
 /** A blocking read that names no time, or 0 (forever), answers null after this long: the caller reads again. */
 export const BLOCKING_MAX_MS = 30_000;
+/** How long nothing is tried on the request path after a command there failed or timed out. */
+export const VALKEY_GATE_MS = 10_000;
 const CONNECT_TIMEOUT_MS = 2000;
 const RECONNECT_MAX_MS = 2000;
+
+/**
+ * What a command on the request path fails with when Valkey cannot be used now: not connected, no answer in time,
+ * the connection lost under the command, the server loading its data (LOADING) or refusing writes for want of memory
+ * (OOM), or the gate shut after one of these. `cause` is the client's or the server's own error, when there is one.
+ * A command that timed out may still have been applied: the server may have had it and only the answer is missing.
+ */
+export class ValkeyUnavailable extends Error {
+  constructor(why: string, cause?: unknown) {
+    super(`Valkey is unavailable: ${why}`, cause === undefined ? undefined : { cause });
+    this.name = "ValkeyUnavailable";
+  }
+}
+
+/** An answer of the server that is an ordinary error of one command (WRONGTYPE, BUSYGROUP ...) says Valkey is there. */
+function meansUnavailable(error: unknown): boolean {
+  if ((error as Error | undefined)?.name !== "ReplyError") return true;
+  return /^(LOADING|OOM)\b/.test((error as Error).message);
+}
+
+// The gate's state, one for the process. `shutUntil` is on performance.now(): real time that never jumps.
+let gateMs = VALKEY_GATE_MS;
+let shutUntil: number | null = null;
+let probing = false;
+let gateEpoch = 0;
+const gateListeners = new Set<(state: "ready" | "down", error?: Error) => void>();
+
+/** How long the gate stays shut after a failure. For the configuration (10b) and for tests. */
+export function setValkeyGateMs(ms: number): void {
+  if (!Number.isFinite(ms) || ms < 0) throw new Error(`not a time for the Valkey gate: ${ms}`);
+  gateMs = ms;
+}
+
+/** Opens the gate and puts its time back to VALKEY_GATE_MS. The tests do this before every test. */
+export function resetValkeyGate(): void {
+  gateMs = VALKEY_GATE_MS;
+  shutUntil = null;
+  probing = false;
+  gateEpoch++;
+}
+
+/** True from a failure on the request path until a probe has been answered. */
+export function valkeyGateShut(): boolean {
+  return shutUntil !== null;
+}
+
+function shutGate(error: unknown): void {
+  const was = shutUntil;
+  shutUntil = performance.now() + gateMs;
+  if (was !== null) return;
+  for (const listener of [...gateListeners]) listener("down", error instanceof Error ? error : undefined);
+}
+
+/** With the gate shut and its time over, sends the one probe, unless one is on its way or `connection` is not up. */
+function probeIfDue(connection: Redis): void {
+  if (shutUntil === null || probing || performance.now() < shutUntil || connection.status !== "ready") return;
+  probing = true;
+  const epoch = gateEpoch;
+  connection.ping().then(() => true, (error: unknown) => !meansUnavailable(error)).then((answered) => {
+    if (epoch !== gateEpoch) return; // the gate was reset meanwhile
+    probing = false;
+    if (!answered) {
+      shutUntil = performance.now() + gateMs;
+      return;
+    }
+    shutUntil = null;
+    for (const listener of [...gateListeners]) listener("ready");
+  });
+}
+
+/** Runs one command of the request path behind the gate. */
+function throughGate<T>(connection: Redis, send: () => T): T {
+  probeIfDue(connection);
+  if (shutUntil !== null) return Promise.reject(new ValkeyUnavailable("not trying again yet after a failure")) as T;
+  if (connection.status !== "ready") return Promise.reject(new ValkeyUnavailable("not connected")) as T;
+  const sent = send();
+  if (typeof (sent as { then?: unknown } | null)?.then !== "function") return sent;
+  return (sent as Promise<unknown>).then(undefined, (error: unknown) => {
+    if (!meansUnavailable(error)) throw error;
+    shutGate(error);
+    throw new ValkeyUnavailable((error as Error)?.message ?? String(error), error);
+  }) as T;
+}
+
+/**
+ * The request-path connection as the callers get it: the same object, with every command (and the exec() of a
+ * pipeline or transaction) behind the gate. The client's own traffic (the handshake after a reconnect, the probe)
+ * goes to the connection itself and is not held back.
+ */
+function gated(connection: Redis): Redis {
+  const names = new Set<string>(["call", "callBuffer", "sendCommand"]);
+  for (const name of connection.getBuiltinCommands()) names.add(name).add(`${name}Buffer`);
+  return new Proxy(connection, {
+    get(target, property) {
+      const value = Reflect.get(target, property, target) as unknown;
+      if (typeof value !== "function" || typeof property !== "string") return value;
+      const method = value as (...args: unknown[]) => unknown;
+      if (property === "pipeline" || property === "multi") {
+        return (...args: unknown[]) => {
+          const chain = method.apply(target, args) as { exec?: (...a: unknown[]) => unknown } | Promise<unknown>;
+          if (chain && typeof (chain as { exec?: unknown }).exec === "function") {
+            const exec = (chain as { exec: (...a: unknown[]) => unknown }).exec.bind(chain);
+            (chain as { exec: (...a: unknown[]) => unknown }).exec = (...a: unknown[]) => throughGate(target, () => exec(...a));
+          }
+          return chain;
+        };
+      }
+      if (!names.has(property)) return method.bind(target);
+      return (...args: unknown[]) => throughGate(target, () => method.apply(target, args));
+    },
+  });
+}
 
 /**
  * The name of a key or of a channel: every name used on Valkey is built here. Channels are not divided by logical
@@ -34,14 +155,20 @@ export function valkeyName(prefix: string, name: string): string {
 }
 
 export type ValkeyConnectionKind = "commands" | "subscribe" | "blocking";
+/** "gate": the gate shut ("down", with the error that shut it) or opened again ("ready"). */
+export type ValkeyStateOf = ValkeyConnectionKind | "gate";
 
 export interface ValkeyOptions {
   /** Put in front of every key and channel name. Default: nothing. */
   prefix?: string;
   /** The logical database, instead of the one in the address. */
   db?: number;
-  /** Told when a connection becomes usable ("ready") and when it stops being so ("down"). Default: nothing. */
-  onState?: (connection: ValkeyConnectionKind, state: "ready" | "down", error?: Error) => void;
+  /**
+   * Told when a connection becomes usable ("ready") and when it stops being so ("down"), and the same for the gate.
+   * A Valkey that stops answering keeps its connections: the gate going "down" is the only word about it.
+   * Default: nothing.
+   */
+  onState?: (of: ValkeyStateOf, state: "ready" | "down", error?: Error) => void;
 }
 
 export interface ValkeySubscription {
@@ -53,15 +180,22 @@ export interface ValkeySubscription {
 export interface Valkey {
   /** valkeyName() with this client's prefix. */
   name(name: string): string;
-  /** The request-path connection. Names passed to it must come from name(). */
+  /**
+   * The request-path connection, behind the gate. Names passed to it must come from name(). A command fails with
+   * ValkeyUnavailable when Valkey cannot be used now (at once, except the one command that finds out, which waits
+   * COMMAND_TIMEOUT_MS at most), and with the server's own error when the server refused that one command.
+   */
   readonly commands: ValkeyConnection;
-  /** True while the request-path connection can take a command. */
+  /** True while a command on the request path would be sent: the connection is up and the gate is open. */
   available(): boolean;
   /** Publishes on the request-path connection. `channel` is the name without the prefix. */
   publish(channel: string, message: string): Promise<number>;
   /** Hears a channel (name without the prefix). Returns at once, also when Valkey is away. */
   subscribe(channel: string, onMessage: (message: string) => void): ValkeySubscription;
-  /** A new connection for blocking reads. The caller closes it with disconnect(), or close() below does. */
+  /**
+   * A new connection for blocking reads, not behind the gate: its caller asks available() before it reads.
+   * The caller closes it with disconnect(), or close() below does.
+   */
   blocking(): ValkeyConnection;
   /** Closes every connection opened through this object. */
   close(): Promise<void>;
@@ -72,15 +206,22 @@ function address(url: string): string {
   return url.replace(/^valkey(s?):\/\//i, (_, s: string) => `redis${s}://`);
 }
 
+const COMMON: RedisOptions = {
+  connectTimeout: CONNECT_TIMEOUT_MS,
+  retryStrategy: (times) => Math.min(times * 200, RECONNECT_MAX_MS),
+};
+const REQUEST_PATH: RedisOptions = {
+  enableOfflineQueue: false,
+  commandTimeout: COMMAND_TIMEOUT_MS,
+  autoResendUnfulfilledCommands: false,
+  maxRetriesPerRequest: 0,
+};
+
 /** Opens the client. Nothing here waits for Valkey: the connections are made in the background. */
 export function openValkey(url: string, options: ValkeyOptions = {}): Valkey {
   const prefix = options.prefix ?? "";
   const target = address(url);
-  const common: RedisOptions = {
-    connectTimeout: CONNECT_TIMEOUT_MS,
-    retryStrategy: (times) => Math.min(times * 200, RECONNECT_MAX_MS),
-    ...(options.db === undefined ? {} : { db: options.db }),
-  };
+  const common: RedisOptions = { ...COMMON, ...(options.db === undefined ? {} : { db: options.db }) };
   const all = new Set<Redis>();
   let closed = false;
 
@@ -96,12 +237,10 @@ export function openValkey(url: string, options: ValkeyOptions = {}): Valkey {
     return connection;
   }
 
-  const commands = connect("commands", {
-    enableOfflineQueue: false,
-    commandTimeout: COMMAND_TIMEOUT_MS,
-    autoResendUnfulfilledCommands: false,
-    maxRetriesPerRequest: 0,
-  });
+  const direct = connect("commands", REQUEST_PATH);
+  const commands = gated(direct);
+  const gateListener = (state: "ready" | "down", error?: Error) => options.onState?.("gate", state, error);
+  gateListeners.add(gateListener);
 
   // The subscribing connection is made at the first subscribe().
   let subscriber: Redis | undefined;
@@ -120,7 +259,10 @@ export function openValkey(url: string, options: ValkeyOptions = {}): Valkey {
   return {
     name: (name) => valkeyName(prefix, name),
     commands,
-    available: () => commands.status === "ready",
+    available() {
+      probeIfDue(direct);
+      return direct.status === "ready" && shutUntil === null;
+    },
     publish: (channel, message) => commands.publish(valkeyName(prefix, channel), message),
     subscribe(channel, onMessage) {
       const full = valkeyName(prefix, channel);
@@ -151,6 +293,7 @@ export function openValkey(url: string, options: ValkeyOptions = {}): Valkey {
       }),
     async close() {
       closed = true;
+      gateListeners.delete(gateListener);
       for (const connection of [...all]) connection.disconnect();
       all.clear();
       handlers.clear();
@@ -158,17 +301,21 @@ export function openValkey(url: string, options: ValkeyOptions = {}): Valkey {
   };
 }
 
-/** Whether a Valkey answers PING at this address within `withinMs`. Opens and closes its own connection. */
+/**
+ * Whether a Valkey answers PING at this address within `withinMs`. Opens and closes its own connection, and neither
+ * asks the gate nor moves it: this is for looking at an address, not for the request path.
+ */
 export async function valkeyAnswers(url: string, withinMs = 5000): Promise<boolean> {
-  const valkey = openValkey(url);
+  const connection = new Redis(address(url), { ...COMMON, ...REQUEST_PATH });
+  connection.on("error", () => undefined);
   const until = Date.now() + withinMs;
   try {
     for (;;) {
-      if (valkey.available() && (await valkey.commands.ping().catch(() => "")) === "PONG") return true;
+      if (connection.status === "ready" && (await connection.ping().catch(() => "")) === "PONG") return true;
       if (Date.now() >= until) return false;
       await new Promise((r) => setTimeout(r, 50));
     }
   } finally {
-    await valkey.close();
+    connection.disconnect();
   }
 }

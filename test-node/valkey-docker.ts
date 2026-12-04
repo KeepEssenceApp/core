@@ -2,6 +2,7 @@
 // hands out (never 6379, which may belong to something else on the machine), removed when the tests are done.
 import { spawnSync } from "node:child_process";
 import { createServer } from "node:net";
+import { hostname } from "node:os";
 import { valkeyAnswers } from "../src/node/valkey";
 
 export const VALKEY_IMAGE = "valkey/valkey:9.2.1";
@@ -39,6 +40,48 @@ export interface ValkeyContainer {
   remove(): void;
 }
 
+const NAME = "ke-test-valkey-";
+const MARK = "ke-test-valkey=1";
+const OWNER = "ke-test-valkey-owner";
+/** A container older than this belongs to no run that is still going. */
+const STALE_MS = 60 * 60_000;
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/**
+ * Removes the containers an earlier run left behind (a test process that is killed cannot remove its own). Only
+ * containers these tests started are touched: the name and the label both have to match. One is left over when the
+ * process that started it, on this machine, is gone, or when it is older than any run; a container of a run that is
+ * going on beside this one is neither. Returns the names it removed.
+ */
+export function removeLeftoverValkeyContainers(now = Date.now()): string[] {
+  const listed = docker(["ps", "-aq", "--filter", `name=^/?${NAME}`, "--filter", `label=${MARK}`], 30_000);
+  const ids = listed.ok ? listed.out.split(/\s+/).filter(Boolean) : [];
+  if (ids.length === 0) return [];
+  const format = `{{.Name}}\t{{.Created}}\t{{index .Config.Labels "${OWNER}"}}`;
+  const seen = docker(["inspect", "--format", format, ...ids], 30_000);
+  const removed: string[] = [];
+  for (const line of seen.ok ? seen.out.split("\n") : []) {
+    const [rawName = "", created = "", owner = ""] = line.split("\t");
+    const name = rawName.replace(/^\//, "");
+    if (!name.startsWith(NAME)) continue;
+    const at = owner.lastIndexOf(":");
+    const pid = Number(owner.slice(at + 1));
+    const ownerGone = at > 0 && owner.slice(0, at) === hostname() && Number.isInteger(pid) && pid > 0 && !alive(pid);
+    const old = now - Date.parse(created) > STALE_MS;
+    if (!ownerGone && !old) continue;
+    if (docker(["rm", "-f", "-v", name], 30_000).ok) removed.push(name);
+  }
+  return removed;
+}
+
 let serial = 0;
 
 /** Starts one and waits until it answers. Throws with Docker's own words when it cannot. */
@@ -47,10 +90,10 @@ export async function startValkeyContainer(): Promise<ValkeyContainer> {
   for (let attempt = 0; attempt < 3; attempt++) {
     const port = await freePort();
     if (port === 6379) continue;
-    const name = `ke-test-valkey-${process.pid}-${Date.now().toString(36)}-${serial++}`;
+    const name = `${NAME}${process.pid}-${Date.now().toString(36)}-${serial++}`;
     const url = `redis://127.0.0.1:${port}`;
     const ran = docker([
-      "run", "-d", "--name", name, "--label", "ke-test-valkey=1", "-p", `127.0.0.1:${port}:6379`,
+      "run", "-d", "--name", name, "--label", MARK, "--label", `${OWNER}=${hostname()}:${process.pid}`, "-p", `127.0.0.1:${port}:6379`,
       VALKEY_IMAGE, "valkey-server", "--save", "", "--appendonly", "no",
     ]);
     const remove = () => void docker(["rm", "-f", "-v", name], 30_000);

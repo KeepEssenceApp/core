@@ -323,7 +323,7 @@ npm run typecheck   # 类型检查
 
 `npm run test:node` 跑 `test/` 里的 694 条：693 条通过，1 条不适用并跳过（`K9 claims: status reads only live claims for the requested user`）。它断言 `meta.rows_read`，这是 D1 才报的读取行数，SQLite 的驱动不提供，适配层也不凑一个数。它守的性质（查状态的那条语句只读该用户仍然有效的认领，不随全表变大）在 Node 上由 `test-node/d1-adapter.test.ts` 里的等价测试用查询计划来验。跳过的名单和原因写在 `vitest.node.config.ts`。
 
-`test-node/` 里测 Valkey 客户端（`src/node/valkey.ts`）的用例连的是真的 Valkey，不用假的。`npm run test:node` 开头找它：设了 `KE_VALKEY_URL` 就用那一个（连不上整次测试算失败）；没设而本机有 Docker，就起一个临时容器（`valkey/valkey:9.2.1`，不落盘，只听 `127.0.0.1` 上系统给的一个端口，不碰 6379），跑完删掉；两样都没有，这些用例跳过，结尾打印跳过了多少条。每个测试进程用自己的逻辑库和自己的名字前缀，每条用例前清掉自己前缀下的键，不清别人的。设了 `KE_VALKEY_REQUIRED=1`（CI 是这样）而没有 Valkey 可用，整次测试在跑任何用例之前失败，不跳过；要自己停、起 Valkey 的两条用例还要 Docker，这时没有 Docker 也算失败。
+`test-node/` 里测 Valkey 客户端（`src/node/valkey.ts`）的用例连的是真的 Valkey，不用假的。`npm run test:node` 开头找它：设了 `KE_VALKEY_URL` 就用那一个（连不上整次测试算失败）；没设而本机有 Docker，就起一个临时容器（`valkey/valkey:9.2.1`，不落盘，只听 `127.0.0.1` 上系统给的一个端口，不碰 6379），跑完删掉；两样都没有，这些用例跳过，结尾打印跳过了多少条。每个测试进程用自己的逻辑库和自己的名字前缀（进程号加一段随机数：容器里的进程号几乎都一样，几个容器可以同时对着一个 Valkey 跑），每条用例前清掉自己前缀下的键，不清别人的，并把客户端的闸（一次失败之后先不试的那段时间）复位。起临时容器之前，先删掉上一次被杀掉的测试留下的 `ke-test-valkey-*` 容器（只删名字和标签都对得上、起它的进程已经不在或已超过一小时的）。设了 `KE_VALKEY_REQUIRED=1`（CI 是这样）而没有 Valkey 可用，整次测试在跑任何用例之前失败，不跳过；要自己停、起 Valkey 的两条用例还要 Docker，这时没有 Docker 也算失败。
 
 ## 部署
 

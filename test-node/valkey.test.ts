@@ -6,22 +6,41 @@ import { createServer, type Server, type Socket } from "node:net";
 import { join, relative } from "node:path";
 import { build } from "esbuild";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { COMMAND_TIMEOUT_MS, openValkey, valkeyName, type Valkey } from "../src/node/valkey";
+import {
+  COMMAND_TIMEOUT_MS, openValkey, resetValkeyGate, setValkeyGateMs, VALKEY_GATE_MS, valkeyGateShut, valkeyName, ValkeyUnavailable,
+  type Valkey,
+} from "../src/node/valkey";
 import { freePort, startValkeyContainer, type ValkeyContainer } from "./valkey-docker";
 import { dockerIt, poolId, provided, useValkey, valkeyIt } from "./valkey-env";
+import { startFakeValkey, type FakeValkey } from "./valkey-fake";
 import { allKeys, clearScope, openScoped, untilAvailable, valkeyScope } from "./valkey-scope";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** How long `command` took to fail, and with what. Fails the test if it did not fail. */
-async function failsAfter(command: () => Promise<unknown>): Promise<{ ms: number; message: string }> {
+async function failsAfter(command: () => Promise<unknown>): Promise<{ ms: number; message: string; error: unknown }> {
   const from = performance.now();
   try {
     await command();
   } catch (error) {
-    return { ms: performance.now() - from, message: (error as Error).message };
+    return { ms: performance.now() - from, message: (error as Error).message, error };
   }
   throw new Error("the command did not fail");
+}
+
+/** A command refused without being tried takes no time to speak of: well under this, on a busy machine too. */
+const AT_ONCE_MS = 100;
+
+/** Runs `command` `times` times, each of which must fail at once as unavailable; returns the slowest, in ms. */
+async function refusedAtOnce(command: () => Promise<unknown>, times: number): Promise<number> {
+  let slowest = 0;
+  for (let i = 0; i < times; i++) {
+    const failed = await failsAfter(command);
+    expect(failed.error).toBeInstanceOf(ValkeyUnavailable);
+    expect(failed.ms).toBeLessThan(AT_ONCE_MS);
+    slowest = Math.max(slowest, failed.ms);
+  }
+  return slowest;
 }
 
 async function until(what: () => boolean | Promise<boolean>, withinMs: number, name: string): Promise<void> {
@@ -92,8 +111,21 @@ describe("Valkey client, connected", () => {
     const v = valkey();
     await v.commands.set(v.name("ke:test:value"), "x");
     const keys = await allKeys(v, "*ke:test:value");
-    expect(keys).toContain(`ke-test:${process.pid}:ke:test:value`);
+    expect(v.name("x")).toMatch(new RegExp(`^ke-test:${process.pid}-[0-9a-f]{12}:x$`));
+    expect(keys).toContain(`${v.name("x").slice(0, -1)}ke:test:value`);
     expect(keys).not.toContain("ke:test:value");
+  });
+
+  valkeyIt("an error of the server about one command is that command's error: the gate stays open", async () => {
+    const v = valkey();
+    const key = v.name("ke:test:value");
+    await v.commands.set(key, "not a number");
+    const failed = await failsAfter(() => v.commands.incr(key));
+    expect(failed.error).not.toBeInstanceOf(ValkeyUnavailable);
+    expect(failed.message).toMatch(/not an integer/);
+    expect(valkeyGateShut()).toBe(false);
+    expect(v.available()).toBe(true);
+    expect(await v.commands.get(key)).toBe("not a number");
   });
 
   valkeyIt("a subscription hears what another connection publishes, and no longer after it is closed", async () => {
@@ -170,6 +202,7 @@ describe("Valkey client, Valkey away", () => {
     const v = open(`redis://127.0.0.1:${port}`);
     expect(v.available()).toBe(false);
     const first = await failsAfter(() => v.commands.get(v.name("ke:test:value")));
+    expect(first.error).toBeInstanceOf(ValkeyUnavailable);
     expect(first.ms).toBeLessThan(COMMAND_TIMEOUT_MS);
     await sleep(700); // a few reconnect attempts later it is the same
     const later = await failsAfter(() => v.commands.incr(v.name("ke:test:count")));
@@ -190,8 +223,106 @@ describe("Valkey client, Valkey away", () => {
     const v = open(`redis://127.0.0.1:${port}`);
     await until(() => sockets.length > 0, 2000, "the client connected");
     const failed = await failsAfter(() => v.commands.get(v.name("ke:test:value")));
+    expect(failed.error).toBeInstanceOf(ValkeyUnavailable);
     expect(failed.ms).toBeLessThan(COMMAND_TIMEOUT_MS);
     expect(v.available()).toBe(false);
+  });
+
+  describe("the gate", () => {
+    let fake: FakeValkey;
+    afterEach(async () => { await fake?.close(); });
+
+    it("connected, then no answers: the first command waits the command timeout, the gate shuts and the rest are refused at once without being sent; one probe when the gate's time is over; open again by itself once there are answers", async () => {
+      fake = await startFakeValkey();
+      const GATE = 700;
+      setValkeyGateMs(GATE);
+      const states: string[] = [];
+      const v = open(fake.url, { onState: (of, state) => states.push(`${of} ${state}`) });
+      await untilAvailable(v);
+      const key = v.name("ke:test:value");
+      expect(await v.commands.set(key, "before")).toBe("OK");
+      expect(valkeyGateShut()).toBe(false);
+
+      fake.silence(true);
+      const first = await failsAfter(() => v.commands.incr(v.name("ke:test:count")));
+      expect(first.error).toBeInstanceOf(ValkeyUnavailable);
+      expect(first.message).toMatch(/timed out/i);
+      expect(first.ms).toBeGreaterThanOrEqual(COMMAND_TIMEOUT_MS - 50);
+      expect(first.ms).toBeLessThan(COMMAND_TIMEOUT_MS + 250);
+      expect(valkeyGateShut()).toBe(true);
+      expect(v.available()).toBe(false);
+      expect(states).toContain("gate down");
+      // The connection itself never went away: without the gate nothing would have said so.
+      expect(states).not.toContain("commands down");
+
+      // Shut: refused at once, and nothing reaches the server.
+      const sentBefore = fake.received.length;
+      await refusedAtOnce(() => v.commands.get(key), 20);
+      await refusedAtOnce(() => v.publish("ke:test:channel", "x"), 5);
+      await refusedAtOnce(() => v.commands.pipeline().set(key, "x").exec(), 5);
+      expect(fake.received.length).toBe(sentBefore);
+
+      // The gate's time is over and still no answers: exactly one probe goes out, nobody waits for it, and the
+      // gate stays shut for another round.
+      await sleep(GATE);
+      await refusedAtOnce(() => v.commands.get(key), 20);
+      await until(() => fake.received.length === sentBefore + 1, 1000, "the probe is sent");
+      expect(fake.received.at(-1)![0]!.toUpperCase()).toBe("PING");
+      await sleep(COMMAND_TIMEOUT_MS + 100); // the probe has timed out by now
+      await refusedAtOnce(() => v.commands.get(key), 20);
+      expect(fake.received.length).toBe(sentBefore + 1);
+      expect(valkeyGateShut()).toBe(true);
+
+      // Answers again. Nothing is done by hand: the next probe is answered and the gate opens.
+      fake.silence(false);
+      const from = performance.now();
+      await until(async () => (await v.commands.get(key).catch(() => null)) === "before", GATE + 2000, "it works again by itself");
+      expect(performance.now() - from).toBeLessThan(GATE + 500);
+      expect(valkeyGateShut()).toBe(false);
+      expect(v.available()).toBe(true);
+      expect(states.filter((s) => s.startsWith("gate "))).toEqual(["gate down", "gate ready"]);
+      // The command that timed out had reached the server: it was applied.
+      expect(await v.commands.get(v.name("ke:test:count"))).toBe("1");
+    }, 30_000);
+
+    it("the server refuses writes for want of memory (OOM), or is loading: unavailable, and the gate shuts", async () => {
+      fake = await startFakeValkey();
+      setValkeyGateMs(300);
+      const v = open(fake.url);
+      await untilAvailable(v);
+      for (const refusal of ["OOM command not allowed when used memory > 'maxmemory'.", "LOADING Valkey is loading the dataset in memory"]) {
+        fake.refuse(refusal);
+        const failed = await failsAfter(() => v.commands.set(v.name("ke:test:value"), "x"));
+        expect(failed.error).toBeInstanceOf(ValkeyUnavailable);
+        expect(failed.message).toContain(refusal.split(" ")[0]);
+        expect(failed.ms).toBeLessThan(AT_ONCE_MS);
+        expect(valkeyGateShut()).toBe(true);
+        await refusedAtOnce(() => v.commands.get(v.name("ke:test:value")), 3);
+        fake.refuse("");
+        await until(() => v.available(), 2000, "the gate opens again");
+      }
+    });
+
+    it("is one for the process, has a time that can be set, and can be put back", async () => {
+      fake = await startFakeValkey();
+      expect(VALKEY_GATE_MS).toBe(10_000);
+      const v = open(fake.url);
+      const other = open(fake.url);
+      await untilAvailable(v);
+      await untilAvailable(other);
+      fake.refuse("OOM command not allowed");
+      await failsAfter(() => v.commands.set(v.name("ke:test:value"), "x"));
+      fake.refuse("");
+      // With the time it has unless told otherwise it is still shut a moment later, for the other client too.
+      await sleep(300);
+      expect(other.available()).toBe(false);
+      await refusedAtOnce(() => other.commands.get(other.name("ke:test:value")), 1);
+      resetValkeyGate();
+      expect(valkeyGateShut()).toBe(false);
+      expect(other.available()).toBe(true);
+      expect(await other.commands.set(other.name("ke:test:value"), "y")).toBe("OK");
+      expect(() => setValkeyGateMs(-1)).toThrow();
+    });
   });
 
   describe("a Valkey of its own", () => {
@@ -201,40 +332,63 @@ describe("Valkey client, Valkey away", () => {
     }, 120_000);
     afterAll(() => container?.remove());
 
-    dockerIt("stopped: a command fails within 1 s; frozen: it fails at the command timeout; back: it works again by itself", async () => {
+    dockerIt("frozen (docker pause): the first command fails at the command timeout, the rest at once while the gate is shut; unfrozen: it works again by itself once the gate's time is over. Stopped: every command fails at once; back: it works again by itself", async () => {
       const c = container!;
-      const v = open(c.url);
+      const GATE = 2000;
+      setValkeyGateMs(GATE);
+      const states: string[] = [];
+      const v = open(c.url, { onState: (of, state) => states.push(`${of} ${state}`) });
       await untilAvailable(v);
       const key = v.name("ke:test:value");
+      const count = v.name("ke:test:count");
       expect(await v.commands.set(key, "before")).toBe("OK");
 
       // Frozen (the process is paused: the connection is open, nothing answers).
       c.pause();
+      let unpaused = 0;
       try {
-        const frozen = await failsAfter(() => v.commands.get(key));
+        const frozen = await failsAfter(() => v.commands.incr(count));
+        expect(frozen.error).toBeInstanceOf(ValkeyUnavailable);
         expect(frozen.message).toMatch(/timed out/i);
         expect(frozen.ms).toBeGreaterThanOrEqual(COMMAND_TIMEOUT_MS - 50);
         expect(frozen.ms).toBeLessThan(COMMAND_TIMEOUT_MS + 250);
+        expect(v.available()).toBe(false);
+        expect(states).toContain("gate down");
+        // Over more than the gate's time, a probe and its timeout included: no command waits.
+        const end = performance.now() + GATE + COMMAND_TIMEOUT_MS + 500;
+        while (performance.now() < end) {
+          await refusedAtOnce(() => v.commands.get(key), 10);
+          await sleep(100);
+        }
       } finally {
         c.unpause();
+        unpaused = performance.now();
       }
-      await until(async () => (await v.commands.get(key).catch(() => null)) === "before", 5000, "it answers again after the freeze");
+      // Nobody does anything: a probe is answered and the gate opens, at the latest one gate time after the unfreeze
+      // (plus the probe that was on its way when it happened).
+      await until(async () => (await v.commands.get(key).catch(() => null)) === "before", GATE + COMMAND_TIMEOUT_MS + 3000, "it answers again after the freeze");
+      expect(performance.now() - unpaused).toBeLessThan(GATE + COMMAND_TIMEOUT_MS + 1000);
+      expect(states.filter((s) => s.startsWith("gate "))).toEqual(["gate down", "gate ready"]);
+      // The INCR that timed out was applied when the server woke up: a timeout says "not known", not "not done".
+      expect(await v.commands.get(count)).toBe("1");
 
-      // Stopped.
+      // Stopped: not connected, so nothing is tried and nothing waits; the gate has no part in it.
       c.stop();
+      await until(() => !v.available(), 5000, "the client sees Valkey gone");
       for (let i = 0; i < 5; i++) {
         const stopped = await failsAfter(() => v.commands.get(key));
-        expect(stopped.ms).toBeLessThan(COMMAND_TIMEOUT_MS);
+        expect(stopped.error).toBeInstanceOf(ValkeyUnavailable);
+        expect(stopped.ms).toBeLessThan(AT_ONCE_MS);
         await sleep(200);
       }
       expect(v.available()).toBe(false);
 
       // Back, empty (nothing is kept on disk): the same client object works, nobody reconnected it by hand.
       await c.start();
-      await until(() => v.available(), 10_000, "the request-path connection is back");
+      await until(() => v.available(), GATE + 10_000, "the request-path connection is back");
       expect(await v.commands.get(key)).toBeNull();
       expect(await v.commands.set(key, "after")).toBe("OK");
-    }, 60_000);
+    }, 90_000);
 
     dockerIt("restarted in the middle: the subscription comes back by itself", async () => {
       const c = container!;
