@@ -33,7 +33,10 @@ export function realPathOf(path: string): string {
       // No such entry.
     }
     if (target !== undefined) {
-      head = resolve(dirname(head), target);
+      // A relative target counts from the directory the link is really in, which is not the one in `head` when
+      // that was itself reached through a link: l -> data/a/b and l/m -> ../later is data/a/later, not later.
+      // (That directory is there, the link in it was just read, so this goes one level deep and no further.)
+      head = resolve(realPathOf(dirname(head)), target);
       continue;
     }
     const parent = dirname(head);

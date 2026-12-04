@@ -33,6 +33,16 @@ describe("the real path of a path", () => {
     expect(realPathOf(join(base, "nowhere", "x"))).toBe(join(base, "dir", "later", "x"));
   });
 
+  it("takes a relative link that leads to nothing from the directory the link is really in, not the one it was reached by", () => {
+    // l -> data/a/b, and in there m -> ../later with nothing behind it: the system says data/a/later, not later.
+    mkdirSync(join(base, "data", "a", "b"), { recursive: true });
+    symlinkSync("data/a/b", join(base, "l"));
+    symlinkSync("../later", join(base, "data", "a", "b", "m"));
+    expect(realPathOf(join(base, "l", "m"))).toBe(join(base, "data", "a", "later"));
+    expect(realPathOf(join(base, "l", "m", "x"))).toBe(join(base, "data", "a", "later", "x"));
+    expect(realPathOf(join(base, "data", "a", "b", "m"))).toBe(join(base, "data", "a", "later"));
+  });
+
   it("gives links in a circle back without failing", () => {
     expect([join(base, "a", "x"), join(base, "b", "x")]).toContain(realPathOf(join(base, "a", "x")));
   });
