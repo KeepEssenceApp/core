@@ -410,6 +410,8 @@ const getOverview: AdminHandler = async (env) => {
       mail_last: mailLast,
       push_configured: Boolean(env.VAPID_PRIVATE_KEY && env.VAPID_PUBLIC_KEY),
       version: env.CORE_VERSION || pkg.version,
+      // Only where the server knows it (Node, a web directory with a version.json): absent otherwise.
+      ...(env.WEB_VERSION ? { web_version: env.WEB_VERSION } : {}),
     },
   });
 };
