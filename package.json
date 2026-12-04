@@ -17,7 +17,8 @@
     "test:node": "vitest run -c vitest.node.config.ts",
     "build:node": "npm run gen && node scripts/build-node.mjs",
     "start:node": "node --enable-source-maps dist/server.mjs",
-    "import:d1": "node --enable-source-maps dist/import-d1.mjs"
+    "import:d1": "node --enable-source-maps dist/import-d1.mjs",
+    "import:files": "node --enable-source-maps dist/import-files.mjs"
   },
   "dependencies": {
     "@hono/node-server": "^2.1.11",
