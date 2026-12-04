@@ -1,0 +1,18 @@
+# The layout before the proxy, where the service `app` was the application itself, with the port of the host.
+# Read by deploy/upgrade.sh alone, and only in the one move from that layout to the one of docker-compose.yml:
+# when the new layout does not come up, the application is started again as it was, from this file. Nothing else
+# uses it; the steps of deploy/README.md never name it.
+#
+# `app` here is the service `core` of docker-compose.yml (the application, with its mounts and limits), started by
+# `up` and restarted like the colours, on 127.0.0.1 as the proxy is.
+name: keepessence
+
+services:
+  app:
+    extends:
+      file: docker-compose.yml
+      service: core
+    profiles: !reset []
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${KE_PORT:-8801}:8801"

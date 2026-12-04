@@ -19,7 +19,14 @@
 # If the new one does not come up: the default way stops it and nothing has changed for anyone; --stop-first
 # starts the image that served before in its place, which answers what the proxy held. Either way the script ends
 # with status 1 and the new one's log. "Does not come up" is: it has not answered in time, or its container has
-# been restarted twice (it exits at start, and waiting longer would not help).
+# been restarted twice (it exits at start, and waiting longer would not help), or docker would not start it at all.
+#
+# --stop-first, before it stops anything, has docker make the new one's container without starting it: an image
+# or a directory of deploy/.env that is not there, a limit docker does not take, are found out while the old one
+# still serves, and the script ends there with nothing changed. What docker refuses only at the start goes the way
+# of a new one that does not come up. And when the image before cannot be started in the new one's place either,
+# the proxy goes back to the old one, which is started again as it was: the requests held until then are answered
+# 502, the ones after it are answered. deploy/.env is as it was, and the same command can be run again.
 #
 # In time: the default way waits 120 s. --stop-first waits until 60 s after the proxy began to hold requests, so
 # that the image before is back, and answers them, before the proxy gives up on the first of them at 90 s.
@@ -28,7 +35,11 @@
 #
 # Also the first start (nothing running: starts core-blue and the proxy) and the one move from the layout before
 # the proxy, where the service `app` was the application itself: that one is stopped, the proxy takes its name and
-# holds what arrives until core-blue answers (a moment in between when nothing listens, once).
+# holds what arrives until core-blue answers (a moment in between when nothing listens, once). Before `app` is
+# stopped, docker makes core-blue's container and runs the proxy's image once on proxy/Caddyfile: what is missing
+# ends the script with nothing changed. After it, when the proxy cannot be started, or neither the new image nor
+# the one before answers behind it, the application is started again as `app`, as it was in that layout (the
+# service of deploy/layout-before.yml, on the image `app` had), and the script ends with status 1.
 #
 # Going back to the image before is the same command with its tag.
 #
@@ -73,8 +84,9 @@ state() { compose ps -a --format '{{.State}}' "$1" 2> /dev/null | head -n 1; }
 image_of() { local id; id=$(compose ps -a -q "$1" 2> /dev/null | head -n 1); [ -n "$id" ] && docker inspect --format '{{.Config.Image}}' "$id" || true; }
 
 # The same question the image's health check asks, asked now: does the application in this container answer?
-answers() {
-  quiet compose exec -T "core-$1" node -e "fetch('http://127.0.0.1:8801/v1/meta', { headers: { 'x-forwarded-proto': 'https' }, redirect: 'manual' }).then((r) => process.exit(r.status === 200 ? 0 : 1), () => process.exit(1))"
+answers() { answers_in "core-$1"; }
+answers_in() {
+  quiet compose exec -T "$1" node -e "fetch('http://127.0.0.1:8801/v1/meta', { headers: { 'x-forwarded-proto': 'https' }, redirect: 'manual' }).then((r) => process.exit(r.status === 200 ? 0 : 1), () => process.exit(1))"
 }
 # How often docker has started this service's container again because it exited (restart: unless-stopped).
 restarts() { local id; id=$(compose ps -a -q "$1" 2> /dev/null | head -n 1); [ -n "$id" ] && docker inspect --format '{{.RestartCount}}' "$id" 2> /dev/null || echo 0; }
@@ -150,7 +162,8 @@ export KE_TAG=$tag # what `up` below starts; deploy/.env is changed at the end, 
 
 old=$(live)
 legacy=0
-if [[ "$(image_of app)" == keepessence-core:* ]]; then
+app_image=$(image_of app)
+if [[ "$app_image" == keepessence-core:* ]]; then
   # The layout before the proxy: `app` is the application. It has no claim on the scheduled work and holds the
   # name the proxy needs, so it is stopped first.
   legacy=1; stop_first=1; old=; new=blue
@@ -162,14 +175,73 @@ else
   new=blue
 fi
 
+# What is said of the colour the proxy is on. It serves only when it runs: after a run that was interrupted, or
+# that ended with nothing serving, the proxy is on a colour that does not.
+old_runs=0
+if [ -n "$old" ]; then
+  old_state=$(state "core-$old")
+  if [ "$old_state" = running ]; then
+    old_runs=1; old_says="core-$old ($was) serves"
+  else
+    old_says="the proxy is on core-$old, which is not running (${old_state:-it has no container}): nothing serves now"
+  fi
+fi
+
 show_log() { echo "--- the last lines of core-$new:" >&2; compose logs --no-log-prefix --tail 30 "core-$new" >&2 || true; }
 start_new() { compose up -d --no-deps --force-recreate "core-$new"; }
 # Stop first, and the new image did not come up. The proxy is on core-$new and holds what arrived meanwhile; a
 # request it holds stays with core-$new (moving the proxy again would answer it 502). So the image that served
 # before is started there, in core-$new: what is held is answered by it.
 back_on_the_image_before() {
+  why="has no image to be started on"
   [ -n "$was" ] && quiet docker image inspect "keepessence-core:$was" || return 1
+  why="could not be started (what docker said is above)"
   KE_TAG=$was compose up -d --no-deps --force-recreate "core-$new" && wait_until_it_answers "$new" $((SECONDS + wait_seconds))
+}
+# Stop first, and core-$new serves on neither image. The proxy goes back to core-$old (the requests it held for
+# core-$new are answered 502 by that; the ones that arrive from then on are held for core-$old), and core-$old is
+# started again: the container it was, on the image and the directories it had.
+back_on_the_old_one() {
+  quiet compose stop "core-$new" || true
+  local moved=1
+  (point "$old") || moved=0
+  quiet compose start "core-$old" || { why="could not be started again"; return 1; }
+  wait_until_it_answers "$old" $((SECONDS + wait_seconds)) || return 1
+  [ "$moved" = 1 ] || { why="answers, but the proxy did not take it as its upstream (see 'logs app')"; return 1; }
+}
+# The move from the layout before the proxy, and the layout with the proxy does not come up. The application is
+# started again as `app`, as that layout had it: on the image `app` had, with the port of the host.
+layout_before() { KE_TAG=${app_image#keepessence-core:} docker compose -f "$here/layout-before.yml" --env-file "$envfile" "$@"; }
+back_on_the_layout_before() {
+  local until
+  quiet compose stop core-blue || true
+  quiet compose stop -t 2 app || true
+  why="could not be started again as app (what docker said is above)"
+  layout_before up -d --no-deps --force-recreate app || return 1
+  rm -f "$upstream" # no proxy reads it now, and --live would name a colour
+  until=$((SECONDS + wait_seconds))
+  until [ "$(state app)" = running ] && answers_in app; do
+    if [ "$SECONDS" -ge "$until" ]; then why="was started again as app and did not answer in time"; return 1; fi
+    sleep 1
+  done
+}
+# Asked before anything is stopped: docker makes core-$new's container on $tag and does not start it. What it
+# says when it refuses is shown.
+can_be_made() {
+  local said
+  if ! said=$(compose up --no-start --no-deps --force-recreate "core-$new" 2>&1); then
+    printf '%s\n' "$said" >&2
+    return 1
+  fi
+}
+# The same for the proxy, which cannot have a container while `app` is the application: its image is run once
+# (fetched first if it is not on this machine) and reads proxy/Caddyfile with the upstream just written.
+proxy_can_be_made() {
+  local said
+  if ! said=$(compose run --rm --no-deps -T app caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1); then
+    printf '%s\n' "$said" >&2
+    return 1
+  fi
 }
 
 if [ -z "$old" ] && [ "$legacy" = 0 ]; then
@@ -181,46 +253,69 @@ if [ -z "$old" ] && [ "$legacy" = 0 ]; then
   fi
   point "$new"
 elif [ "$stop_first" = 1 ]; then
+  can_be_made || die "docker would not make core-$new on $tag (what it said is above; a directory of deploy/.env that is not there reads \"bind source path does not exist\"). Nothing was stopped and nothing was changed${old:+: $old_says}"
+  failed=
   if [ "$legacy" = 1 ]; then
-    say "the layout before the proxy (app is keepessence-core:$was): stopping it, the proxy takes its place and holds requests, core-$new starts on $tag"
     write_upstream "$new"
+    proxy_can_be_made || { rm -f "$upstream"; die "the proxy could not be run on deploy/proxy/Caddyfile (what docker said is above). Nothing was stopped: app ($app_image) serves as before"; }
+    say "the layout before the proxy (app is $app_image): stopping it, the proxy takes its place and holds requests, core-$new starts on $tag"
     # Nothing listens from here until the proxy is up, so this stop is not given the 40 s of the compose file: an
     # image of that layout can wait that long for connections that are never idle, and is killed then anyway.
     compose stop -t "$legacy_stop_seconds" app
-    compose up -d --no-deps app
+    if ! compose up -d --no-deps app; then
+      if back_on_the_layout_before; then
+        die "the proxy could not be started (what docker said is above). The application runs again as app ($app_image), as before this run, and answers; nothing listened in between, and deploy/.env is unchanged"
+      fi
+      die "the proxy could not be started (what docker said is above), and the application $why. NOTHING SERVES. See 'logs app'"
+    fi
     held_since=$SECONDS
   else
-    say "core-$old ($was) serves. Stop first: the proxy holds requests for core-$new, core-$old stops, core-$new starts on $tag"
+    say "$old_says. Stop first: the proxy holds requests for core-$new, core-$old stops, core-$new starts on $tag"
     point "$new"
     held_since=$SECONDS
     compose stop "core-$old"
   fi
-  start_new
-  # Not past the moment the proxy gives up on the first request it holds, less the time the image before needs to
-  # take over. An operator who set KE_UPGRADE_WAIT has said how long this start may take.
-  if [ -n "${KE_UPGRADE_WAIT:-}" ]; then until=$((SECONDS + wait_seconds)); else until=$((held_since + stop_first_seconds)); fi
-  if ! wait_until_it_answers "$new" "$until"; then
-    failed=$why
-    show_log
+  if ! start_new; then
+    failed="could not be started (what docker said is above)"
+  else
+    # Not past the moment the proxy gives up on the first request it holds, less the time the image before needs
+    # to take over. An operator who set KE_UPGRADE_WAIT has said how long this start may take.
+    if [ -n "${KE_UPGRADE_WAIT:-}" ]; then until=$((SECONDS + wait_seconds)); else until=$((held_since + stop_first_seconds)); fi
+    if ! wait_until_it_answers "$new" "$until"; then
+      failed=$why
+      show_log
+    fi
+  fi
+  if [ -n "$failed" ]; then
     if back_on_the_image_before; then
       env_set COMPOSE_PROFILES "$(profiles_with "$new")"
       die "core-$new on $tag $failed. core-$new now runs the image that served before ($was) and answers, $((SECONDS - held_since)) s after the proxy began to hold requests (it answers 502 to one it has held for $hold_seconds s); KE_TAG is unchanged. If $tag ran a migration before it failed, $was is now on the changed database"
     fi
+    before=$why
     if [ -n "$old" ]; then
-      quiet compose stop "core-$new" || true
-      point "$old"
-      KE_TAG=$was compose start "core-$old"
-      die "core-$new $failed on $tag, and on $was it $why. The proxy is back on core-$old, which is started again as it was; requests held meanwhile were answered 502"
+      if back_on_the_old_one; then
+        die "core-$new on $tag $failed, and on $was it $before. The proxy is back on core-$old, which is started again as it was and answers, $((SECONDS - held_since)) s after it stopped; the requests held meanwhile were answered 502. deploy/.env is unchanged. If $tag ran a migration before it failed, core-$old is now on the changed database"
+      fi
+      die "core-$new on $tag $failed, and on $was it $before. The proxy was sent back to core-$old, and core-$old $why. NOTHING SERVES. See 'logs core-$old' and 'logs core-$new'"
     fi
-    die "core-$new $failed on $tag, and on $was it $why. NOTHING SERVES: the proxy holds requests for core-$new. See 'logs core-$new'"
+    if [ "$legacy" = 1 ]; then
+      if back_on_the_layout_before; then
+        die "core-$new on $tag $failed, and on $was it $before. The application runs again as app ($app_image), in the layout before the proxy, and answers; the requests the proxy held were cut off. deploy/.env is unchanged. If $tag ran a migration before it failed, it is now on the changed database"
+      fi
+      die "core-$new on $tag $failed, and on $was it $before; as app, in the layout before the proxy, it $why. NOTHING SERVES. See 'logs app' and 'logs core-$new'"
+    fi
+    die "core-$new on $tag $failed, and on $was it $before. NOTHING SERVES: the proxy holds requests for core-$new. See 'logs core-$new'"
   fi
 else
-  say "core-$old ($was) serves. Starting core-$new on $tag beside it"
+  say "$old_says. Starting core-$new on $tag beside it"
   start_new
   if ! wait_until_it_answers "$new" $((SECONDS + wait_seconds)); then
     show_log
     quiet compose stop "core-$new" || true
-    die "core-$new on $tag $why and is stopped. core-$old ($was) served all along; nothing was changed"
+    if [ "$old_runs" = 1 ]; then
+      die "core-$new on $tag $why and is stopped. core-$old ($was) served all along; nothing was changed"
+    fi
+    die "core-$new on $tag $why and is stopped. core-$old was not running when this began and still is not: NOTHING SERVES, as before this run"
   fi
   say "core-$new answers: moving the proxy to it"
   point "$new"
