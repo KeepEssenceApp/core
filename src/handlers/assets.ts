@@ -37,12 +37,21 @@ export const requestUpload: Handler = async (cx) => {
       .bind(asset.id, user.id, sha256, asset.r2_key, bytes, content_type, asset.status, asset.created_at)
       .run();
   } else {
+    // The row was read as not stored, and another request may have completed it since. The statement looks at the row
+    // as it is now and leaves a stored one alone: its bytes are counted and items may point at it, so turning it back
+    // to "pending" (or to "over_quota") would count the same bytes again at the next complete and hide the file
+    // meanwhile. Nothing rewritten and the row stored: the answer is the one given when it was read as stored.
     asset.bytes = bytes;
     asset.content_type = content_type;
     asset.status = overQuota ? "over_quota" : "pending";
-    await cx.env.DB.prepare("UPDATE assets SET bytes = ?, content_type = ?, status = ?, created_at = ? WHERE id = ? AND user_id = ?")
+    const rewritten = await cx.env.DB.prepare("UPDATE assets SET bytes = ?, content_type = ?, status = ?, created_at = ? WHERE id = ? AND user_id = ? AND status <> 'stored'")
       .bind(bytes, content_type, asset.status, now(), asset.id, user.id)
       .run();
+    if (!rewritten.meta.changes) {
+      const current = await cx.env.DB.prepare("SELECT status FROM assets WHERE id = ? AND user_id = ?").bind(asset.id, user.id).first<Pick<AssetRow, "status">>();
+      if (current?.status === "stored") return ok({ asset_id: asset.id, status: "stored" });
+      // No row any more (an upload not finished, cleared meanwhile): answered as before this condition was added.
+    }
   }
   // Over quota: nothing is uploaded. Saving with this id still works; the answer then says the image (or the file) was not stored.
   if (overQuota) return ok({ asset_id: asset.id, status: "over_quota" });
