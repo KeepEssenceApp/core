@@ -65,7 +65,14 @@ git() { docker run --rm --user "$(stat -c %u:%g .)" -e HOME=/tmp -v "$PWD":"$PWD
 ```
 
 - **只管当前目录**：先 `cd` 到检出目录（`/srv/keepessence/app`）再用，下面的步骤本来就是这样写的。给它别处的路径它看不见。
-- **以目录属主的身份跑**，所以它写出来的文件和原来的属主一致，也不会碰到 git 的“目录属主不是你”那条拒绝。检出目录最初是用 root 在容器里建的，这里就还是 root，不用改。
+- **以目录属主的身份跑**，所以它写出来的文件和原来的属主一致。检出目录最初是用 root 在容器里建的，这里就还是 root，不用改。
+- **先看一眼：`stat -c %u:%g . .git`，两行要一样。** git 要求顶层目录和 `.git` 都属于执行它的那个用户；整个检出是一个属主时，上面的函数不会碰到“目录属主不是你”那条拒绝（`fatal: detected dubious ownership in repository`）。两行不一样时（比如 `.git` 是 root 建的，顶层目录后来改给了别人）以谁的身份跑都会被拒绝，而且这时 `TAG=$(git rev-parse --short HEAD)` 得到的是**空串**，报错只在屏幕上：后面的 `KE_TAG=$TAG … build core` 会带着空标签往下走，所以取到 `TAG` 之后先 `echo "$TAG"` 看一眼。处理办法是把 `.git` 交给顶层目录的属主（不需要 sudo，用同一个镜像）：
+
+  ```sh
+  docker run --rm --network none --entrypoint chown -v "$PWD":"$PWD" alpine/git:v2.54.1 -R "$(stat -c %u:%g .)" "$PWD/.git"
+  ```
+
+  只改 `.git`，不要对整个检出目录 `chown -R`：`deploy/.env`、`deploy/app.env` 在里面，它们的属主另有讲究（见“网页”一节里 `.env` 是怎么写的）。之后 `git checkout` 如果对某些文件报 `Permission denied`，那些文件也是另一个属主的：`find . -xdev -not -user "$(stat -c %u .)" -not -path './deploy/*'` 列出来，照样改。
 - 镜像钉在一个版本上（`alpine/git:v2.54.1`，入口就是 `git`）；第一次用时会拉取，之后在本机。核心仓库是公开的，取代码不需要凭据。
 - 定义只在这个 shell 里有效，新开的 shell 要重新定义。`deploy/upgrade.sh` 和 `deploy/web.sh` 自己都不调 git，不受影响。
 
@@ -343,9 +350,12 @@ deploy/web.sh list                            # 有哪些版本；哪个是 .env
 deploy/web.sh prune --dry-run                 # 清理旧版本之前先看会删哪些；去掉 --dry-run 才删
 ```
 
-- **`fetch` 依次做**：先看应用的镜像和 `web-releases` 在不在 → 匿名下载（只走 https，最多 50 MB）→ sha256 对不上就停，不解包 → 解开之后超过 200 MB 的不解（解之前过一遍 gzip 数出来的，不落盘）→ 解到临时目录 → 检查顶层有 `index.html`，没有 `_headers`、`_redirects`、`.assetsignore`、`_worker.js`（有这些或没有 `index.html`，服务拒绝启动，见仓库 README 的“同一个域名下的网页和接口”），里面只有文件和目录（没有符号链接），`version.json` 是 `{"name":"keepessence-web","version":"<不带 v 的 tag>","commit":"<40 位提交号>"}`：**真的按 JSON 解析**（在应用镜像的一个容器里用 node，文件从标准输入给它，没有网络、什么都不挂），不是 JSON、不是一个对象、名字不对、版本不是这个 tag、提交号不是 40 位小写十六进制，都拒绝；只是文字里含这几个词的不算 → 以 `10001:10001` 拷进 `web-releases/.tmp-<tag>`，改成只读，再改名成 `web-releases/<tag>`。哪一步不对都以退出码 1 结束，不留东西。**`web-releases/<tag>` 已经在了就拒绝，不覆盖**：先弄清它为什么在（`list` 看谁在用）。
-- **`fetch` 的两个上限和临时目录**：`KE_WEB_MAX_DOWNLOAD_MB`（缺省 50）、`KE_WEB_MAX_UNPACKED_MB`（缺省 200），环境变量，单位 MB。临时目录（下载的包和解开的内容）设了 `KE_WEB_TMP` 就建在那里；没设时建在 `web-releases` 旁边（同一个文件系统；执行的人在那里能写的话），否则建在 `deploy/` 里。**不放 `/tmp`**（可能是内存盘），除非 `KE_WEB_TMP` 指过去。名字是 `.web-fetch.<随机>`，`fetch` 不管怎么结束都删掉它，包里的目录是什么权限（哪怕 000）都删得掉；`fetch` 被杀掉留下的，下一次 `fetch` 开始时清掉。
-- **`use` 就是 `deploy/upgrade.sh --web <目录>`**（重叠切换，和“同一个镜像再起一遍”是同一个动作，只是新颜色挂的是新目录），切换成功之后由 `upgrade.sh` 在写 `KE_TAG` 的同一处把 `KE_WEB_DIR` 写进 `deploy/.env`，原来的值记成 `KE_WEB_DIR_BEFORE`。`.env` 这一次要改的几行（`KE_TAG`、`COMPOSE_PROFILES`、`KE_WEB_DIR`、`KE_WEB_DIR_BEFORE`）**一次写完**：写进同一个目录里的一份拷贝，落盘，再改名顶替原文件（权限和属主不变），所以不会有“写了前两行、后两行没写”的 `.env`。然后打印新应用启动日志里的那一行（`web app: 18 files, … bytes, version 1.12.15, read from /web`）、它挂的目录和 `version.json`。从外面核对：`curl -s https://<主机名>/version.json`，或 `/admin/overview` 的 `config.web_version`。
+- **`fetch` 依次做**：先看应用的镜像和 `web-releases` 在不在 → 匿名下载（只走 https，最多 50 MB）→ sha256 对不上就停，不解包 → 解开之后超过 200 MB 的不解（解之前过一遍 gzip 数出来的，不落盘）→ 解到临时目录，**再量一次**解出来的东西，按读的人看到的大小算（带空洞的文件在包里和盘上都只有几个字节，读起来是它声称的那么大），超过 200 MB 就停、什么都不放进去 → 检查顶层有 `index.html`，没有 `_headers`、`_redirects`、`.assetsignore`、`_worker.js`（有这些或没有 `index.html`，服务拒绝启动，见仓库 README 的“同一个域名下的网页和接口”），里面只有文件和目录（没有符号链接），`version.json` 是 `{"name":"keepessence-web","version":"<不带 v 的 tag>","commit":"<40 位提交号>"}`：**真的按 JSON 解析**（在应用镜像的一个容器里用 node，文件从标准输入给它，没有网络、什么都不挂），不是 JSON、不是一个对象、名字不对、版本不是这个 tag、提交号不是 40 位小写十六进制，都拒绝；只是文字里含这几个词的不算 → 以 `10001:10001` 拷进 `web-releases/.tmp-<tag>`，改成只读，再改名成 `web-releases/<tag>`。哪一步不对都以退出码 1 结束，不留东西。**`web-releases/<tag>` 已经在了就拒绝，不覆盖**：先弄清它为什么在（`list` 看谁在用）。
+- **`fetch` 的两个上限和临时目录**：`KE_WEB_MAX_DOWNLOAD_MB`（缺省 50）、`KE_WEB_MAX_UNPACKED_MB`（缺省 200），环境变量，单位 MB。临时目录（下载的包和解开的内容）设了 `KE_WEB_TMP` 就建在那里；没设时建在 `web-releases` 旁边（同一个文件系统；执行的人在那里能写的话），否则建在 `deploy/` 里。**不放 `/tmp`**（可能是内存盘），除非 `KE_WEB_TMP` 指过去。名字是 `.web-fetch.<随机>`，`fetch` 不管怎么结束都删掉它，包里的目录是什么权限（哪怕 000）都删得掉；`fetch` 被杀掉留下的，下一次 `fetch` 开始时清掉。 **`KE_WEB_TMP` 要是一条绝对路径**，只含字母、数字和 `. _ @ + -`（和这里其他路径同一条规矩）：相对路径、带逗号或空格的，在下载之前就拒绝（它最后要交给 docker 挂载，那时才报错就晚了）；没设 `KE_WEB_TMP`、退到 `web-releases` 旁边或 `deploy/` 时，那个目录的路径不合规矩也在这里拒绝，并请你用 `KE_WEB_TMP` 另指一处。**两套实例可以把 `KE_WEB_TMP` 指到同一处**：每个 `fetch` 在运行期间锁着自己的 `.web-fetch.<随机>`，开始时只清没有人锁着的（被杀掉的 `fetch` 留下的），不会删另一套实例正在用的。退到 `deploy/` 时的 `.web-fetch.*` 不进仓库也不进镜像的构建上下文（`.gitignore`、`.dockerignore`）。
+- **`use` 就是 `deploy/upgrade.sh --web <目录>`**（重叠切换，和“同一个镜像再起一遍”是同一个动作，只是新颜色挂的是新目录），切换成功之后由 `upgrade.sh` 在写 `KE_TAG` 的同一处把 `KE_WEB_DIR` 写进 `deploy/.env`，原来的值记成 `KE_WEB_DIR_BEFORE`。`.env` 这一次要改的几行（`KE_TAG`、`COMPOSE_PROFILES`、`KE_WEB_DIR`、`KE_WEB_DIR_BEFORE`）**一次写完**：写进同一个目录里的一份拷贝，落盘，再改名顶替原文件（权限、属主和组都不变），所以不会有“写了前两行、后两行没写”的 `.env`。然后打印新应用启动日志里的那一行（`web app: 18 files, … bytes, version 1.12.15, read from /web`）、它挂的目录和 `version.json`。从外面核对：`curl -s https://<主机名>/version.json`，或 `/admin/overview` 的 `config.web_version`。
+- **`deploy/.env` 换得了才开始。** 改名顶替之后新文件要和原来同一个属主、同一个组，所以 `upgrade.sh`（带不带 `--web`）在动任何东西之前先试：执行的人能不能把一个文件交给 `.env` 的属主和组。不能（比如 `.env` 是 `0:955`、执行的人是组里的普通用户）就在开头拒绝，说明是谁的、怎么办：以属主或 root 的身份跑，或者把 `.env` 改给执行的人。`.env` 是符号链接的也在开头拒绝（改名会把链接换成普通文件）。两种都是“Nothing was changed”。
+- **切换做完了、`.env` 却没写成**（盘满是最常见的原因）：脚本以 `THE SWITCH IS DONE` 开头的一句结束，退出码 1，说清楚新的已经在服务、`.env` 还是原来的内容、哪几行没写进去。腾出空间后**再跑同一条命令**：它用同一个镜像、同一个网页目录再切一次，把文件写上。在那之前不要不带参数跑 `upgrade.sh`（它会照 `.env` 里的旧值切回去）。
+- **`list`、`prune` 看每个容器挂了什么时，容器正好没了**（别人的短命容器，在列出和查看之间退出并被删掉）：跳过它，不算错。docker 答不上来的其他情形（连不上 daemon 之类）`prune` 一个目录都不删、`list` 也到此为止：拿不准某个目录有没有被挂着，就不删。
 - **新目录有问题（没有 `index.html`、读不了、不存在）**：新颜色起不来，被停掉，退出码 1；旧颜色一直在服务，发的还是原来的网页，`deploy/.env` 没变。目录不存在时 docker 根本不启动容器，脚本在 docker 的原话（`bind source path does not exist`）后面补一句 `core-<颜色> (<标签>) served all along; nothing was changed`。
 - **`--web` 只收“就是一条路径”的绝对路径**：字母、数字和 `. _ @ + -`，末尾没有 `/`，中间没有 `.` 或 `..` 这样的段（`prune` 按路径的最后一段认目录，`…/v1.12.15/.` 它认不出来）。`.env` 里**原来的** `KE_WEB_DIR` 要被记成 `KE_WEB_DIR_BEFORE`，所以带 `--web` 时它也要过同一条规则：不合（带空格、`|`、`&`、末尾有 `/`……）就在动任何东西之前拒绝，把那一行手工改对（`deploy/web.sh list` 看现在挂的是哪个目录）再来。
 - **带着 `--web` 的升级被打断了，重跑时也要带同一个 `--web <目录>`**（`deploy/web.sh use <同一个 tag>` 就是）。`KE_WEB_DIR` 和 `KE_TAG` 一样，要到成功的最后一步才写；不带 `--web` 重跑，新起的应用挂的是 `.env` 里还没改的那个目录，等于悄悄退回了旧网页。
@@ -573,7 +583,7 @@ docker run --rm keepessence-core:test npm run test:node
 docker image rm keepessence-core:test
 ```
 
-这个镜像里没有 `curl`，所以 `test-node/deploy.test.ts` 里要真的下载一个包的 5 条（名字以 `fetch:` 开头的）在这里被跳过，测不到；`deploy/web.sh fetch` 本来也是在宿主机上跑的，这 5 条在有 `curl` 的机器上跑（开发机、CI）。不为它往镜像里装 `curl`。
+这个镜像里没有 `curl`，所以 `test-node/deploy.test.ts` 里要真的下载一个包的 8 条（名字以 `fetch:` 开头的）在这里被跳过，测不到；`deploy/web.sh fetch` 本来也是在宿主机上跑的，这 8 条在有 `curl` 的机器上跑（开发机、CI）。不为它往镜像里装 `curl`。
 
 ## 正式切换：打开隧道
 

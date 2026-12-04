@@ -55,8 +55,11 @@
 # back to that one without saying so.
 #
 # deploy/.env is written once per run, at the end: every line that changes goes into a copy of the file, the copy
-# is written to the disk and takes the file's name in one step (same directory, same mode and owner). A run that
-# ends anywhere before that has left the file as it was, whole.
+# is written to the disk and takes the file's name in one step (same directory, same mode, owner and group). A run that
+# ends anywhere before that has left the file as it was, whole. Whether that can be done is asked before anything
+# is touched: a deploy/.env that is a symbolic link, or that belongs to an owner and group the one who runs this
+# cannot give a file to, is refused there. When the file cannot be written at the end (a disk that is full), the
+# switch is done all the same and the script says so, with status 1: the same command again writes it.
 #
 # Settings, from the environment: KE_UPGRADE_WAIT (seconds to wait for the new one, see above),
 # KE_UPGRADE_DRAIN (seconds between moving the proxy and stopping the old one, default 3),
@@ -89,28 +92,43 @@ env_get() { sed -n "s/^$1=//p" "$envfile" | tail -n 1; }
 # added at its end), written to the disk, then given the file's name. Nobody reads a file that has some of the
 # lines and not the others, and a value is written as it is, whatever characters are in it.
 env_write() {
-  local copy=$here/.env.upgrade-new line name pair
+  local copy=$here/.env.upgrade-new line name pair text=
   local -A new=() written=()
   for pair in "$@"; do new[${pair%%=*}]=${pair#*=}; done
-  : > "$copy"
-  chmod --reference="$envfile" "$copy"
-  chown --reference="$envfile" "$copy" 2> /dev/null || true
   while IFS= read -r line || [ -n "$line" ]; do
     name=${line%%=*}
     if [[ "$line" == *=* ]] && [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && [ -n "${new[$name]+set}" ]; then
-      printf '%s=%s\n' "$name" "${new[$name]}"
+      text+="$name=${new[$name]}"$'\n'
       written[$name]=1
     else
-      printf '%s\n' "$line"
+      text+="$line"$'\n'
     fi
-  done < "$envfile" >> "$copy"
+  done < "$envfile"
   for pair in "$@"; do
     name=${pair%%=*}
-    [ -n "${written[$name]+set}" ] || printf '%s\n' "$pair" >> "$copy"
+    [ -n "${written[$name]+set}" ] || text+="$pair"$'\n'
   done
-  sync "$copy"
-  mv -f "$copy" "$envfile"
-  sync "$here" 2> /dev/null || true
+  # Each step is asked whether it worked (a disk that is full fails the first that writes): the file keeps its
+  # name until a whole copy, with its mode, owner and group, is on the disk.
+  if : > "$copy" && chmod --reference="$envfile" "$copy" && chown --reference="$envfile" "$copy" \
+    && printf '%s' "$text" > "$copy" && sync "$copy" && mv -f "$copy" "$envfile"; then
+    sync "$here" 2> /dev/null || true
+    return 0
+  fi
+  rm -f "$copy" 2> /dev/null || true
+  return 1
+}
+# Asked before anything is touched: can deploy/.env be replaced by a copy that has its owner and its group? It is
+# a file of its own (a link would be replaced by a file), and whoever runs this can give a file to that owner.
+env_can_be_replaced() {
+  local probe=$here/.env.upgrade-new
+  [ ! -L "$envfile" ] || die "$envfile is a symbolic link. The upgrade replaces the file by a copy of itself, which would put a file where the link is: make it a file of its own in $here. Nothing was changed"
+  [ -w "$envfile" ] && [ -w "$here" ] || die "$envfile, or the directory it is in, cannot be written by $(id -un): the upgrade could not write down what it did. Nothing was changed"
+  if ! { : > "$probe" && chown --reference="$envfile" "$probe"; } 2> /dev/null; then
+    rm -f "$probe" 2> /dev/null || true
+    die "$envfile belongs to $(stat -c %u:%g "$envfile"), and $(id -un) ($(id -u):$(id -g)) cannot give a file to that owner and group: the copy that replaces it at the end would belong to $(id -un). Run this as the file's owner (or as root), or make the file $(id -un)'s. Nothing was changed"
+  fi
+  rm -f "$probe"
 }
 
 # An absolute path that is nothing but a path, as it will stand in deploy/.env: letters, digits and . _ @ + -, no /
@@ -200,7 +218,7 @@ done
 exec 9> "$here/.upgrade.lock"
 flock -n 9 || die "another upgrade is running"
 # What the end of this run needs, asked now: the file can be replaced by a copy of itself.
-[ -w "$envfile" ] && [ -w "$here" ] || die "$envfile, or the directory it is in, cannot be written by $(id -un): the upgrade could not write down what it did. Nothing was changed"
+env_can_be_replaced
 
 was=$(env_get KE_TAG)
 tag=${tag:-$was}
@@ -276,7 +294,7 @@ elif [ "$stop_first" = 1 ]; then
     failed=$why
     show_log
     if back_on_the_image_before; then
-      env_write "COMPOSE_PROFILES=$(profiles_with "$new")"
+      env_write "COMPOSE_PROFILES=$(profiles_with "$new")" || echo "upgrade: deploy/.env could not be written (is the disk full?): COMPOSE_PROFILES still names the other colour. Set it to $(profiles_with "$new") by hand" >&2
       die "core-$new on $tag $failed. core-$new now runs the image that served before ($was) and answers, $((SECONDS - held_since)) s after the proxy began to hold requests (it answers 502 to one it has held for $hold_seconds s); KE_TAG is unchanged. If $tag ran a migration before it failed, $was is now on the changed database"
     fi
     if [ -n "$old" ]; then
@@ -317,7 +335,8 @@ if [ -n "$web" ]; then
   if [ "$web" != "$web_was" ] && [ -n "$web_was" ]; then lines+=("KE_WEB_DIR_BEFORE=$web_was"); fi
   lines+=("KE_WEB_DIR=$web")
 fi
-env_write "${lines[@]}"
+# The switch is done by now, whatever becomes of the file.
+env_write "${lines[@]}" || die "THE SWITCH IS DONE: core-$new serves keepessence-core:$tag${web:+ with the web app of $web}${old:+, and core-$old is stopped}. But deploy/.env could not be written (is the disk full? what failed is above), so it still says what was true before: ${lines[*]} are not in it. Make room, then run the same command again: it switches once more, to the same image${web:+ and web app}, and writes the file"
 if [ -n "$web" ]; then
   say "done: core-$new serves keepessence-core:$tag with the web app of $web (deploy/.env: KE_TAG=$tag, COMPOSE_PROFILES=$profiles, KE_WEB_DIR=$web)"
 else

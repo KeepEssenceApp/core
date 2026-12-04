@@ -34,13 +34,14 @@
 #      This script does not download that file: it comes from where the package comes from, so it could not
 #      say more than the package itself)
 #   3. it must unpack to no more than KE_WEB_MAX_UNPACKED_MB (200): measured on the way through gzip, before
-#      anything of it is written. Unpacked in a temporary directory, it must have index.html at the top; none of
-#      _headers, _redirects, .assetsignore, _worker.js there (the application refuses to start on those);
-#      nothing but files and folders (no symbolic link); and a version.json that is JSON, an object that says
-#      name keepessence-web, version TAG without the v, and a commit's full id:
-#      {"name":"keepessence-web","version":"1.12.15","commit":"<40 hex digits>"}. The file is parsed, by node in
-#      a container of the application's image with no network and nothing mounted: text that only holds those
-#      words is not taken for it
+#      anything of it is written, and again on what was unpacked, each file at the size a reader sees (a file
+#      with holes in it is small in the package and on the disk). Unpacked in a temporary directory, it must
+#      have index.html at the top; none of _headers, _redirects, .assetsignore, _worker.js there (the
+#      application refuses to start on those); nothing but files and folders (no symbolic link); and a
+#      version.json that is JSON, an object that says name keepessence-web, version TAG without the v, and a
+#      commit's full id: {"name":"keepessence-web","version":"1.12.15","commit":"<40 hex digits>"}. The file is
+#      parsed, by node in a container of the application's image with no network and nothing mounted: text
+#      that only holds those words is not taken for it
 #   4. copied to web-releases/TAG as KE_UID:KE_GID, readable by that user alone and writable by nobody, under
 #      another name first: the directory is whole when it has its name
 #
@@ -52,7 +53,9 @@
 # KE_WEB_TMP when that is set; otherwise beside web-releases, on the same file system, when whoever runs this
 # can write there; otherwise in deploy/. Never in /tmp unless KE_WEB_TMP says so: /tmp may be memory. It is
 # removed when fetch ends, however it ends, whatever modes the package gave its folders; one left by a fetch that
-# was killed is removed by the next fetch.
+# was killed is removed by the next fetch. A fetch holds a lock on its directory while it runs, and only one that
+# nobody holds is taken for left behind: two deployments on one machine may name the same KE_WEB_TMP. KE_WEB_TMP
+# is an absolute path by the rule for every path here; anything else is refused before the download.
 #
 # What this needs on the host: bash, curl, tar, gzip, sha256sum, flock and docker. No git, no rsync, no Node, no sudo:
 # what is done inside web-releases is done in a container of the application's image (keepessence-core:KE_TAG),
@@ -171,13 +174,25 @@ megabytes() {
 work_base() {
   local base=${KE_WEB_TMP:-}
   if [ -n "$base" ]; then
-    [ -d "$base" ] && [ -w "$base" ] || die "KE_WEB_TMP: $base is not a directory that $(id -un) can write"
+    tmp_ok
   else
     base=$(dirname "$releases")
     [ -d "$base" ] && [ -w "$base" ] && [ -x "$base" ] || base=$here
+    # docker is handed this path in the last step: one it would not take is found out here.
+    a_dir "$base" || die "the temporary directory would be made in $base, which is not an absolute path of letters, digits and . _ @ + -: name another with KE_WEB_TMP. Nothing was downloaded"
   fi
   echo "$base"
 }
+# KE_WEB_TMP, when it is set, before anything else is looked at: a path by the rule of every other one here (it
+# is handed to docker in the last step, where a relative path or a comma would end the fetch), and a directory.
+tmp_ok() {
+  local base=${KE_WEB_TMP:-}
+  [ -n "$base" ] || return 0
+  a_dir "$base" || die "KE_WEB_TMP: $base is not an absolute path of letters, digits and . _ @ + - (no / at the end, no part that is . or ..). Nothing was downloaded"
+  [ -d "$base" ] && [ -w "$base" ] && [ -x "$base" ] || die "KE_WEB_TMP: $base is not a directory that $(id -un) can write. Nothing was downloaded"
+}
+# A fetch holds a lock on its temporary directory for as long as it runs: one whose lock can be taken is nobody's.
+abandoned() { [ -d "$1" ] && [ ! -L "$1" ] && flock -n "$1" true 2> /dev/null; }
 # A package may give its folders any mode, none at all too: ours first, then away with it.
 remove_work() { chmod -R u+rwx "$@" 2> /dev/null || true; rm -rf "$@"; }
 
@@ -190,18 +205,22 @@ fetch() {
   local max_download max_unpacked base stale size
   max_download=$(megabytes KE_WEB_MAX_DOWNLOAD_MB 50)
   max_unpacked=$(megabytes KE_WEB_MAX_UNPACKED_MB 200)
+  tmp_ok
   settings; locked
   # Before anything is downloaded: the image that reads the build, and the directory it goes to, are there.
   releases_ready
 
   base=$(work_base)
-  # Under the lock no other fetch is at work: one of these that is there was left by a fetch that was killed.
+  # One of these that nobody holds was left by a fetch that was killed. One that is held is at work: the fetch of
+  # another deployment on this machine that has its temporary directory in the same place.
   for stale in "$base"/.web-fetch.*; do
-    if [ -d "$stale" ] && [ ! -L "$stale" ]; then remove_work "$stale"; fi
+    if abandoned "$stale"; then remove_work "$stale"; fi
   done
   work=$(mktemp -d "$base/.web-fetch.XXXXXX")
   # shellcheck disable=SC2064
   trap "remove_work '$work'" EXIT
+  exec 7< "$work"
+  flock -n 7 || die "could not take the lock on $work"
   url=${KE_WEB_DOWNLOAD:-$repo_downloads}/$tag/keepessence-web-$tag.tar.gz
   say "downloading $url"
   # https and nothing else, redirects included, unless the address was given by hand.
@@ -223,6 +242,11 @@ fetch() {
   tar -xzf "$work/web.tar.gz" -C "$work/build" --no-same-owner --no-same-permissions || die "the file is not a tar.gz that unpacks"
   # Whatever modes the package gave: this user can go through all of it. (Links found on the way are not followed.)
   chmod -R u+rwX "$work/build"
+  # Once more, on what was written: a file with holes in it (tar's sparse entries) is a few bytes on the way
+  # through gzip and on the disk, and as large as it says to whoever reads it. Counted as a reader would.
+  size=$(du -sb "$work/build" | cut -f 1)
+  [[ "$size" =~ ^[0-9]+$ ]] || die "could not measure what was unpacked: nothing was put in place"
+  [ "$size" -le $((max_unpacked * 1048576)) ] || die "the file unpacks to $size bytes as a reader counts them (files with holes in them), more than $max_unpacked MB (KE_WEB_MAX_UNPACKED_MB). Nothing was put in place"
   check_build "$work/build" "$tag"
   say "the build is in order: $(find "$work/build" -type f | wc -l) files, version ${build_says% *}, commit ${build_says#* }"
 
@@ -272,11 +296,25 @@ use() {
 }
 
 # Every bind mount at /web of every container on this machine, running or not: "container-name<TAB>source".
+# A container that is gone between the listing and the question (a short-lived one of anybody's) has nothing
+# mounted and is left out. Anything else docker does not answer ends the command: what cannot be asked is not
+# taken for "not mounted".
 mounted() {
-  local ids; ids=$(docker ps -aq)
+  local ids id out err format='{{$n := .Name}}{{range .Mounts}}{{if eq .Destination "/web"}}{{$n}}{{"\t"}}{{.Source}}{{"\n"}}{{end}}{{end}}'
+  ids=$(docker ps -aq) || die "could not list the containers on this machine: nothing was removed"
   [ -n "$ids" ] || return 0
   # shellcheck disable=SC2086
-  docker inspect --format '{{$n := .Name}}{{range .Mounts}}{{if eq .Destination "/web"}}{{$n}}{{"\t"}}{{.Source}}{{"\n"}}{{end}}{{end}}' $ids | sed '/^$/d; s|^/||'
+  if ! out=$(docker inspect --format "$format" $ids 2> /dev/null); then
+    out=
+    for id in $ids; do
+      if err=$(docker inspect --format "$format" "$id" 2>&1); then
+        out+=$err$'\n'
+      elif ! grep -qi 'no such' <<< "$err"; then
+        die "could not ask docker what container $id has mounted ($(head -n 1 <<< "$err")): nothing was removed"
+      fi
+    done
+  fi
+  sed '/^$/d; s|^/||' <<< "$out"
 }
 # The names under web-releases with the version each says it is: "name<TAB>version", "-" when it does not say,
 # "link" for a symbolic link (which is not followed: not to see what it is, not to read a version).
@@ -307,7 +345,7 @@ list() {
   [ $# -eq 0 ] || die "list takes nothing"
   settings; releases_ready
   local name version why all
-  mounts=$(mounted)
+  mounts=$(mounted) || exit 1
   all=$(versions)
   say "$releases:"
   if [ -z "$all" ]; then say "  (empty)"; fi
@@ -336,7 +374,7 @@ prune() {
   flock -n 9 || die "an upgrade is running: prune afterwards"
   releases_ready
   local name version why kept=0 remove=()
-  mounts=$(mounted)
+  mounts=$(mounted) || exit 1
   # Newest first, so that the ones that stay for being new are the newest.
   while IFS=$'\t' read -r name version; do
     [ -n "$name" ] || continue
