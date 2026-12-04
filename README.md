@@ -181,6 +181,21 @@ ALLOW_HTTP=1 SIGNING_KEY=... ADMIN_SECRET=... npm run start:node   # http://127.
 
 **怎么核对的。** `node scripts/web-compare.mjs <dist 目录>` 在本机用 `wrangler dev` 起一个和 web 仓库同样配置的 Worker，再起 Node 这一侧，对同一个目录把每个文件和一组覆盖上面规则的请求各问一遍，逐个比较状态码、`Location`、`Content-Type`、`Cache-Control`、ETag 的形状和内容。不联网。用 web 仓库 `b7b87bf` 的构建产物（17 个文件）问了 98 个请求，没有不同。`test-node/web.test.ts` 把同样的规则写成了测试。
 
+**网页怎么来、怎么更新。** `WEB_DIR` 里放的是 web 仓库（`KeepEssenceApp/web`）在指定提交上构建出的 `dist` 目录，现在固定在 `b7b87bf4`（v1.12.14）：
+
+```sh
+git clone https://github.com/KeepEssenceApp/web.git && cd web && git checkout b7b87bf4
+npm ci && npm run build        # 产出 dist/：index.html、assets/、sw.js、manifest.webmanifest、icons/、brand/、favicon.ico
+```
+
+构建不需要任何密钥，产物和接口地址无关（网页和接口同域，用相对路径）。切换之后网页的发布不再是 `wrangler deploy`，而是这三步：
+
+1. 在新的提交上按上面构建出 `dist`。
+2. 把 `WEB_DIR` 指的目录换成新的 `dist`（整个目录换，不要往旧目录里叠：旧的带哈希名的文件留着没有害处，但 `index.html` 和它引用的文件必须是同一次构建的）。
+3. **重启服务。** 目录只在启动时读一次，不重启新文件不生效；启动日志里的 `web app: N files, N bytes, read from …` 这一行可以核对读到的是不是新的一份。
+
+重启的那一两秒里网页和接口都不可用。已经打开的页面不受影响；重启之后它们再请求已经不存在的旧文件名时拿到的是 `index.html`（单页回退），网页自己会重新载入一次（web 仓库 `index.html` 里处理 QA #77 的那段脚本），和 V1 上发布新版时一样。
+
 ### 从 V1 迁数据库
 
 `node dist/import-d1.mjs <导出的 .sql> <要写出的 core.sqlite>`（`npm run build:node` 之后就有；`--migrations` 缺省是 `./migrations`）。输入是 `wrangler d1 export` 写出的 SQL 文件，输出是 V2 用的 SQLite 文件。做法和依据写在 `src/node/import-d1.ts` 开头，要点：
