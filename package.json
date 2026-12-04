@@ -10,14 +10,21 @@
     "dev": "npm run gen && wrangler d1 migrations apply DB --local && wrangler dev --port 8801 --local-upstream localhost:8801",
     "deploy": "npm run gen && wrangler d1 migrations apply DB --remote && wrangler deploy",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:node": "vitest run -c vitest.node.config.ts",
+    "build:node": "npm run gen && node scripts/build-node.mjs",
+    "start:node": "node --enable-source-maps dist/server.mjs"
   },
   "dependencies": {
-    "hono": "^4.13.21"
+    "@hono/node-server": "^2.1.11",
+    "hono": "^4.13.21",
+    "html-rewriter-wasm": "^0.4.1"
   },
   "devDependencies": {
     "@cloudflare/vitest-pool-workers": "^0.23.0",
     "@cloudflare/workers-types": "^5.20261124.1",
+    "@types/node": "^26.6.11",
+    "esbuild": "^0.28.2",
     "typescript": "^7.0.2",
     "vitest": "4.1.12",
     "wrangler": "^4.167.0",
