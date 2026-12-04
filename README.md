@@ -154,7 +154,8 @@ ALLOW_HTTP=1 SIGNING_KEY=... ADMIN_SECRET=... npm run start:node   # http://127.
 | 情形 | 回答 |
 | --- | --- |
 | 路径正好是一个文件（`/sw.js`、`/assets/index-xxx.js`） | 200，文件内容 |
-| 路径不对应任何文件（`/today`、`/a/b/c`、已经不存在的 `/assets/旧文件.js`、`/icons/`） | 200，内容是 `/index.html`（单页应用回退，不是 404） |
+| 路径不对应任何文件（`/today`、`/a/b/c`、`/icons/`） | 200，内容是 `/index.html`（单页应用回退，不是 404） |
+| `/assets/` 下的路径不对应任何文件（已经不存在的 `/assets/旧文件.js`） | 404，没有内容，`Cache-Control: no-store`（见下面“不一样的地方”） |
 | `/index.html`、`/index` | 307 到 `/`，查询串保留 |
 | 有 `foo.html`：`/foo` | 200；`/foo.html`、`/foo/`、`/foo/index`、`/foo/index.html` 回 307 到 `/foo` |
 | 有 `foo/index.html`：`/foo/` | 200；`/foo`、`/foo.html`、`/foo/index`、`/foo/index.html` 回 307 到 `/foo/` |
@@ -165,12 +166,13 @@ ALLOW_HTTP=1 SIGNING_KEY=... ADMIN_SECRET=... npm run start:node   # http://127.
 
 | 头 | 值 |
 | --- | --- |
-| `Cache-Control` | 所有文件（含带哈希名的 `/assets/…`）都是 `public, max-age=0, must-revalidate`；请求带 `Authorization` 或 `Range` 时不发这个头 |
+| `Cache-Control` | 所有文件（含带哈希名的 `/assets/…`）都是 `public, max-age=0, must-revalidate`；请求带 `Authorization` 或 `Range` 时不发这个头。`/assets/` 下的 404 是 `no-store` |
 | `ETag` | `"32 位十六进制"` |
 | `Content-Type` | 按文件名查表（和 wrangler 上传时用的是同一个库 `mime`），`text/` 开头的补上 `; charset=utf-8`。现在这份构建里：`.html` 是 `text/html; charset=utf-8`，`.js` 是 `text/javascript; charset=utf-8`，`.css` 是 `text/css; charset=utf-8`，`.webmanifest` 是 `application/manifest+json`，`.svg` 是 `image/svg+xml`，`.png` 是 `image/png`，`.ico` 是 `image/vnd.microsoft.icon` |
 
 和 Workers 上不一样的地方，都是有意的：
 
+- **`/assets/` 下不存在的文件回 404，不回 `index.html`。** 那里的文件名都带着内容的哈希，这样的路径只可能是另一个版本的文件，不会是一个页面；回 200 加 `text/html` 的话，核对上线时一个不存在的文件看起来像是“取到了”。平台上（和 V1 上）这种请求回的是 `index.html`。网页首页里处理取不到文件的那段脚本（web 仓库 `index.html`，QA #77）对两种应答的反应相同：重新载入一次。404 带 `no-store`，免得前面的缓存记住一个下一个版本里会有的文件名“不存在”。只限 `/assets/` 之下；`/assets` 本身和别处的路径照旧回页面。
 - **ETag 的值不同，形状相同。** 平台用它自己的哈希（内容加扩展名的 BLAKE3），这里用内容加扩展名的 SHA-256 的前 32 位。切换后浏览器对每个文件重新验证一次。
 - **没有 `CF-Cache-Status`。** 那是平台缓存加的。
 - **不压缩。** 平台的静态文件服务本身也不压缩，压缩是 Cloudflare 边缘做的，V2 前面同样有它。
@@ -179,7 +181,7 @@ ALLOW_HTTP=1 SIGNING_KEY=... ADMIN_SECRET=... npm run start:node   # http://127.
 - **不跟符号链接。** wrangler 上传时会跟；这里不跟，目录之外的文件任何时候都送不出去。构建产物里没有符号链接。
 - **表里查不到类型的文件名**（`LICENSE`、未知扩展名）：经 Node 的 HTTP 适配层发出去是 `text/plain; charset=UTF-8`；本机跑的平台服务不发 `Content-Type`，线上发什么没有查（不向线上发请求）。构建产物里没有这样的文件。
 
-**怎么核对的。** `node scripts/web-compare.mjs <dist 目录>` 在本机用 `wrangler dev` 起一个和 web 仓库同样配置的 Worker，再起 Node 这一侧，对同一个目录把每个文件和一组覆盖上面规则的请求各问一遍，逐个比较状态码、`Location`、`Content-Type`、`Cache-Control`、ETag 的形状和内容。不联网。用 web 仓库 `b7b87bf` 的构建产物（17 个文件）问了 98 个请求，没有不同。`test-node/web.test.ts` 把同样的规则写成了测试。
+**怎么核对的。** `node scripts/web-compare.mjs <dist 目录>` 在本机用 `wrangler dev` 起一个和 web 仓库同样配置的 Worker，再起 Node 这一侧，对同一个目录把每个文件和一组覆盖上面规则的请求各问一遍，逐个比较状态码、`Location`、`Content-Type`、`Cache-Control`、ETag 的形状和内容。不联网。用 web 仓库 `b7b87bf` 的构建产物（17 个文件）问了 98 个请求，没有不同（那是在 `/assets/` 下回 404 之前；之后这个工具把 `/assets/gone-123.js` 这一个请求单独核对成“平台 200、这里 404”，不计入不同）。`test-node/web.test.ts` 把同样的规则写成了测试。
 
 **网页怎么来、怎么更新。** `WEB_DIR` 里放的是 web 仓库（`KeepEssenceApp/web`）某一个版本构建出的 `dist` 目录：`index.html`、`assets/`、`sw.js`、`manifest.webmanifest`、`icons/`、`brand/`、`favicon.ico`，从带附件的版本起还有 `version.json`。构建不需要任何密钥，产物和接口地址无关（网页和接口同域，用相对路径）。
 
@@ -191,7 +193,7 @@ ALLOW_HTTP=1 SIGNING_KEY=... ADMIN_SECRET=... npm run start:node   # http://127.
 
 **不往正在用的目录里换文件**，也不整个目录换掉重启：换进去的文件会在那个容器下一次重启时生效，不管是谁触发的。Release 没有附件的旧版本怎么备，见 deploy/README.md 的“Release 没有附件的旧版本怎么办”。
 
-已经打开的页面不受切换影响，继续跑旧的 JS 直到刷新；它们再请求已经不存在的旧文件名时拿到的是 `index.html`（单页回退），网页自己会重新载入一次（web 仓库 `index.html` 里处理 QA #77 的那段脚本）。
+已经打开的页面不受切换影响，继续跑旧的 JS 直到刷新；它们再请求已经不存在的旧文件名时拿到的是 404，网页自己会重新载入一次（web 仓库 `index.html` 里处理 QA #77 的那段脚本）。
 
 ### 从 V1 迁数据库
 
