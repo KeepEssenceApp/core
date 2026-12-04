@@ -1,6 +1,6 @@
 # 用 Docker Compose 部署 V2
 
-一台机器，一个镜像。镜像在这台机器上从仓库的某个提交构建，不推到任何镜像仓库。网页不在这台机器上构建：按版本从 web 仓库的 Release 下载（见“网页”）。宿主机上只需要 Docker（带 compose 插件）和 git，不需要装 Node。应用前面有一个小的反向代理，升级时新旧两个应用容器在它后面换班，不停机（见“升级到某个提交”）。
+一台机器，一个镜像。镜像在这台机器上从仓库的某个提交构建，不推到任何镜像仓库。网页不在这台机器上构建：按版本从 web 仓库的 Release 下载（见“网页”）。宿主机上只需要 Docker（带 compose 插件），不需要装 Node；git 有就用宿主机的，没有就用容器里的（见“宿主机上没有 git 时”），rsync 哪里都用不到。应用前面有一个小的反向代理，升级时新旧两个应用容器在它后面换班，不停机（见“升级到某个提交”）。
 
 | 文件 | 是什么 |
 |---|---|
@@ -55,6 +55,28 @@ LIVE=$(deploy/upgrade.sh --live)      # core-blue 或 core-green；每次升级�
 - **应用怎么停。** 收到停止信号（`$C stop`、升级、机器关机）后：不再接新连接；正在答的请求答完，响应里带 `Connection: close`，答完就关这条连接；空下来的连接随时关；**10 秒后还没答完的请求被断开**（`deploy/app.env` 里的 `STOP_REQUESTS_MS` 可改，单位毫秒）；然后等后台的活（模型调用、已经开始的定时任务）做完，关库，退出码 0。compose 给容器 40 秒（`stop_grace_period`），到时还没退出就强杀。**升级时旧应用是在代理切走之后才停的，这 10 秒只关系到切走那一刻还没答完的请求**：一个跨过升级、此后超过 13 秒（切走后等的 3 秒加这 10 秒）还没传完的上传会被断开，调用方重传。`baf1e5c` 和它之前的镜像没有这一段：对方一直在用的连接它会一直等，直到 40 秒后被强杀。**手动 `$C stop $LIVE` 和升级不一样**：这时代理还指着它，它关掉空闲连接的那一刻，代理正沿着这条连接发过来的带请求体的请求会回 502（本机每秒两三百个请求时：走查里停 20 次碰到 1 个，复核时停 10 次碰到 4 个，那 4 个都是写入、都没有进库）；之后到的请求被代理按住，等 `$C start $LIVE`。
 - **健康检查**：应用的容器里每 30 秒请求一次 `/v1/meta`（带 `x-forwarded-proto: https`，和隧道发来的一样），200 才算健康。代理的健康检查是同一个请求经它自己转一遍：`app` 显示 healthy 的意思是“经代理打得到应用”，隧道等的就是这个。`TRUSTED_PROXY=1` 和 `ALLOW_HTTP=1` 一个都没设时，应用把所有请求都重定向到 https，谁也用不了，这时显示 unhealthy。
 
+## 宿主机上没有 git 时
+
+下面各节里的 `git …` 是在检出目录里取代码、换提交、看两个提交之间差了什么、取短提交号。宿主机上没有 git 的，在当前这个 shell 里先定义这一个函数，之后每一条 `git …` 照原样执行（`TAG=$(git rev-parse --short HEAD)` 也一样）：
+
+```sh
+# 用容器里的 git 管当前目录：以这个目录属主的身份跑，只挂当前目录，路径和宿主机上一样
+git() { docker run --rm --user "$(stat -c %u:%g .)" -e HOME=/tmp -v "$PWD":"$PWD" -w "$PWD" alpine/git:v2.54.1 "$@"; }
+```
+
+- **只管当前目录**：先 `cd` 到检出目录（`/srv/keepessence/app`）再用，下面的步骤本来就是这样写的。给它别处的路径它看不见。
+- **以目录属主的身份跑**，所以它写出来的文件和原来的属主一致，也不会碰到 git 的“目录属主不是你”那条拒绝。检出目录最初是用 root 在容器里建的，这里就还是 root，不用改。
+- 镜像钉在一个版本上（`alpine/git:v2.54.1`，入口就是 `git`）；第一次用时会拉取，之后在本机。核心仓库是公开的，取代码不需要凭据。
+- 定义只在这个 shell 里有效，新开的 shell 要重新定义。`deploy/upgrade.sh` 和 `deploy/web.sh` 自己都不调 git，不受影响。
+
+**为什么是这样，而不是让 `upgrade.sh` 自己去取代码，或者不用 git、改成下载源码包：**
+
+- `upgrade.sh` 就在它要换掉的那个检出目录里。由它来换提交，等于一个脚本在执行中途把自己和 compose 文件换掉；而且换提交之后、升级之前，有一步是人要看的（这次带不带迁移、是哪一类，决定用重叠还是 `--stop-first`）。所以取代码留在脚本外面，`upgrade.sh` 只认一个已经构建好的镜像标签。
+- 下载某个提交的源码包再用 `cp -R` 盖上去，上一个提交有、这个提交删掉的文件会留在目录里（`migrations/` 里多一个文件就会被执行），也没有了“现在停在哪个提交”和“两个提交之间 `migrations/` 差了什么”这两样；回退时要再下一份。检出目录是一个 git 检出时，这些都是一条命令，而且和有 git 的机器上逐字相同。
+- 所以文档只有一套步骤，区别只在 `git` 这个名字是宿主机的程序还是上面这个函数。
+
+放文件用的都是 `cp`、`install`、`tar`（见各节），没有哪一步需要 rsync。
+
 ## 第一次部署
 
 ```sh
@@ -64,9 +86,10 @@ sudo mkdir -p /srv/keepessence/{data,web-releases,backups}
 sudo chown 10001:10001 /srv/keepessence/{data,web-releases,backups}
 sudo chmod 700 /srv/keepessence/{data,web-releases,backups}
 
-# 2 代码：main 上指定的那个提交
-git clone https://github.com/KeepEssenceApp/core.git /srv/keepessence/app
+# 2 代码：main 上指定的那个提交。宿主机上没有 git 的，cd 之后先定义“宿主机上没有 git 时”的那个函数
+sudo install -d -o "$(id -u)" -g "$(id -g)" /srv/keepessence/app
 cd /srv/keepessence/app
+git clone https://github.com/KeepEssenceApp/core.git .
 git checkout --detach <提交>
 
 # 3 三个 env 文件
@@ -288,7 +311,7 @@ sudo ls -la /srv/keepessence/data                            # 目录 drwx------
 
 ## 网页（`KE_WEB_DIR` 指的那个版本目录）
 
-网页在另一个仓库（`KeepEssenceApp/web`），不放进核心的镜像：两个仓库各有各的版本，网页更新不该重建核心的镜像，核心回退也不该把网页带回去。**服务器上不构建网页**：web 仓库发版时由它的 CI 构建好，作为附件 `keepessence-web-<tag>.tar.gz` 挂在 GitHub Release 上；服务器按 tag 下载、校验、放进一个只属于这个版本的目录，再切过去。
+网页在另一个仓库（`KeepEssenceApp/web`），不放进核心的镜像：两个仓库各有各的版本，网页更新不该重建核心的镜像，核心回退也不该把网页带回去。**服务器上不构建网页**：web 仓库发版时由它的 CI 构建好，作为附件 `keepessence-web-<tag>.tar.gz` 挂在 GitHub Release 上（tag 带 `v`，比如 `keepessence-web-v1.12.15.tar.gz`；包里就是构建产物本身，`index.html` 在最上层，外面不套目录；旁边还有一个同名加 `.sha256` 的附件，是 `sha256sum` 写的那一行）；服务器按 tag 下载、校验、放进一个只属于这个版本的目录，再切过去。
 
 ```
 /srv/keepessence/
@@ -305,6 +328,8 @@ cd /srv/keepessence/app
 
 # 备料：不碰任何容器，没有任何配置指向新目录。sha256 由定下这次上线的人给（GitHub 对每个附件算了一份）：
 #   gh release view v1.12.15 -R KeepEssenceApp/web --json assets -q '.assets[] | "\(.name)  \(.digest)"'
+# （Release 上 keepessence-web-v1.12.15.tar.gz.sha256 那个附件里是同一个数。fetch 不去下载它：它和包来自同一个地方，
+#  说明不了更多；要核对的是“定下这次上线的人给的数”和下载到的包对得上）
 deploy/web.sh fetch v1.12.15 <64 位 sha256>
 
 # 切换：新颜色带着这个目录起来，应答后代理切过去，旧颜色停下。不停机
@@ -318,7 +343,7 @@ deploy/web.sh list                            # 有哪些版本；哪个是 .env
 deploy/web.sh prune --dry-run                 # 清理旧版本之前先看会删哪些；去掉 --dry-run 才删
 ```
 
-- **`fetch` 依次做**：匿名下载（只走 https）→ sha256 对不上就停，不解包 → 解到临时目录 → 检查顶层有 `index.html`，没有 `_headers`、`_redirects`、`.assetsignore`、`_worker.js`（有这些或没有 `index.html`，服务拒绝启动，见仓库 README 的“同一个域名下的网页和接口”），里面只有文件和目录（没有符号链接），`version.json` 写的版本就是这个 tag → 以 `10001:10001` 拷进 `web-releases/.tmp-<tag>`，改成只读，再改名成 `web-releases/<tag>`。哪一步不对都以退出码 1 结束，不留东西。**`web-releases/<tag>` 已经在了就拒绝，不覆盖**：先弄清它为什么在（`list` 看谁在用）。
+- **`fetch` 依次做**：匿名下载（只走 https）→ sha256 对不上就停，不解包 → 解到临时目录 → 检查顶层有 `index.html`，没有 `_headers`、`_redirects`、`.assetsignore`、`_worker.js`（有这些或没有 `index.html`，服务拒绝启动，见仓库 README 的“同一个域名下的网页和接口”），里面只有文件和目录（没有符号链接），`version.json` 写的是 `{"name":"keepessence-web","version":"<不带 v 的 tag>","commit":"<40 位提交号>"}`（名字不对、版本不是这个 tag、提交号不是 40 位十六进制，都拒绝）→ 以 `10001:10001` 拷进 `web-releases/.tmp-<tag>`，改成只读，再改名成 `web-releases/<tag>`。哪一步不对都以退出码 1 结束，不留东西。**`web-releases/<tag>` 已经在了就拒绝，不覆盖**：先弄清它为什么在（`list` 看谁在用）。
 - **`use` 就是 `deploy/upgrade.sh --web <目录>`**（重叠切换，和“同一个镜像再起一遍”是同一个动作，只是新颜色挂的是新目录），切换成功之后由 `upgrade.sh` 在写 `KE_TAG` 的同一处把 `KE_WEB_DIR` 写进 `deploy/.env`，原来的值记成 `KE_WEB_DIR_BEFORE`。然后打印新应用启动日志里的那一行（`web app: 18 files, … bytes, version 1.12.15, read from /web`）、它挂的目录和 `version.json`。从外面核对：`curl -s https://<主机名>/version.json`，或 `/admin/overview` 的 `config.web_version`。
 - **新目录有问题（没有 `index.html`、读不了、不存在）**：新颜色起不来，被停掉，退出码 1；旧颜色一直在服务，发的还是原来的网页，`deploy/.env` 没变。
 - **`--web` 不和 `--stop-first` 一起用**（脚本直接拒绝；从单容器的布局迁过来的那一次也拒绝，它本身就是先停后起）。理由：先停后起的路上，新镜像起不来时是原来的镜像在新颜色上顶上、请求一直被按着；带着新网页的话，要么旧镜像顶上时带的是新网页，要么得连网页一起换回去，而且“起不来”分不清是镜像的事还是目录的事，这些都发生在调用方等着的时候。重叠切换里同样的问题不用任何人等就查出来了。所以分两步：先 `deploy/upgrade.sh --stop-first <标签>`，再 `deploy/web.sh use <tag>`。
@@ -586,8 +611,9 @@ sudo chmod 700 /srv/keepessence-drill/{data,web,backups}
 sudo cp -a "$(sed -n 's/^KE_WEB_DIR=//p' /srv/keepessence/app/deploy/.env)/." /srv/keepessence-drill/web/
 
 # 2 演练自己的检出目录，停在演练起步的那个提交上（要演练迁布局，就是线上现在跑的那个提交）
-git clone https://github.com/KeepEssenceApp/core.git /srv/keepessence-drill/app
-cd /srv/keepessence-drill/app
+sudo install -d -o "$(id -u)" -g "$(id -g)" /srv/keepessence-drill/app
+cd /srv/keepessence-drill/app                             # 没有 git 的宿主机：cd 之后先定义“宿主机上没有 git 时”的那个函数
+git clone https://github.com/KeepEssenceApp/core.git .
 git checkout --detach <起步的提交>
 
 # 3 env 文件：不要拷线上的，从样例重新填
@@ -711,7 +737,9 @@ sudo rm -rf /srv/keepessence-drill                    # 演练的数据、备份
 
 没得到应答的都是代理重新加载那一瞬间被关掉的连接（调用方看到连接被关，不是 5xx），和“容器是怎么跑的”里写的一样。切换的那一刻，拿到旧首页、紧接着去取它引用的文件、而这时已经切过去的请求，七步里一共 2 个，拿到的是首页（单页回退），浏览器里就是重新载入一次。另外核对了：`fetch` 对同一个 tag 第二次、sha256 不对、顶层有 `_headers`、有符号链接、没有 `index.html`、`version.json` 的版本不是这个 tag、没有这个 Release 这七种情况都拒绝，退出码 1，`web-releases` 里和临时目录里什么都没留下；版本目录是 `10001:10001`、目录 500、文件 400，10001 自己也写不进去；切换之后新容器的挂载源就是版本目录，启动日志那一行、`/version.json`（`application/json`）和 `/admin/overview` 的 `config.web_version` 都是新版本；`prune` 留下了 `.env` 指着的、上一个、容器挂着的和其余里最新的两个，升级正在跑时拒绝执行，清理之后备份用的一次性容器照常起得来。
 
-没有在这次走查里核对的：从 GitHub 真的下载一个 Release 附件（web 仓库还没有带附件的版本；`fetch` 的下载那一行只在 `file://` 上跑过）；arm64；经过隧道。
+web#100 合并之后（web `main` `8146f43a`）又核对了一遍格式：用 web 仓库自己的打包脚本（`dev/release-tarball.mjs`）在那个提交上做出 `keepessence-web-v1.12.16.tar.gz` 和它的 `.sha256`（18 个文件；`sha256sum -c` 通过），`web.sh fetch v1.12.16 <那个数>` 用真的 docker 把它放进了 `web-releases/v1.12.16`（`10001:10001`，目录 500、文件 400，`version.json` 的三项原样）。“宿主机上没有 git 时”的那个函数在本机（x86_64）对着公开的核心仓库走了一遍 `clone`、`checkout --detach`、`fetch`、`diff --stat … -- migrations/`、`rev-parse --short`：结果和宿主机的 git 读同一个目录得到的一样，文件属主是目录的属主。
+
+没有在这次走查里核对的：从 GitHub 真的下载一个 Release 附件（web 仓库还没有带附件的版本；`fetch` 的下载那一行只在 `file://` 上跑过）；arm64；经过隧道；容器里的 git 在服务器上（那里检出目录的属主、能不能拉到 `alpine/git:v2.54.1` 没有看过）。
 
 停止流程的测试在 `test-node/stop.test.ts`：6 个调用方在各自的连接上不停地发，同时发 SIGTERM，进程 3 秒内自己退出、退出码 0、答了 201 的条数等于库里的条数（三遍）；一个发了一半就不动的请求在 `STOP_REQUESTS_MS` 到点时被断开，退出码仍是 0；信号到的时候还在收的请求照常答完，响应带 `Connection: close`。这几条在改之前的代码上全部失败。
 
