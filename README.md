@@ -211,7 +211,7 @@ npm ci && npm run build        # 产出 dist/：index.html、assets/、sw.js、m
 
   它的输出等同 `sqlite3 .dump`：整库，含每条索引、`d1_migrations`、虚拟表的影子表，末尾用 `PRAGMA writable_schema=ON` 加一条 `INSERT INTO sqlite_schema` 登记 `notes_fts`。**对线上库这条命令是成功的**（2026-12-04 由 V1 那边实测：4.5 秒，1.67 MB）。工具读它时，建表、建索引的语句只比对不执行，`notes_fts` 及其影子表的语句、`sqlite_schema` 那一条、`PRAGMA`、`BEGIN`/`COMMIT` 全部跳过，执行的只有普通表的 `INSERT`。这个选项 wrangler 4.167 只接受 `--remote`（对本地库报 `--compatibility sqlite3_cli_only is only supported for remote exports`），所以本机的测试和走查用的是同一个库的 `sqlite3 .dump`（`test-node/fixtures/sqlite3-dump.sql`），**线上那份真实输出本机没有读过**。D1 自己的格式（`--table` 逐张点名，名单用 `node dist/import-d1.mjs --print-tables` 打出）工具也能读。
 
-  **有了这份整库 SQL，更直接的办法是不经过这个工具**：`(umask 077; sqlite3 core.sqlite < export.sql)` 把它原样导成库文件，V2 在它上面启动，按 `d1_migrations` 里没有的文件名补跑迁移。这是首选，本工具是退路（导出只能逐表、或直接导出来的库起不来时用）。两者的区别：直接导入照搬线上的表结构和全文索引，不做比对；本工具用迁移文件建结构、逐表核对行数、重建全文索引。本机用 sqlite3 3.54 把上面那份 `.dump` 直接导入过：退出码 0，`integrity_check` 是 `ok`，全文检索能查到。那份 `.dump` 里换行是用 `unistr()` 写的，sqlite3 命令行 3.50 起才认；线上导出是否也这样写没有见过，服务器上的 sqlite3 版本先看一眼。
+  **有了这份整库 SQL，首选还是用这个工具**：2026-12-04 V1 那边用它（`c5cca63`，Node 26.14.0）对线上的试导出跑通了，完整性和外键检查通过，`notes_fts` 从 `notes` 重建。备选是不经过它、把 SQL 原样执行成库文件（`(umask 077; sqlite3 core.sqlite < export.sql)`，或者用 Node 自带的 SQLite），V2 在它上面启动，按 `d1_migrations` 里没有的文件名补跑迁移；`import-d1` 因为表结构比对不过之类的原因停下时用。两者的区别：直接执行照搬线上的表结构和全文索引，不做比对；本工具用迁移文件建结构、逐表核对行数、重建全文索引。本机用 sqlite3 3.54 把上面那份 `.dump` 直接导入过：退出码 0，`integrity_check` 是 `ok`，全文检索能查到。那份 `.dump` 里换行是用 `unistr()` 写的，sqlite3 命令行 3.50 起才认（3.40.1 实测报 `no such function: unistr`）。部署时两种做法的命令都在 [`deploy/README.md`](deploy/README.md) 的“带着 V1 的数据启动”。
 
   （b）**一个目录，每张表一个 `<表名>.json`**，SQL 导出被拒时的退路。每个文件是一次查询的原样输出：
 

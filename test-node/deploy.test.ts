@@ -104,6 +104,12 @@ describe("deploy/docker-compose.yml", () => {
     expect(tunnel).toMatch(/profiles:\n\s+- tunnel/);
   });
 
+  it("runs the container as the uid and gid of the example, 10001:10001, which is not root", () => {
+    const set = Object.fromEntries(linesOf(readFileSync("deploy/compose.env.example", "utf8")).map((l) => [l.name, l.value]));
+    expect([set.KE_UID, set.KE_GID]).toEqual(["10001", "10001"]);
+    expect(compose).toContain('user: "${KE_UID:?set KE_UID in deploy/.env}:${KE_GID:?set KE_GID in deploy/.env}"');
+  });
+
   it("every name compose itself asks for is in deploy/compose.env.example, and nothing else is", () => {
     const asked = [...new Set([...compose.matchAll(/\$\{([A-Z0-9_]+)/g)].map((m) => m[1]!))].sort();
     const listed = linesOf(readFileSync("deploy/compose.env.example", "utf8")).map((l) => l.name).sort();

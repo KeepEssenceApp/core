@@ -20,7 +20,7 @@ C="docker compose -f deploy/docker-compose.yml --env-file deploy/.env"
 
 ## 容器是怎么跑的
 
-- **不是 root。** 容器以 `KE_UID:KE_GID` 运行（compose 的 `user:`），就是宿主机上拥有那三个目录的用户的数字 uid 和 gid。镜像里不需要有这个用户。文件目录的驱动只认属主：uid 对不上，服务拒绝启动，这是要的结果。
+- **不是 root。** 容器以 `KE_UID:KE_GID` 运行（compose 的 `user:`），定为 `10001:10001`。这只是一个数字：宿主机上和镜像里都不需要有这个用户，把三个目录 `chown` 给它就行。文件目录的驱动只认属主：uid 对不上，服务拒绝启动，这是要的结果。
 - **根文件系统只读**（`read_only: true`，`/tmp` 是内存盘），去掉全部 capability。库文件不可能误写进容器自己的那一层：没挂上数据目录时服务起不来。
 - **端口只发布在宿主机的 `127.0.0.1`**（缺省 8801，`KE_PORT` 可改）。对外的入口只有隧道，隧道走 compose 的内部网络连 `app:8801`。
 - **三个绑定挂载**，宿主机目录不存在时 compose 报错，不会替你建一个属主是 root 的：
@@ -40,12 +40,10 @@ C="docker compose -f deploy/docker-compose.yml --env-file deploy/.env"
 ## 第一次部署
 
 ```sh
-# 1 专用用户和目录（名字、路径自己定，下面只是例子）
-sudo useradd --system --no-create-home --shell /usr/sbin/nologin keepessence
+# 1 三个目录，属于容器运行用的 uid（10001:10001，样例 deploy/.env 里已经是这个数；宿主机上不用建用户）
 sudo mkdir -p /srv/keepessence/{data,web,backups}
-sudo chown keepessence:keepessence /srv/keepessence/{data,web,backups}
-sudo chmod 700 /srv/keepessence/data /srv/keepessence/backups
-id -u keepessence; id -g keepessence          # 这两个数填进 deploy/.env 的 KE_UID、KE_GID
+sudo chown 10001:10001 /srv/keepessence/{data,web,backups}
+sudo chmod 700 /srv/keepessence/{data,web,backups}
 
 # 2 代码：v2 分支上指定的那个提交
 git clone https://github.com/KeepEssenceApp/core.git /srv/keepessence/core
@@ -53,7 +51,7 @@ cd /srv/keepessence/core
 git checkout --detach <提交>
 
 # 3 三个 env 文件
-cp deploy/compose.env.example deploy/.env                 # 填 KE_TAG（见下）、KE_UID、KE_GID、三个目录
+cp deploy/compose.env.example deploy/.env                 # 填 KE_TAG（见下）和三个目录；KE_UID、KE_GID 已经是 10001
 cp deploy/app.env.example deploy/app.env                  # 填应用的设置和密钥
 chmod 600 deploy/app.env
 git rev-parse --short HEAD                                # 这个值填进 KE_TAG
@@ -66,6 +64,8 @@ $C up -d
 $C ps                                                     # STATUS 里要看到 (healthy)
 $C logs app                                               # 头几行：跑了哪些迁移、读了多少个网页文件、监听地址
 ```
+
+宿主机上的 `data`、`web`、`backups` 三个目录要属于这个 uid（10001）、权限 700。服务器上不需要单独的 `files` 目录：上传的文件在 `data/files/` 下，由服务自己建。
 
 第 5 步之前先定数据目录里有什么：空的，见“从空库起步”；要带着 V1 的数据，先按“带着 V1 的数据启动”把库放进去。
 
@@ -92,8 +92,8 @@ keepessence core listening on http://0.0.0.0:8801 (data in /data)
   另外三项不写也和 V1 不一样：`LLM_BASE_URL`（缺省是模型厂商自己的接口，V1 走的是网关）、`EMAIL_FROM`（没有缺省，不写就不发登录邮件）、`APP_ORIGIN`（没有缺省）。其余 14 项现在的缺省和配置相同，也照样留着。
 - **`TRUSTED_PROXY` 和 `ALLOW_HTTP`。** 隧道后面（正式服务）和任何别的代理后面（测试地址）：`TRUSTED_PROXY=1`，`ALLOW_HTTP=0`。应用只接受 HTTPS；隧道到本机这一段是明文，`TRUSTED_PROXY=1` 让应用信代理带来的 `x-forwarded-proto`（外面是不是 HTTPS）和 `cf-connecting-ip`（调用方的地址）。`ALLOW_HTTP=1` 是另一回事：前面完全没有代理、从宿主机的 `127.0.0.1:8801` 直接用明文访问时用，只对 `localhost`、`127.0.0.1`、`[::1]` 这几个主机名放行，正式服务上永远不设 1。两个都没设时所有请求都被重定向到 https，容器显示 unhealthy。
 - **这一版没有对外调用的总开关**（没有 `OUTBOUND` 这个设置，写了也不起作用）。哪个出口的密钥填了，哪个出口就真的往外发：模型（`LLM_API_KEY`）、登录邮件（`RESEND_API_KEY` 加 `EMAIL_FROM`）、推送（`VAPID_PUBLIC_KEY`、`VAPID_PRIVATE_KEY`）、反馈转发（`FEEDBACK_GITHUB_TOKEN` 加 `FEEDBACK_GITHUB_REPO`）。测试阶段不想发的，先不填那个密钥；没配发信时登录验证码照常生成，用 `POST /admin/login-codes` 取。读网页没有密钥可以不填：存入链接就会去读，直接读，也经库里 `core_state` 的 `fetch.settings` 配的取页服务读（带着 V1 的数据启动时这份设置跟着库过来）。
-- **正式服务的 `SIGNING_KEY` 和推送那一对**：拿得到 V1 在用的值就沿用。换了 `SIGNING_KEY`，之前发出去的上传、下载地址失效；换了推送那一对，浏览器已有的推送订阅失效，旧设备收不到通知。
-- **`ADMIN_SECRET`** 要和管理后台那边配的一致；没设时 `/admin/*` 全是 404。
+- **正式服务的 `SIGNING_KEY` 和推送那一对**：拿得到 V1 在用的值就沿用。换了 `SIGNING_KEY`，之前发出去的上传、下载地址失效。推送那一对（`VAPID_PUBLIC_KEY`、`VAPID_PRIVATE_KEY`）要让现有的订阅继续工作就必须沿用 V1 的：换新之后，在 V1 上订阅过的设备会一直收不到通知，也不会自己恢复。
+- **`ADMIN_SECRET`** 必须等于管理后台那边配置的 `CORE_ADMIN_SECRET`（后台就是拿它来调核心的）；没设时 `/admin/*` 全是 404。
 - compose 读 env 文件时，`NAME=`（等号后面是空的）是把它设成空串，不等于没设。可选的变量没有值就保持注释。
 
 ## 从空库起步
@@ -141,55 +141,90 @@ curl -fsS -X POST $BASE/admin/login-codes -H "authorization: Bearer $ADMIN" -H '
 
 ## 带着 V1 的数据启动
 
-和“从空库起步”并列：第一次 `$C up -d` 之前把 V1 的库放进数据目录，V2 直接在它上面启动。
+和“从空库起步”并列：第一次 `$C up -d` 之前把 V1 的库和文件放进数据目录，V2 直接在它上面启动。
 
 **放在哪、叫什么、归谁。**
 
 | | |
 |---|---|
 | 库文件 | 宿主机的 `KE_DATA_DIR/core.sqlite`，容器里是 `/data/core.sqlite`。`docker-compose.yml` 把 `DB_PATH` 固定在这里，名字不能换 |
-| 上传的文件 | 宿主机的 `KE_DATA_DIR/files/`，每个对象在它的 key 这个相对路径上（`files/u/{账户 ID}/{sha256}`）。用 `dist/import-files.mjs` 放进去，见下面“数据迁移和文件迁移” |
-| 属主 | `KE_UID:KE_GID`，容器就是以它运行的 |
-| 权限 | `KE_DATA_DIR` 0700，`core.sqlite` 0600。放进去时不是这样也行：服务每次启动都把数据目录收成 0700、库文件连同 `-wal`、`-shm` 收成 0600；属主不是 `KE_UID` 时它改不了，启动失败 |
+| 上传的文件 | 宿主机的 `KE_DATA_DIR/files/`，每个对象在它的 key 这个相对路径上（`files/u/{账户 ID}/{sha256}`） |
+| 属主 | `KE_UID:KE_GID`（10001:10001），容器就是以它运行的。下面两条命令都在这个容器里跑，写出来的东西属主自然是对的 |
+| 权限 | `KE_DATA_DIR` 0700，`core.sqlite` 0600，`files/` 下目录 0700、文件 0600。两条命令写出来就是这样；另外服务每次启动都把数据目录收成 0700、库文件连同 `-wal`、`-shm` 收成 0600。属主不是 `KE_UID` 时它改不了，启动失败 |
 | 旁边不能有 | 别的库留下的 `core.sqlite-wal`、`core.sqlite-shm`、`core.sqlite-journal`。放新库之前数据目录里不应当有这几个文件 |
 
-**从导出的 SQL 做出库文件。** 输入是 `wrangler d1 export … --compatibility sqlite3_cli_only` 写出的整库 SQL（等同 `sqlite3 .dump` 的输出）。镜像里**没有** `sqlite3` 命令行，有的是 Node 自带的 SQLite（Node 26.14.0 里是 3.54.1），也就是 V2 运行时用的那一个。用它在一次性的容器里把 SQL 执行成库文件，不用别的镜像，不用联网，写出来的文件直接归 `KE_UID`：
+导出的文件拷到宿主机的一个目录（下面是 `/srv/keepessence/import`），只读挂进容器。**导出文件含全部用户内容和明文的取页服务凭据（还有登录验证码），按密钥对待，用完删除。**
+
+**1 库：镜像里的 `import-d1`（首选）。** 输入是 V1 那边 `wrangler d1 export … --compatibility sqlite3_cli_only` 写出的整库 SQL 文件，输出就是服务要用的那个库文件：
 
 ```sh
-$C run --rm --no-deps -v /srv/keepessence/import:/import:ro app node -e '
-const { DatabaseSync } = require("node:sqlite"), fs = require("node:fs");
-const out = "/data/core.sqlite";
-for (const f of [out, out + "-wal", out + "-shm", out + "-journal"]) if (fs.existsSync(f)) throw new Error(f + " is already there");
-const db = new DatabaseSync(out, { defensive: false });
-db.exec(fs.readFileSync("/import/<导出文件>.sql", "utf8"));
-console.log("integrity_check:", db.prepare("PRAGMA integrity_check").all().map((r) => Object.values(r)[0]).join("; "));
-console.log("tables:", db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type = ?").get("table").n);
-console.log("migrations:", db.prepare("SELECT name FROM d1_migrations ORDER BY id").all().map((r) => r.name).join(" "));
-db.close();
-fs.chmodSync(out, 0o600);'
+$C run --rm --no-deps -v /srv/keepessence/import:/import:ro app \
+  node dist/import-d1.mjs /import/<导出文件>.sql /data/core.sqlite
 ```
 
-- `integrity_check` 必须是 `ok`；`migrations` 列出线上跑过的迁移（0001–0009 和 0013）。
-- `defensive: false` 是必须的：这种 SQL 在末尾用 `PRAGMA writable_schema=ON` 加 `INSERT INTO sqlite_schema` 建 `notes_fts` 虚拟表，Node 的 SQLite 缺省不许这样写（报 `table sqlite_master may not be modified`）。`sqlite3` 命令行缺省就允许。
-- 导出文件里有全部用户内容、登录验证码和取页服务的凭据：用完删除。
+- 它不照搬导出里的表结构：表、索引和 `notes_fts` 用镜像里的迁移文件建，导出里的建表语句只拿来比对；执行的只有普通表的 `INSERT`；`notes_fts` 从 `notes` 重建；D1 自己的表（`_cf_…`）跳过；没跑过的迁移补上。
+- 它自己核对：每张表“执行了多少条 INSERT”和“表里有多少行”相等，`integrity_check` 是 `ok`，`foreign_key_check` 没有结果；最后打印每张表的行数。**把这份行数留下来**，启动后对一遍。
+- 全部通过才出现 `/data/core.sqlite`（0600），退出码 0；失败不留任何文件，退出码 1。`/data/core.sqlite`（或它的 `-wal`、`-shm`）已经在时什么都不动，退出码 2，`--overwrite` 才替换。
+- **导出里必须带着 `d1_migrations` 这张表**（整库导出自带）：没有它，这个工具直接停。
+- 也能读另外两种输入：D1 自己的逐表导出，和一个目录（每张表一个 JSON 文件）；见下面“数据迁移和文件迁移”和仓库 README 的“从 V1 迁数据库”。
+- 2026-12-04 V1 那边用这个工具（`c5cca63`，Node 26.14.0）对线上的试导出跑通过：完整性和外键检查通过，`notes_fts` 从 `notes` 重建。
 
-要用 `sqlite3` 命令行本身，版本不要低于 V2 自带的 3.54.1。2026-12-04 量到的：`alpine:3`（3.24）装出来的是 3.53.4，低于它；`alpine:edge` 是 3.54.1。`edge` 会变，先看它打印的版本：
+**2 文件：`import-files`。** 输入是从 R2 拷下来的目录，每个对象在它的 key 这个相对路径上；先 `--dry-run` 看一遍清单，再真的放：
 
 ```sh
-docker run --rm -v /srv/keepessence/data:/data -v /srv/keepessence/import:/import:ro alpine:edge sh -c '
-  apk add --no-cache sqlite >/dev/null && sqlite3 --version &&
-  sqlite3 /data/core.sqlite < /import/<导出文件>.sql &&
-  sqlite3 /data/core.sqlite "PRAGMA integrity_check" &&
-  chown <KE_UID>:<KE_GID> /data/core.sqlite && chmod 600 /data/core.sqlite'
+$C run --rm --no-deps -v /srv/keepessence/import:/import:ro app \
+  node dist/import-files.mjs /import/<桶的拷贝> /data/files --db /data/core.sqlite --dry-run
+$C run --rm --no-deps -v /srv/keepessence/import:/import:ro app \
+  node dist/import-files.mjs /import/<桶的拷贝> /data/files --db /data/core.sqlite
 ```
 
-（容器里是 root，所以最后要改属主；`apk add` 要联网。）两种做法对同一份 `sqlite3 .dump` 文件做出的库，再 `.dump` 出来逐字节相同。第三种是镜像里的 `dist/import-d1.mjs`（见下面“数据迁移和文件迁移”），它不照搬导出里的表结构，而是用迁移文件重建，并跳过 D1 自己的表。
+退出码：0 全部就位；3 做完了但有清单要看（库里有而文件没有的、文件有而库里没有的、内容和 key 不符的）；1 失败；2 没开始。
 
-**V2 启动时对这个库做什么**（`src/node/server.ts`、`d1.ts`、`migrate.ts`、`files.ts`）：
+**3 启动，核对。**
 
-1. 把数据目录收成 0700、库文件（连同已有的 `-wal`、`-shm`）收成 0600（`data-dir.ts`），然后打开库，设 `journal_mode = WAL`、`synchronous = NORMAL`、`busy_timeout = 5000`。`sqlite3` 做出来的库是 `delete` 模式，第一次启动改成 WAL，旁边出现 `core.sqlite-wal` 和 `core.sqlite-shm`，所以数据目录对 `KE_UID` 必须可写。
-2. 迁移：`d1_migrations` 表没有就建；读出里面记的文件名；镜像的 `/app/migrations` 里没记过的文件按名字顺序逐个执行并记进去（按“哪些没跑过”判断，不按最大编号）。有执行的，日志里有 `migrations applied: …` 一行；一个都不用跑就没有这一行。线上是 0001–0009 加 0013，镜像里也是这十个，所以应当没有这一行。**导出里必须带着 `d1_migrations`**：没有的话 V2 把它当空库从 `0001_init.sql` 跑起，撞上已有的表（`table users already exists`），启动失败。
-3. 不做的事：不做完整性检查（上面导入时查）；不重建 `notes_fts`（导出里带着它和它的影子表）；不动 `_cf_METADATA` 这类 D1 自己的表（留在库里，V2 不读）。
+```sh
+$C up -d
+$C ps                                                        # (healthy)
+$C logs app                                                  # 没有 migrations applied 一行：该补的迁移导入时已经补了
+BASE=http://127.0.0.1:8801; ADMIN=$(grep '^ADMIN_SECRET=' deploy/app.env | cut -d= -f2-)
+# 各表行数（和第 1 步打印的对一遍）和完整性检查
+$C exec -T app node -e 'const {DatabaseSync}=require("node:sqlite");const d=new DatabaseSync("/data/core.sqlite",{readOnly:true});
+  for (const {name} of d.prepare("SELECT name FROM sqlite_schema WHERE type = ? AND name NOT LIKE ? ORDER BY name").all("table","sqlite_%")) console.log(name, d.prepare(`SELECT count(*) AS n FROM "${name}"`).get().n);
+  console.log(d.prepare("PRAGMA integrity_check").get())'
+curl -fsS $BASE/admin/overview -H "authorization: Bearer $ADMIN" -H 'x-forwarded-proto: https'    # 用户数、条目数和线上对得上；version 是 KE_TAG
+sudo ls -la /srv/keepessence/data                            # 目录 drwx------，core.sqlite、-wal、-shm 都是 -rw-------，属主 10001
+```
+
+再用一个原有的账户登录一次（没配发信时用 `POST /admin/login-codes` 取码），看条目、搜一条笔记。
+
+**备选：把导出的 SQL 直接执行成库文件，不经过 `import-d1`。** `import-d1` 因为表结构比对不过之类的原因停下、而又要赶时间时用。照搬线上的表结构和全文索引，不做比对，D1 自己的表（`_cf_METADATA`）会留在库里（V2 不读它）。
+
+- 镜像里**没有** `sqlite3` 命令行，有的是 Node 自带的 SQLite（Node 26.14.0 里是 3.54.1），也就是 V2 运行时用的那一个。用它在一次性的容器里执行，不用别的镜像，不用联网，写出来的文件直接归 `KE_UID`：
+
+  ```sh
+  $C run --rm --no-deps -v /srv/keepessence/import:/import:ro app node -e '
+  const { DatabaseSync } = require("node:sqlite"), fs = require("node:fs");
+  const out = "/data/core.sqlite";
+  for (const f of [out, out + "-wal", out + "-shm", out + "-journal"]) if (fs.existsSync(f)) throw new Error(f + " is already there");
+  const db = new DatabaseSync(out, { defensive: false });
+  db.exec(fs.readFileSync("/import/<导出文件>.sql", "utf8"));
+  console.log("integrity_check:", db.prepare("PRAGMA integrity_check").all().map((r) => Object.values(r)[0]).join("; "));
+  console.log("tables:", db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type = ?").get("table").n);
+  console.log("migrations:", db.prepare("SELECT name FROM d1_migrations ORDER BY id").all().map((r) => r.name).join(" "));
+  db.close();
+  fs.chmodSync(out, 0o600);'
+  ```
+
+  `defensive: false` 是必须的：这种 SQL 在末尾用 `PRAGMA writable_schema=ON` 加 `INSERT INTO sqlite_schema` 登记 `notes_fts`，Node 的 SQLite 缺省不许这样写（报 `table sqlite_master may not be modified`）。
+- 用 `sqlite3` 命令行本身（`sqlite3 core.sqlite < 导出文件.sql`）也行，**版本要 3.50 以上**：导出里的换行是用 `unistr()` 写的，这个函数 3.50 才有。实测 Debian bookworm 自带的 3.40.1 报 `no such function: unistr`；`alpine:3`（3.24）装出来的是 3.53.4，`alpine:edge` 是 3.54.1（2026-12-04）。在容器里以 root 做的话，做完要 `chown 10001:10001`、`chmod 600`。
+- 这两种做法和本机的 sqlite3 3.54.0 对同一份 `sqlite3 .dump` 文件做出的库，再 `.dump` 出来逐字节相同。
+- 这样做出来的库在 V2 第一次启动时会补跑它没跑过的迁移（日志里有 `migrations applied: …`）。
+
+**V2 启动时对这个库做什么**（`src/node/server.ts`、`data-dir.ts`、`d1.ts`、`migrate.ts`、`files.ts`）：
+
+1. 把数据目录收成 0700、库文件（连同已有的 `-wal`、`-shm`）收成 0600，然后打开库，设 `journal_mode = WAL`、`synchronous = NORMAL`、`busy_timeout = 5000`。导入做出来的库不是 WAL 模式，第一次启动改成 WAL，旁边出现 `core.sqlite-wal` 和 `core.sqlite-shm`，所以数据目录对 `KE_UID` 必须可写。
+2. 迁移：`d1_migrations` 表没有就建；读出里面记的文件名；镜像的 `/app/migrations` 里没记过的文件按名字顺序逐个执行并记进去（按“哪些没跑过”判断，不按最大编号）。有执行的，日志里有 `migrations applied: …` 一行；一个都不用跑就没有这一行。**库里必须有 `d1_migrations`**：没有的话 V2 把它当空库从 `0001_init.sql` 跑起，撞上已有的表（`table users already exists`），启动失败。
+3. 不做的事：不做完整性检查；不重建 `notes_fts`；不动 `_cf_METADATA` 这类 D1 自己的表。
 4. 打开文件目录 `/data/files`：没有就建（0700），连同 `.tmp`；目录不属于 `KE_UID` 就启动失败。
 5. 读网页目录，开始监听。之后每分钟和每整点的定时任务照常跑，接着做库里等着的事（待读的链接、待解读的条目、待转发的反馈、到点的通知）；哪个出口的密钥填了就真的往外发，见上面“这一版没有对外调用的总开关”。要先看一眼再放行，可以先带着 `CRON=0` 启动。
 
@@ -222,7 +257,7 @@ cd /srv/keepessence/web-src
 git checkout --detach b7b87bf4               # v1.12.14，现在固定在这个提交（仓库 README 的“网页怎么来、怎么更新”）
 docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD":/src -w /src \
   node:26.14.0-bookworm-slim sh -c "npm ci && npm run build"     # 产物在 ./dist
-sudo rsync -a --delete --chown=keepessence:keepessence dist/ /srv/keepessence/web/
+sudo rsync -a --delete --chown=10001:10001 dist/ /srv/keepessence/web/
 ```
 
 服务只在启动时把网页读进内存一次，换了网页之后要 `$C restart app`。目录里有 `_headers`、`_redirects`、`.assetsignore`、`_worker.js`，或者没有 `index.html`，服务拒绝启动（见仓库 README 的“同一个域名下的网页和接口”）。
@@ -292,8 +327,8 @@ $C run --rm --no-deps app node dist/backup.mjs
 ### 恢复
 
 ```sh
-# 恢复到一个新的空目录（属主同样是 keepessence，0700），再让服务用它
-sudo install -d -o keepessence -g keepessence -m 700 /srv/keepessence/data-restored
+# 恢复到一个新的空目录（属主同样是 10001，0700），再让服务用它
+sudo install -d -o 10001 -g 10001 -m 700 /srv/keepessence/data-restored
 $C run --rm --no-deps -v /srv/keepessence/data-restored:/restore app \
   node dist/restore.mjs /backups/<备份目录名> --to /restore
 $C down
@@ -307,11 +342,15 @@ $C up -d
 
 ### 数据迁移和文件迁移（从 V1 导出的文件导入）
 
-两条命令的说明在仓库 README 的迁移一节（`dist/import-d1.mjs`、`dist/import-files.mjs`）。输入拷到宿主机的一个目录，只读挂进去；输出写进数据目录。导入时服务不能开着目标库，所以先停。
+两条命令的说明在仓库 README 的迁移一节（`dist/import-d1.mjs`、`dist/import-files.mjs`）。输入拷到宿主机的一个目录，只读挂进去；输出写进数据目录。导入时服务不能开着目标库，所以先停。第一次带着 V1 的数据启动时的完整顺序（导入、核对、启动）在上面“带着 V1 的数据启动”。
+
+**导出文件含全部用户内容和明文的取页服务凭据（还有登录验证码），按密钥对待，用完删除。**
 
 ```sh
 $C stop
-# 库：wrangler d1 export 写出的 SQL 文件 → /data/core.sqlite（已经有库时拒绝，--overwrite 才替换）
+# 库：wrangler d1 export 写出的 SQL 文件，或者一个目录（每张表一个 <表名>.json，是
+#     wrangler d1 execute --json --command "SELECT * FROM <表>" 的输出）→ /data/core.sqlite
+#     （已经有库时拒绝，--overwrite 才替换）
 $C run --rm --no-deps -v /srv/keepessence/import:/import:ro app \
   node dist/import-d1.mjs /import/<导出文件>.sql /data/core.sqlite
 # 文件：从 R2 拷下来的目录（每个对象在它的 key 这个相对路径上）→ /data/files；先 --dry-run 看一遍
@@ -323,7 +362,8 @@ $C start
 ```
 
 - 迁移文件在镜像的 `/app/migrations`，命令在 `/app` 下执行，`--migrations` 不用写。
-- 导出时要逐张表点名，名单由工具给出，在镜像里也能跑：`$C run --rm --no-deps app node dist/import-d1.mjs --print-tables`。
+- 整库导出（`--compatibility sqlite3_cli_only`）不用点名。D1 自己的格式要逐张表点名，目录形式要每张表一个文件，名单都由工具给出，在镜像里也能跑：`$C run --rm --no-deps app node dist/import-d1.mjs --print-tables`（`wrangler d1 export` 的 `--table` 参数）、`--print-names`（一行一个表名）。`d1_migrations` 在两份名单里，不能漏。
+- `import-d1` 写出的库文件是 0600，属于 `KE_UID`。
 - `import-files` 的退出码：0 全部就位；3 做完了但有清单要看；1 失败；2 没开始。
 - 导入出来的文件归容器的用户所有，也就是 `KE_UID`，服务直接能用。
 
@@ -362,6 +402,6 @@ $C --profile tunnel stop cloudflared                      # 关掉对外的入�
 
 - linux/arm64 上的构建和运行（基础镜像有 arm64 版本；`npm run test:node` 要在 arm64 上跑一次）。
 - `cloudflared` 没有启动过（没有令牌，也不该从开发机连 Cloudflare）：只核对了 compose 配置能解析、`cloudflare/cloudflared:2026.12.0` 有 arm64 版本。隧道发给 `app` 的请求是否带 `x-forwarded-proto: https` 和 `cf-connecting-ip`，要在经过正式反向代理的那次登录回跳里验。
-- 数据迁移和文件迁移的两条命令在这个镜像里只核对了能启动（`--print-tables`、用法说明）；用真实导出文件在容器里跑一遍，是迁移演练的事。
-- “带着 V1 的数据启动”用的是仓库里的 `test-node/fixtures/sqlite3-dump.sql`（本机 V1 测试库的 `sqlite3 .dump`），不是线上的导出：线上导出里有 `_cf_METADATA`，这份里没有。
+- 数据迁移和文件迁移的两条命令在这个镜像里是对着仓库里的测试数据跑的（见上一段）；用线上的真实导出和桶的拷贝在容器里跑一遍，是迁移演练的事。
+- “带着 V1 的数据启动”在本机用的是仓库里的 `test-node/fixtures/sqlite3-dump.sql`（本机 V1 测试库的 `sqlite3 .dump`），不是线上的导出：线上导出里有 `_cf_METADATA`，这份里没有。对线上试导出跑 `import-d1` 是 V1 那边做的，不在这台开发机上。
 - 这一版没有对外调用的总开关（`OUTBOUND`）：今晚切换的这一版不带，切换之后需要时再加。
