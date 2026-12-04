@@ -269,7 +269,7 @@ npm ci && npm run build        # 产出 dist/：index.html、assets/、sw.js、m
 
 ### 备份和恢复
 
-两条命令，`npm run build:node` 时一起打包（`dist/backup.mjs`、`dist/restore.mjs`）。都要**以运行服务的那个用户**执行：文件目录是 0700，别的用户读不了；恢复出来的东西归执行的人所有，用别的用户（包括 root）恢复，服务会打不开。
+两条命令，`npm run build:node` 时一起打包（`dist/backup.mjs`、`dist/restore.mjs`）。都要**以运行服务的那个用户**执行：文件目录是 0700，别的用户读不了；恢复出来的东西归执行的人所有，用别的用户（包括 root）恢复，服务会打不开。数据目录里有 `.restore-…`（恢复正在跑，或者中途断了）时两样都不做：服务不启动，`dist/backup.mjs` 不备份（一行 `backup failed: … is there: …`，退出码 1，什么都不写；库所在的目录和文件目录所在的目录都看），因为这时库和文件可能对不上；把同一条恢复命令带 `--force` 跑完再来。
 
 **手动备份一次**（服务照常运行，不用停）：
 

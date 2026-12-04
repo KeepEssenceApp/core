@@ -5,7 +5,8 @@
 //   --to DIR   the directory that holds the backups (or BACKUP_DIR). The backup is a new directory in it, named by
 //              the UTC time, 0700. This command only writes there; sending backups elsewhere is not its job.
 // It prints where the backup is and counts; exit status 0 only when the backup is complete and its database passes
-// the integrity check. See backup.ts.
+// the integrity check. While a `.restore-…` is in the data directory (a restore running, or stopped half way) it
+// takes no backup: one line, exit status 1, nothing written. See backup.ts.
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { backupData, describe } from "./backup";

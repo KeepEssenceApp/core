@@ -155,6 +155,15 @@ curl -fsS -X POST $BASE/admin/login-codes -H "authorization: Bearer $ADMIN" -H '
 
 导出的文件拷到宿主机的一个目录（下面是 `/srv/keepessence/import`），只读挂进容器。**导出文件含全部用户内容和明文的取页服务凭据（还有登录验证码），按密钥对待，用完删除。**
 
+**导出文件和桶的拷贝也要让 10001 读得到。** 容器里的两条命令是以 `KE_UID`（10001）跑的，不是 root；`:ro` 只管不让写，不管读不读得到。用 root `scp`、`cp` 上来的文件通常属主是 root、权限 600，10001 打不开。拷上来之后先把属主改过去，权限不用放宽（它是密钥，别改成 644）：
+
+```sh
+sudo chown -R 10001:10001 /srv/keepessence/import
+sudo chmod -R u=rwX,go= /srv/keepessence/import              # 目录 700、文件 600，只有 10001 能读
+```
+
+没改时看到的是（arm-syd-3 上演练时遇到过）：文件读不了，`import-d1` 以退出码 1 停下，报的是 Node 的 `Error: EACCES: permission denied, open '/import/<导出文件>.sql'`（带一段调用栈，没有任何行内容）；目录进不去（目录本身是 root 的 700），报的是 `import failed: /import/<导出文件>.sql: no such file or directory`，退出码 2——文件其实在，只是 10001 看不见。两种情况 `/data` 里都什么也没写，改完属主重跑即可。
+
 **1 库：镜像里的 `import-d1`（首选）。** 输入是 V1 那边 `wrangler d1 export … --compatibility sqlite3_cli_only` 写出的整库 SQL 文件，输出就是服务要用的那个库文件：
 
 ```sh
@@ -321,6 +330,7 @@ $C run --rm --no-deps app node dist/backup.mjs
 
 - 写到 `KE_BACKUP_DIR` 下一个以 UTC 时间命名的新目录（容器里 `BACKUP_DIR=/backups` 已经设好）。成功时退出码 0，并打印表数、行数、文件数和完整性检查结果；失败时退出码 1，不留半截的备份。
 - 库是某一时刻的一致快照：用的是 SQLite 自己的在线备份，不是拷库文件。备份容器和服务容器在同一台机器上开同一个库文件，SQLite 的锁和 WAL 的共享内存在两个容器之间照常起作用。
+- **数据目录里有 `.restore-…` 时不备份。** 那是恢复正在跑、或者中途断了（见下面“恢复”）：库和 `files/` 可能一新一旧，备份出来的东西不能信。这时命令在写任何东西之前就停下，退出码 1，一行 `backup failed: /data/.restore-… is there: a restore into that directory is still running, or stopped half way, … No backup was taken. …`，`KE_BACKUP_DIR` 里什么都不多。定时备份遇到它会失败，这是要的结果：先把同一条恢复命令（带 `--force`）跑完，再备份。
 - 这条命令只写本机目录：定时、往别处同步、清理旧备份由部署一侧安排（比如宿主机的定时器调这一条命令）。
 - 细节见仓库 README 的“备份和恢复”。
 
@@ -338,7 +348,7 @@ $C up -d
 
 - 目标目录里已经有东西时拒绝，什么都不改。要原地覆盖现在的数据目录：先 `$C stop`，再 `$C run --rm --no-deps app node dist/restore.mjs /backups/<备份目录名> --to /data --force`，然后 `$C start`。服务没停时带 `--force` 也拒绝。
 - 恢复前除了对清单，还会把每个文件的内容算一遍 SHA-256 和文件名对上，对不上就不动目标目录。带 `--force` 的恢复中途被杀掉（数据目录里留着 `.restore-…`）：**把同一条命令再跑一遍**，它会做完并清理；任何时刻 `/data/core.sqlite` 都是一个完整的库（旧的或新的），旧数据在新的就位之前不会被删。
-- **数据目录里有 `.restore-…` 时服务拒绝启动。** 恢复从开始到做完，目标目录里一直有一个 `.restore-<时间>-<随机>` 目录，最后一步才删；所以它在，就是恢复正在跑、或者中途断了（库和 `files/` 可能一新一旧；恢复到空目录的那种，库还没放进来）。这时 `$C start` 或 `$C up -d`，服务在打开库、建任何东西之前就退出（退出码 1），`$C logs app` 里是一行 `not starting: /data/.restore-… is there. …`；因为 `restart: unless-stopped`，容器会反复重启、每次打这一行，`$C ps` 里是 `Restarting`。处理：`$C stop`，确认没有恢复在跑，把同一条恢复命令（带 `--force`）再跑一遍，跑完 `.restore-…` 没了，再 `$C start`。不要手工删 `.restore-…` 来让服务起来：断在换库之后、换文件之前时，新库对应的文件还在它里面。恢复到新目录的那种做法（上面的例子）同样适用：`data-restored` 里留着 `.restore-…` 时，把 `KE_DATA_DIR` 指过去服务也不会起来。
+- **数据目录里有 `.restore-…` 时服务拒绝启动。** 恢复从开始到做完，目标目录里一直有一个 `.restore-<时间>-<随机>` 目录，最后一步才删；所以它在，就是恢复正在跑、或者中途断了（库和 `files/` 可能一新一旧；恢复到空目录的那种，库还没放进来）。这时 `$C start` 或 `$C up -d`，服务在打开库、建任何东西之前就退出（退出码 1），`$C logs app` 里是一行 `not starting: /data/.restore-… is there. …`；因为 `restart: unless-stopped`，容器会反复重启、每次打这一行，`$C ps` 里是 `Restarting`。处理：`$C stop`，确认没有恢复在跑，把同一条恢复命令（带 `--force`）再跑一遍，跑完 `.restore-…` 没了，再 `$C start`。这期间备份命令也拒绝（见上面“备份”）。不要手工删 `.restore-…` 来让服务起来：断在换库之后、换文件之前时，新库对应的文件还在它里面。恢复到新目录的那种做法（上面的例子）同样适用：`data-restored` 里留着 `.restore-…` 时，把 `KE_DATA_DIR` 指过去服务也不会起来。
 - `SIGNING_KEY` 等设置不在备份里，在 `deploy/app.env` 里；这个文件要另外保管一份。
 
 ### 数据迁移和文件迁移（从 V1 导出的文件导入）

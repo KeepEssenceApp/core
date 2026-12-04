@@ -166,6 +166,98 @@ describe("backup", () => {
   });
 });
 
+describe("backup, while a restore is at work in the data directory or stopped half way in it", () => {
+  const STAGE = ".restore-20261204T031500Z-AbC123";
+  const refusal = (dir: string) =>
+    new RegExp(`^${join(dir, STAGE).replace(/[.]/g, "\\.")} is there: a restore into that directory is still running, or stopped half way, .*No backup was taken\\. .*run the same restore command again \\(with --force\\), then back up$`);
+
+  it("takes none, says which directory, and makes nothing: not even the directory for the backups", async () => {
+    seed().close();
+    put(KEY, "attachment");
+    mkdirSync(join(data, "restore-notes")); // not a restore's: the name has no dot
+    await backupData({ ...options(), now: new Date("2026-12-04T03:15:00Z") });
+
+    mkdirSync(join(data, STAGE));
+    const before = tree(root);
+    await expect(backupData({ ...options(), now: new Date("2026-12-04T03:16:00Z") })).rejects.toThrow(refusal(data));
+    expect(tree(root)).toEqual(before);
+    expect(readdirSync(backups)).toEqual(["20261204T031500Z"]);
+
+    rmSync(backups, { recursive: true });
+    await expect(backupData(options())).rejects.toThrow(refusal(data));
+    expect(existsSync(backups)).toBe(false);
+  });
+
+  it("looks beside the database and beside the files directory when they are not in one place", async () => {
+    seed().close();
+    const elsewhere = join(root, "disk");
+    mkdirSync(join(elsewhere, "files"), { recursive: true, mode: 0o700 });
+    const apart = { database: join(data, "core.sqlite"), files: join(elsewhere, "files"), into: backups };
+    await backupData({ ...apart, now: new Date("2026-12-04T03:15:00Z") });
+
+    mkdirSync(join(elsewhere, STAGE));
+    await expect(backupData(apart)).rejects.toThrow(refusal(elsewhere));
+    rmSync(join(elsewhere, STAGE), { recursive: true });
+    mkdirSync(join(data, STAGE));
+    await expect(backupData(apart)).rejects.toThrow(refusal(data));
+    expect(readdirSync(backups)).toEqual(["20261204T031500Z"]);
+  });
+
+  it("a restore that began while the backup copied: no backup, and nothing of it left", async () => {
+    seed().close();
+    put(KEY, "attachment");
+    const began = backupData({ ...options(), copied: () => mkdirSync(join(data, STAGE)) });
+    await expect(began).rejects.toThrow(refusal(data));
+    expect(readdirSync(backups)).toEqual([]);
+  });
+
+  it.each(["log", "database", "files out", "files in", "clean"])(
+    "a restore with force that died before the step '%s': no backup until the same restore has run again",
+    async (at) => {
+      seed().close();
+      put(KEY, "attachment");
+      const { dir } = await backupData({ ...options(), now: new Date("2026-12-04T03:15:00Z") });
+      put("u/Ann/cccc3333", "after the backup");
+      const died = restoreData({
+        from: dir,
+        dataDir: data,
+        force: true,
+        step: (name) => {
+          if (name === at) throw new Error("killed");
+        },
+      });
+      await expect(died).rejects.toThrow(/killed/);
+
+      await expect(backupData(options())).rejects.toThrow(/\.restore-\S+ is there: .*No backup was taken/);
+      expect(readdirSync(backups)).toEqual(["20261204T031500Z"]);
+
+      await restoreData({ from: dir, dataDir: data, force: true });
+      const after = await backupData({ ...options(), now: new Date("2026-12-04T03:17:00Z") });
+      expect(after.manifest.database.tables).toEqual({ users: 1, items: 3 });
+      expect(after.manifest.files).toMatchObject({ count: 1, vanished: 0 });
+    },
+  );
+
+  it("a restore into an empty directory that died before the database was in place: the same line, not 'no such file'", async () => {
+    seed().close();
+    put(KEY, "attachment");
+    const { dir } = await backupData(options());
+    const target = join(root, "restored");
+    const died = restoreData({
+      from: dir,
+      dataDir: target,
+      step: (name) => {
+        if (name === "database") throw new Error("killed");
+      },
+    });
+    await expect(died).rejects.toThrow(/killed/);
+    expect(existsSync(join(target, "core.sqlite"))).toBe(false);
+    const from = { database: join(target, "core.sqlite"), files: join(target, "files"), into: join(root, "more") };
+    await expect(backupData(from)).rejects.toThrow(/\.restore-\S+ is there: .*No backup was taken/);
+    expect(existsSync(join(root, "more"))).toBe(false);
+  });
+});
+
 describe("restore", () => {
   async function taken(): Promise<{ dir: string; manifest: Manifest }> {
     seed().close();
@@ -379,6 +471,21 @@ describe("the commands", () => {
     for (const text of [backup.out, restore.out, again.out, readFileSync(join(backups, name, "manifest.json"), "utf8")]) {
       for (const secret of [SECRET, "aaaa1111", "Ann", "attachment-content", "body 0"]) expect(text).not.toContain(secret);
     }
+  });
+
+  it("backup with a .restore-… in the data directory: exit status 1, one line, nothing written", () => {
+    seed().close();
+    put(KEY, "attachment-content");
+    mkdirSync(join(data, ".restore-20261204T031500Z-AbC123"));
+    const before = tree(root);
+    const backup = run("backup", ["--to", backups], { DATA_DIR: data });
+    expect(backup.status).toBe(1);
+    expect(backup.out).toMatch(/^backup failed: .*\/\.restore-20261204T031500Z-AbC123 is there: .*No backup was taken\. .*\n$/);
+    expect(backup.out.trimEnd().split("\n")).toHaveLength(1);
+    expect(tree(root)).toEqual(before);
+
+    rmSync(join(data, ".restore-20261204T031500Z-AbC123"), { recursive: true });
+    expect(run("backup", ["--to", backups], { DATA_DIR: data }).status).toBe(0);
   });
 
   it("say what they need and fail when it is missing", () => {

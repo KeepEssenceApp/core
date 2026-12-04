@@ -20,7 +20,7 @@ import { constants, createReadStream } from "node:fs";
 import { chmod, copyFile, mkdir, mkdtemp, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { databaseInUse, inspectDatabase, settleDatabase, snapshotDatabase } from "./d1";
-import { RESTORE_STAGE } from "./data-dir";
+import { RESTORE_STAGE, restoreStages } from "./data-dir";
 
 const DATABASE = "core.sqlite";
 const FILES = "files";
@@ -176,15 +176,37 @@ export interface BackupOptions {
   into: string;
   /** For tests: the time the backup is named by. */
   now?: Date;
+  /** For tests: called once the database and the files are copied, before the second look for a restore. */
+  copied?: () => void;
 }
 
-/** Takes one backup while the service runs or not. Returns where it is and its manifest. */
+/**
+ * A restore at work beside the database or the files directory, or one that stopped half way: the database may be
+ * the old one and the files the new ones, or the other way round, or one of them not in place, so a backup taken
+ * now is not one to trust. The server does not start on such a directory either (unfinishedRestore in data-dir.ts).
+ */
+function notWhileRestoring(database: string, files: string): void {
+  const left = restoreStages([dirname(database), dirname(files)]);
+  if (left.length === 0) return;
+  throw new Error(
+    `${left.join(", ")} is there: a restore into that directory is still running, or stopped half way, and the database and the files ` +
+      `may not belong together. No backup was taken. If no restore is running, run the same restore command again (with --force), then back up`,
+  );
+}
+
+/**
+ * Takes one backup while the service runs or not. Returns where it is and its manifest. Refuses, before it makes
+ * anything, while a `.restore-…` is in the directory of the database or of the files; and looks again once the copy
+ * is made, for a restore that began meanwhile and is still there (one that began and ended within the copy of the
+ * files is not seen).
+ */
 export async function backupData(options: BackupOptions): Promise<{ dir: string; manifest: Manifest }> {
   const database = resolve(options.database);
   const files = resolve(options.files);
   const into = resolve(options.into);
   const started = options.now ?? new Date();
 
+  notWhileRestoring(database, files);
   await ownedByThisUser(database, "the database");
   await ownedByThisUser(files, "the files directory");
   if (inside(into, files)) throw new Error(`the backups cannot go inside the files directory (${files})`);
@@ -205,6 +227,8 @@ export async function backupData(options: BackupOptions): Promise<{ dir: string;
     if (summary.integrity !== "ok") throw new Error(`the copy of the database fails the integrity check:\n${summary.integrity}`);
 
     const tree = await copyTree(files, join(partial, FILES));
+    options.copied?.();
+    notWhileRestoring(database, files); // one that began while this copied: what was copied may be half of each
 
     const manifest: Manifest = {
       format: 1,
@@ -253,8 +277,8 @@ export interface RestoreOptions {
 }
 
 /**
- * What a restore leaves in the data directory while it works, and for good when it dies half way. The server does
- * not start while the first of the two is there (unfinishedRestore in data-dir.ts).
+ * What a restore leaves in the data directory while it works, and for good when it dies half way. While the first
+ * of the two is there the server does not start (unfinishedRestore in data-dir.ts) and no backup is taken.
  */
 const STAGE = RESTORE_STAGE;
 const REPLACED = ".replaced-";

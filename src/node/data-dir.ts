@@ -29,6 +29,25 @@ export function closeToOthers(dataDir: string, database: string): void {
 export const RESTORE_STAGE = ".restore-";
 
 /**
+ * The `.restore-…` entries in these directories, as paths, in order. A directory that is not there has none.
+ * While one is there the directory is neither one to serve from (unfinishedRestore) nor one to back up (backup.ts).
+ */
+export function restoreStages(dirs: string[]): string[] {
+  const found: string[] = [];
+  for (const dir of new Set(dirs.map((dir) => resolve(dir)))) {
+    let names: string[];
+    try {
+      names = readdirSync(dir);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") continue; // not made yet: nothing was restored into it
+      throw e;
+    }
+    found.push(...names.filter((name) => name.startsWith(RESTORE_STAGE)).sort().map((name) => join(dir, name)));
+  }
+  return found;
+}
+
+/**
  * Before anything else at start: whether a restore is at work in the data directory, or stopped half way in it.
  * Returns what to say, or undefined when the server may start.
  *
@@ -43,19 +62,12 @@ export const RESTORE_STAGE = ".restore-";
  */
 export function unfinishedRestore(dataDir: string, database: string): string | undefined {
   const dirs = [dataDir];
-  if (database !== ":memory:" && dirname(resolve(database)) !== resolve(dataDir)) dirs.push(dirname(resolve(database)));
-  for (const dir of dirs) {
-    let names: string[];
-    try {
-      names = readdirSync(dir);
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === "ENOENT") continue; // not made yet: nothing was restored into it
-      throw e;
-    }
-    const left = names.filter((name) => name.startsWith(RESTORE_STAGE)).sort();
+  if (database !== ":memory:") dirs.push(dirname(resolve(database)));
+  for (const dir of new Set(dirs.map((dir) => resolve(dir)))) {
+    const left = restoreStages([dir]);
     if (left.length === 0) continue;
     return (
-      `not starting: ${left.map((name) => join(dir, name)).join(", ")} is there. A restore into ${dir} is still running, or stopped half way. ` +
+      `not starting: ${left.join(", ")} is there. A restore into ${dir} is still running, or stopped half way. ` +
       `If none is running, run the same restore command again (with --force): it finishes the job and removes what it left. ` +
       `Starting the service on a directory in this state can serve a database without its files`
     );
