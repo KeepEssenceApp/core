@@ -324,7 +324,7 @@ npm run typecheck   # 类型检查
 
 用 Docker Compose 部署在一台 Linux 机器上，前面接 Cloudflare 隧道；宿主机上只需要 Docker（带 compose 插件），不用装 Node。给自己部署的人的说明正在重写。<!-- 等说明写好后换成链接 -->
 
-不再支持部署到 Cloudflare 的 Workers、D1、R2。
+不再支持在 Cloudflare 的 Workers、D1、R2 上自托管。
 
 模型的密钥可选；没有它就没有内置助手的解读和每日摘要。
 
