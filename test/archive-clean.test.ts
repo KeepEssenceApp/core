@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { advance, DAY, HOUR, now } from "../src/clock";
 import { ARCHIVE_CLEAN_PER_RUN, archiveRetention, cleanArchive, runHourly } from "../src/cron";
 import type { Env } from "../src/env";
+import { purgeItemStatements } from "../src/handlers/items";
 import { ADMIN, call, db, idem, makeEnv, PNG, saveText, sha, signIn, type Session } from "./helpers";
 
 const KEPT = { DELETE_COPIES_ON_USER_DELETE: "false", ARCHIVE_RETENTION_DAYS: "7" };
@@ -418,71 +419,96 @@ describe("archive clean-up (core#72)", () => {
 
   // The run picks its copies in one statement and removes each in a batch of its own: an account suspended between
   // the two was picked while it was active. The batch asks again (purgeItemStatements, unlessSuspended).
-  describe("an account suspended while a run is under way", () => {
-    const DUE = `SELECT id, user_id, asset_id FROM items WHERE archived_at IS NOT NULL AND archived_at <= ? AND user_id NOT IN (SELECT id FROM users WHERE suspended_at IS NOT NULL) ORDER BY archived_at, id LIMIT ${ARCHIVE_CLEAN_PER_RUN}`;
-    const suspend = async (env: Env, userId: string) => expect((await call(env, "POST", `/admin/users/${userId}/suspend`, { token: ADMIN })).status).toBeLessThan(300);
-    const restore = async (env: Env, userId: string) => expect((await call(env, "POST", `/admin/users/${userId}/restore`, { token: ADMIN })).status).toBeLessThan(300);
-    const HANGING = ["analyses", "item_tags", "deep_read_queue", "deep_dive_requests", "submissions", "digests"];
-    /** Every row of the tables a removal writes to, as they are. */
-    const everything = async (env: Env) => {
-      const all: Record<string, unknown[]> = {};
-      for (const table of [...HANGING, "items", "assets"]) all[table] = await db(env, `SELECT * FROM ${table} ORDER BY 1, 2`);
-      all.users = await db(env, "SELECT id, storage_bytes FROM users ORDER BY id");
-      return all;
+  const DUE = `SELECT id, user_id, asset_id FROM items WHERE archived_at IS NOT NULL AND archived_at <= ? AND user_id NOT IN (SELECT id FROM users WHERE suspended_at IS NOT NULL) ORDER BY archived_at, id LIMIT ${ARCHIVE_CLEAN_PER_RUN}`;
+  const suspend = async (env: Env, userId: string) => expect((await call(env, "POST", `/admin/users/${userId}/suspend`, { token: ADMIN })).status).toBeLessThan(300);
+  const restore = async (env: Env, userId: string) => expect((await call(env, "POST", `/admin/users/${userId}/restore`, { token: ADMIN })).status).toBeLessThan(300);
+  const HANGING = ["analyses", "item_tags", "deep_read_queue", "deep_dive_requests", "submissions", "digests"];
+  /** Every row of the tables a removal writes to, as they are. */
+  const everything = async (env: Env) => {
+    const all: Record<string, unknown[]> = {};
+    for (const table of [...HANGING, "items", "assets"]) all[table] = await db(env, `SELECT * FROM ${table} ORDER BY 1, 2`);
+    all.users = await db(env, "SELECT id, storage_bytes FROM users ORDER BY id");
+    return all;
+  };
+  /** `step` runs once: `at` "read", when the run has picked its copies and removed none; a number, before that batch of the run. */
+  function during(env: Env, at: "read" | number, step: () => Promise<unknown>): Env {
+    let todo: (() => Promise<unknown>) | undefined = step;
+    let batches = 0;
+    const fire = async () => {
+      const next = todo;
+      todo = undefined;
+      if (next) await next();
     };
-    /** `step` runs once: `at` "read", when the run has picked its copies and removed none; a number, before that batch of the run. */
-    function during(env: Env, at: "read" | number, step: () => Promise<unknown>): Env {
-      let todo: (() => Promise<unknown>) | undefined = step;
-      let batches = 0;
-      const fire = async () => {
-        const next = todo;
-        todo = undefined;
-        if (next) await next();
-      };
-      const DB = {
-        batch: async (statements: any[]) => {
-          if (++batches === at) await fire();
-          return env.DB.batch(statements);
-        },
-        prepare: (sql: string) => {
-          const statement = env.DB.prepare(sql);
-          if (sql !== DUE || at !== "read") return statement;
-          return {
-            bind: (...values: unknown[]) => ({
-              all: async () => {
-                const got = await statement.bind(...values).all();
-                await fire();
-                return got;
-              },
-            }),
-          };
-        },
-      };
-      return { ...env, DB: DB as unknown as D1Database };
+    const DB = {
+      batch: async (statements: any[]) => {
+        if (++batches === at) await fire();
+        return env.DB.batch(statements);
+      },
+      prepare: (sql: string) => {
+        const statement = env.DB.prepare(sql);
+        if (sql !== DUE || at !== "read") return statement;
+        return {
+          bind: (...values: unknown[]) => ({
+            all: async () => {
+              const got = await statement.bind(...values).all();
+              await fire();
+              return got;
+            },
+          }),
+        };
+      },
+    };
+    return { ...env, DB: DB as unknown as D1Database };
+  }
+  /**
+   * Ann's archived copies, all due: a text, then a picture (the only reference to its file), then a text. The
+   * picture has a row in every table a removal writes to, a line in a digest included: a statement of the batch
+   * that forgot to ask about the account would change one of them.
+   */
+  async function due(env: Env) {
+    const ann = await signIn(env);
+    const bytes = PNG([3, 1, 4, 1, 5]);
+    const older = await saveText(env, ann.token, "The older thought.");
+    await remove(env, ann.token, older);
+    advance(HOUR);
+    const assetId = await upload(env, ann.token, bytes);
+    const picture = await saveWith(env, ann.token, assetId);
+    await call(env, "PATCH", `/v1/items/${picture}`, { token: ann.token, body: { tags: ["tea"] } });
+    expect((await db(env, "SELECT item_id FROM item_tags WHERE item_id = ?", picture)).length).toBeGreaterThan(0);
+    await remove(env, ann.token, picture);
+    const t = now();
+    await db(env, "INSERT INTO analyses (item_id, user_id, assistant_id, created_at) VALUES (?, ?, 'a1', ?)", picture, ann.userId, t);
+    await db(env, "INSERT INTO deep_read_queue (item_id, user_id, added_at, last_activity_at) VALUES (?, ?, ?, ?)", picture, ann.userId, t, t);
+    await db(
+      env,
+      "INSERT INTO deep_dive_requests (id, user_id, item_id, assistant_id, opening_line, created_at, last_activity_at) VALUES ('d1', ?, ?, 'a1', 'hi', ?, ?)",
+      ann.userId,
+      picture,
+      t,
+      t,
+    );
+    await db(env, "INSERT INTO submissions (user_id, kind, ref, claim_id, created_at) VALUES (?, 'analysis', ?, 'c1', ?)", ann.userId, picture, t);
+    // Handled, and a line of a day's digest: the removal rewrites that line (keepHandledLines).
+    await db(env, "UPDATE items SET signal = 'up', digest_day = '2026-01-01' WHERE id = ?", picture);
+    const lines = JSON.stringify([{ item_id: picture }]);
+    await db(env, "INSERT OR REPLACE INTO digests (user_id, day, status, worth, entries) VALUES (?, '2026-01-01', 'ready', ?, ?)", ann.userId, lines, lines);
+    for (const table of ["analyses", "item_tags", "deep_read_queue", "deep_dive_requests"]) {
+      expect(await db(env, `SELECT 1 FROM ${table} WHERE item_id = ?`, picture), table).toHaveLength(1);
     }
-    /** Ann's archived copies, all due: a text, then a picture with a tag (the only reference to its file), then a text. */
-    async function due(env: Env) {
-      const ann = await signIn(env);
-      const bytes = PNG([3, 1, 4, 1, 5]);
-      const older = await saveText(env, ann.token, "The older thought.");
-      await remove(env, ann.token, older);
-      advance(HOUR);
-      const assetId = await upload(env, ann.token, bytes);
-      const picture = await saveWith(env, ann.token, assetId);
-      await call(env, "PATCH", `/v1/items/${picture}`, { token: ann.token, body: { tags: ["tea"] } });
-      expect((await db(env, "SELECT item_id FROM item_tags WHERE item_id = ?", picture)).length).toBeGreaterThan(0);
-      await remove(env, ann.token, picture);
-      advance(HOUR);
-      const newer = await saveText(env, ann.token, "The newer thought.");
-      await remove(env, ann.token, newer);
-      advance(7 * DAY);
-      return { ann, bytes, assetId, older, picture, newer };
-    }
+    expect(await db(env, "SELECT 1 FROM submissions WHERE ref = ?", picture)).toHaveLength(1);
+    advance(HOUR);
+    const newer = await saveText(env, ann.token, "The newer thought.");
+    await remove(env, ann.token, newer);
+    advance(7 * DAY);
+    return { ann, bytes, assetId, older, picture, newer };
+  }
 
+  describe("an account suspended while a run is under way", () => {
     it("suspended after the run picked its copies and before it removed one: every copy, what hangs on it, the file, its reference and the bytes counted stay as they were, and the run counts nothing removed", async () => {
       const env = makeEnv(KEPT);
       const { ann, bytes, assetId, older, picture, newer } = await due(env);
       const before = await everything(env);
+      for (const table of HANGING) expect(before[table].length, table).toBeGreaterThan(0);
       const said = listen();
       let suspended = false;
       await cleanArchive(
@@ -501,9 +527,11 @@ describe("archive clean-up (core#72)", () => {
       expect(await object(env, ann, bytes)).not.toBeNull();
       expect(await counted(env, ann.userId)).toBe(bytes.byteLength);
       // The clean-up of unreferenced files, a day and more later, finds nothing of hers either.
+      // (The queue entry and the deep-dive request, idle for 7 days by then, go with cleanQueue as for any account:
+      // that step is not the archive's and never asked about suspension.)
       advance(2 * DAY);
       await runHourly(env);
-      expect(await everything(env)).toEqual(before);
+      expect(await everything(env)).toEqual({ ...before, deep_read_queue: [], deep_dive_requests: [] });
       expect(await object(env, ann, bytes)).not.toBeNull();
     });
 
@@ -545,8 +573,90 @@ describe("archive clean-up (core#72)", () => {
       expect(await file(env, assetId)).toEqual([]);
       expect(await object(env, ann, bytes)).toBeNull();
       expect(await counted(env, ann.userId)).toBe(0);
+      expect(await db(env, "SELECT 1 FROM submissions WHERE ref = ?", picture)).toEqual([]);
+      // The digest's line stays, without what the item said.
+      expect(JSON.stringify(await db(env, "SELECT worth, entries FROM digests WHERE user_id = ?", ann.userId))).toContain("handled");
       // The room is hers again: the same bytes are taken as a new upload.
       expect((await ask(env, ann.token, bytes)).json.status).toBe("upload");
+    });
+
+    // A batch that removed no item row ends that copy's turn: the file step is for a copy this run removed.
+    it("suspended after the run picked its copies, and the file's count of references is 0 by mistake: the run does not look at the file, its row, object and bytes stay", async () => {
+      const env = makeEnv(KEPT);
+      const { ann, bytes, assetId, older, picture, newer } = await due(env);
+      const said = listen();
+      await cleanArchive(
+        during(env, "read", async () => {
+          await suspend(env, ann.userId);
+          await db(env, "UPDATE assets SET refs = 0 WHERE id = ?", assetId);
+        }),
+      );
+      expect(said.log).toEqual([line(0, 0, 0)]);
+      expect(said.error).toEqual([]);
+      vi.restoreAllMocks();
+      expect(await items(env)).toEqual([older, picture, newer].sort());
+      expect(await file(env, assetId)).toEqual([{ refs: 0, status: "stored" }]);
+      expect(await object(env, ann, bytes)).not.toBeNull();
+      expect(await counted(env, ann.userId)).toBe(bytes.byteLength);
+    });
+
+    it("two due copies share one file, suspended between them: the first goes with one reference, the second keeps the file, its row and its bytes", async () => {
+      const env = makeEnv(KEPT);
+      const ann = await signIn(env);
+      const bytes = PNG([8, 8, 1]);
+      const assetId = await upload(env, ann.token, bytes);
+      const first = await saveWith(env, ann.token, assetId);
+      const second = await saveWith(env, ann.token, assetId);
+      await remove(env, ann.token, first);
+      advance(HOUR);
+      await remove(env, ann.token, second);
+      advance(7 * DAY);
+      const said = listen();
+      await cleanArchive(during(env, 2, () => suspend(env, ann.userId)));
+      expect(said.log).toEqual([line(1, 0, 0)]);
+      expect(said.error).toEqual([]);
+      vi.restoreAllMocks();
+      expect(await items(env)).toEqual([second]);
+      expect(await file(env, assetId)).toEqual([{ refs: 1, status: "stored" }]);
+      expect(await object(env, ann, bytes)).not.toBeNull();
+      expect(await counted(env, ann.userId)).toBe(bytes.byteLength);
+    });
+  });
+
+  // Nobody suspended here: something else removes the copies between this run's pick and its batches.
+  describe("another removal gets in while a run is under way", () => {
+    it("a whole other run after this one picked: this one writes nothing and counts nothing, no reference comes off twice, nothing is left over", async () => {
+      const env = makeEnv(KEPT);
+      const { ann, bytes, assetId } = await due(env);
+      const said = listen();
+      await cleanArchive(during(env, "read", () => cleanArchive(env)));
+      expect(said.log).toEqual([line(3, 0, 0), line(0, 0, 0)]);
+      expect(said.error).toEqual([]);
+      vi.restoreAllMocks();
+      expect(await items(env)).toEqual([]);
+      expect(await file(env, assetId)).toEqual([]);
+      expect(await object(env, ann, bytes)).toBeNull();
+      expect(await counted(env, ann.userId)).toBe(0);
+    });
+
+    it("another delete removed the picture's item and stopped before its file step: this run passes the picture by, and the hourly clean-up of unreferenced files takes the file", async () => {
+      const env = makeEnv(KEPT);
+      const { ann, bytes, assetId, picture } = await due(env);
+      const said = listen();
+      await cleanArchive(during(env, "read", () => env.DB.batch(purgeItemStatements(env, ann.userId, picture))));
+      expect(said.log).toEqual([line(2, 0, 0)]);
+      expect(said.error).toEqual([]);
+      vi.restoreAllMocks();
+      expect(await items(env)).toEqual([]);
+      // The run left the file to the step that owns it: the row with no reference, the object, the bytes counted.
+      expect(await file(env, assetId)).toEqual([{ refs: 0, status: "stored" }]);
+      expect(await object(env, ann, bytes)).not.toBeNull();
+      expect(await counted(env, ann.userId)).toBe(bytes.byteLength);
+      advance(HOUR);
+      await runHourly(env);
+      expect(await file(env, assetId)).toEqual([]);
+      expect(await object(env, ann, bytes)).toBeNull();
+      expect(await counted(env, ann.userId)).toBe(0);
     });
   });
 
