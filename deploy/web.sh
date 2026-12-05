@@ -297,8 +297,9 @@ use() {
 
 # Every bind mount at /web of every container on this machine, running or not: "container-name<TAB>source".
 # A container that is gone between the listing and the question (a short-lived one of anybody's) has nothing
-# mounted and is left out. Anything else docker does not answer ends the command: what cannot be asked is not
-# taken for "not mounted".
+# mounted and is left out: docker says "No such object" or "No such container" of it (in small letters from
+# docker 29 on: "error: no such object"), and only those words are taken for it. Anything else docker does not answer ends the command, "no such file or directory" of its socket
+# included: what cannot be asked is not taken for "not mounted".
 mounted() {
   local ids id out err format='{{$n := .Name}}{{range .Mounts}}{{if eq .Destination "/web"}}{{$n}}{{"\t"}}{{.Source}}{{"\n"}}{{end}}{{end}}'
   ids=$(docker ps -aq) || die "could not list the containers on this machine: nothing was removed"
@@ -309,7 +310,7 @@ mounted() {
     for id in $ids; do
       if err=$(docker inspect --format "$format" "$id" 2>&1); then
         out+=$err$'\n'
-      elif ! grep -qi 'no such' <<< "$err"; then
+      elif ! grep -qiE 'no such (object|container)' <<< "$err"; then
         die "could not ask docker what container $id has mounted ($(head -n 1 <<< "$err")): nothing was removed"
       fi
     done
