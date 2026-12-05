@@ -10,7 +10,7 @@
 // database each run this, and a row goes to one of them.
 import type { Env } from "../env";
 import { JOB_HANDLERS, LANES, laneLimits, runJob, setJobWaker, type JobEnd, type JobHandlers, type LaneLimits } from "../services/job-runner";
-import { JOB_KINDS, jobsDue, leasesRanOut, releaseStatement, takeJobs, takeOverJobs, type JobKinds, type Lane, type Lease } from "../services/jobs";
+import { JOB_KINDS, jobsDue, leasesRanOut, releaseStatement, takeJobs, takeOverJobs, WAIT_MAX, type JobKinds, type Lane, type Lease } from "../services/jobs";
 
 export interface JobRunnerOptions {
   /** Written to `locked_by`. Default: this process and the moment it started, so that no two workers share a name. */
@@ -58,11 +58,14 @@ export class JobRunner {
       if (!this.#handlers[kind]) throw new Error(`the kind of job ${kind} has no handler`);
       // A wait of 0 after a failure: a lease that ran out would be put back and taken again in one round of taking,
       // and a kind that always fails and is never given up would run without a pause, one commit each time.
-      // (`backoffMs` gives 1 ms at the least whatever it is handed; these are refused here so that a table written
-      // wrong is seen when the process starts.)
-      const wrong = def.backoff.find((ms) => !(Number.isFinite(ms) && ms > 0));
-      if (wrong !== undefined) {
-        throw new Error(`the kind of job ${kind} has a wait of ${wrong} after a failure: every wait must be a number of ms more than 0`);
+      // (`backoffMs` gives 1 ms at the least whatever it is handed; and no more than `WAIT_MAX`, which is as
+      // good as never; these are refused here so that a table written wrong is seen when the process starts.)
+      // `findIndex`, not `find`: a wait that is `undefined` is a wrong one too, and `find` could not tell it from none found.
+      const wrong = def.backoff.findIndex((ms) => !(typeof ms === "number" && ms > 0 && ms <= WAIT_MAX));
+      if (wrong !== -1) {
+        throw new Error(
+          `the kind of job ${kind} has a wait of ${String(def.backoff[wrong])} after a failure: every wait must be a number of ms more than 0 and no more than ${WAIT_MAX} (7 days)`,
+        );
       }
       const jitter = def.jitter ?? 0;
       if (!(jitter >= 0 && jitter < 1)) {

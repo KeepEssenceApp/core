@@ -7,7 +7,7 @@ import { advance, MINUTE, now, SECOND } from "../src/clock";
 import type { NodeD1Database } from "../src/node/d1";
 import { JobRunner } from "../src/node/job-runner";
 import { wakeJobs, type JobEnd, type JobHandlers, type JobResult, type LaneLimits } from "../src/services/job-runner";
-import { LEASE_RAN_OUT, PUT_OFF, queueJob, type JobKinds, type Lane, type Lease, type NewJob } from "../src/services/jobs";
+import { LEASE_RAN_OUT, PUT_OFF, queueJob, WAIT_MAX, type JobKinds, type Lane, type Lease, type NewJob } from "../src/services/jobs";
 import { ADMIN, call, db, makeEnv, signIn } from "../test/helpers";
 
 const env = makeEnv();
@@ -170,8 +170,8 @@ describe("how much a worker takes", () => {
   it("a kind whose table of waits or jitter is wrong is refused when the worker is made, and the message says which", () => {
     const g = gated();
     const made = (kind: Partial<JobKinds[string]>) => () => new JobRunner(env, { kinds: { ...KINDS, "t.page": { ...KINDS["t.page"]!, ...kind } }, handlers: g.handlers });
-    for (const [kind, wait] of [[{ backoff: [0] }, "0"], [{ backoff: [MINUTE, 0] }, "0"], [{ backoff: [-1] }, "-1"], [{ backoff: [Number.NaN] }, "NaN"], [{ backoff: [Infinity] }, "Infinity"]] as const) {
-      expect(made({ backoff: [...kind.backoff] }), JSON.stringify(kind)).toThrow(`the kind of job t.page has a wait of ${wait} after a failure: every wait must be a number of ms more than 0`);
+    for (const [kind, wait] of [[{ backoff: [0] }, "0"], [{ backoff: [MINUTE, 0] }, "0"], [{ backoff: [-1] }, "-1"], [{ backoff: [Number.NaN] }, "NaN"], [{ backoff: [Infinity] }, "Infinity"], [{ backoff: [1e300] }, "1e+300"], [{ backoff: [WAIT_MAX + 1] }, String(WAIT_MAX + 1)], [{ backoff: [MINUTE, undefined as unknown as number] }, "undefined"], [{ backoff: ["60000" as unknown as number] }, "60000"]] as const) {
+      expect(made({ backoff: [...kind.backoff] }), JSON.stringify(kind)).toThrow(`the kind of job t.page has a wait of ${wait} after a failure: every wait must be a number of ms more than 0 and no more than 604800000 (7 days)`);
     }
     for (const jitter of [1, -0.1, Number.NaN]) {
       expect(made({ jitter }), String(jitter)).toThrow(`the kind of job t.page has a jitter of ${jitter}: it must be 0 or more and less than 1`);
@@ -180,6 +180,7 @@ describe("how much a worker takes", () => {
     expect(made({ backoff: [1], jitter: 0.99 })).not.toThrow();
     expect(made({ backoff: [0.4] })).not.toThrow();
     expect(made({ backoff: [] })).not.toThrow();
+    expect(made({ backoff: [WAIT_MAX] })).not.toThrow();
   });
 });
 

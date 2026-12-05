@@ -7,7 +7,7 @@
 // - A lease can run out without its holder knowing (the driver is synchronous: a statement can wait five seconds for
 //   the write lock, and no timer runs meanwhile). So every write of a holder names `locked_by` and `lease_seq`, the
 //   fence. A holder whose lease was taken over changes no row, and says so in one line of the log.
-import { MINUTE, now } from "../clock";
+import { DAY, MINUTE, now } from "../clock";
 import type { Env } from "../env";
 
 export type Lane = "ingest" | "reader" | "model" | "deliver" | "maint";
@@ -86,14 +86,22 @@ function kindOf(kinds: JobKinds, kind: string): JobKind {
   return def;
 }
 
-/** How long to wait after the `failures`-th failure (1 for the first), in ms: a whole number, 1 at the least. */
+/**
+ * The longest wait after a failure, in ms. A wait written as 1e300 or Infinity would pass for a number more than 0
+ * and leave the row never to be run again without it being given up: the worker refuses such a table when it is
+ * made, and `backoffMs` gives no more than this whoever calls it.
+ */
+export const WAIT_MAX = 7 * DAY;
+
+/** How long to wait after the `failures`-th failure (1 for the first), in ms: a whole number, 1 at the least, `WAIT_MAX` at the most. */
 export function backoffMs(def: Pick<JobKind, "backoff" | "jitter">, failures: number, random: () => number = Math.random): number {
   const base = def.backoff[Math.min(Math.max(failures, 1), def.backoff.length) - 1] ?? MINUTE;
   const jitter = def.jitter ?? 0;
   const ms = Math.round(base * (1 + jitter * (2 * random() - 1)));
   // Never 0, whoever calls: a small wait with jitter rounds down to 0 (1 ms with 0.99 does, one time in four),
   // and a row put off by 0 is taken again in the same round of taking. Not a number counts as too small.
-  return ms >= 1 ? ms : 1;
+  if (!(ms >= 1)) return 1;
+  return ms > WAIT_MAX ? WAIT_MAX : ms;
 }
 
 // ---------------------------------------------------------------------------------------------- queueing

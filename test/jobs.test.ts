@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { advance, HOUR, MINUTE, now, SECOND, setNow } from "../src/clock";
 import {
   backoffMs,
+  WAIT_MAX,
   doneStatement,
   failStatements,
   holderWrite,
@@ -400,6 +401,9 @@ describe("a lease that ran out", () => {
     // Never 0, with or without a worker to refuse the table: a wait that would round down to 0 is 1 ms.
     expect([0, 0.25, 0.5, 1].map((r) => backoffMs({ backoff: [1], jitter: 0.99 }, 1, () => r))).toEqual([1, 1, 1, 2]);
     for (const backoff of [[0.4], [0], [-5], [Number.NaN]]) expect(backoffMs({ backoff }, 1), String(backoff)).toBe(1);
+    // Nor as good as never: no wait is longer than WAIT_MAX, whatever the table says and whichever way the share goes.
+    for (const backoff of [[Infinity], [1e300], [WAIT_MAX + 1]]) expect(backoffMs({ backoff }, 1), String(backoff)).toBe(WAIT_MAX);
+    expect([0, 0.5, 1].map((r) => backoffMs({ backoff: [WAIT_MAX], jitter: 0.5 }, 1, () => r))).toEqual([WAIT_MAX / 2, WAIT_MAX, WAIT_MAX]);
     let seed = 7;
     const random = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
     for (let i = 0; i < 100_000; i++) if (backoffMs({ backoff: [1], jitter: 0.99 }, 1, random) < 1) throw new Error(`a wait of 0 at draw ${i}`);
