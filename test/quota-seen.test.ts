@@ -269,6 +269,39 @@ describe("a note with files and the quota (core#97)", () => {
   });
 });
 
+// The account page says, after "full": text and links can still be saved (web#124). This holds it true: whoever
+// puts a look at the room on the way in of a link, a text or a plain note turns this red first.
+describe("full storage stops files only (core#97)", () => {
+  it("with the storage full a link, a text and a note without files are saved as ever, and a new picture is refused", async () => {
+    const env = makeEnv(KEPT);
+    const ann = await signIn(env);
+    await fillStorage(env, ann.userId, QUOTA);
+    expect((await call(env, "GET", "/v1/settings", { token: ann.token })).json.storage).toEqual({ used_bytes: QUOTA, quota_bytes: QUOTA });
+
+    const link = await call(env, "POST", "/v1/items", { token: ann.token, body: { kind: "link", url: "https://example.org/when-full" }, idem: idem() });
+    expect(link.status).toBe(201);
+    expect(link.json.status).toBe("saved");
+    const text = await call(env, "POST", "/v1/items", { token: ann.token, body: { kind: "text", text: "A thought, with the storage full." }, idem: idem() });
+    expect(text.status).toBe(201);
+    expect(text.json.status).toBe("saved");
+    const note = await call(env, "POST", "/v1/notes", { token: ann.token, body: { title: "Plain", body: "No files." }, idem: idem() });
+    expect(note.status).toBe(201);
+    expect((await db(env, "SELECT kind FROM items WHERE archived_at IS NULL ORDER BY kind")).map((r) => r.kind)).toEqual(["link", "text"]);
+    expect(await db(env, "SELECT id FROM notes")).toEqual([{ id: note.json.id }]);
+
+    // The same account, the same moment: a new picture is not let in, and saving it is refused in the words of #96.
+    const refusedAsk = await ask(env, ann.token, picture(50, 1));
+    expect(refusedAsk.status).toBe(200);
+    expect(refusedAsk.json.status).toBe("over_quota");
+    const refused = await save(env, ann.token, refusedAsk.json.asset_id);
+    expect(refused.status).toBe(400);
+    expect(refused.json.error).toEqual({ code: "bad_request", message: IMAGE_FULL });
+    expect(await db(env, "SELECT COUNT(*) AS n FROM items WHERE archived_at IS NULL")).toEqual([{ n: 2 }]);
+    // None of it moved the number the user is shown.
+    expect(await used(env, ann.token)).toBe(QUOTA);
+  });
+});
+
 describe("GET /v1/settings says how much is used (core#97)", () => {
   it("both tiers get it, from GET, PATCH and the calendar image's rotate; it cannot be written and is not in the export", async () => {
     const env = makeEnv();
