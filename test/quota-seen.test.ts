@@ -13,8 +13,8 @@ import { call, connectDevice, db, fillStorage, idem, makeEnv, PNG, sha, signIn, 
 const KEPT = { DELETE_COPIES_ON_USER_DELETE: "false", ARCHIVE_RETENTION_DAYS: "7" };
 const QUOTA = 1024 * 1024 * 1024;
 const NOTE_FULL = {
-  zh: "空间满了，放不下这条笔记带的图片或文件。删掉几条带图片或文件的，再存一次。",
-  en: "Your storage is full and the images or files with this note won’t fit. Delete a few items with images or files, then save it again.",
+  zh: "空间满了，这条笔记带的图片或文件放不下，所以还没存上。删掉一些带图片或文件的条目，再存一次。",
+  en: "Your storage is full and the images or files with this note won’t fit, so the note hasn’t been saved. Delete some items with images or files, then save it again.",
 };
 const IMAGE_FULL = "Your storage is full and this image won’t fit. Delete a few items with images or files, then save it again.";
 
