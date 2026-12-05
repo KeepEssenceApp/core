@@ -2101,6 +2101,7 @@ components:
               state: { type: string, enum: [working, recent, quiet, never], description: "`working`: holds a claim now. `recent`: came within a day. `quiet`: has not come for more than a day." }
               last_seen_at: { type: [string, "null"], format: date-time }
         saved_today: { type: integer }
+        ever_saved: { type: boolean, description: "True once the user has saved at least one item, and from then on: deleting items later does not change it, and neither does the month the account was made in, the current month's count or what is listed now. False for a user who has never saved anything. A core that does not send it has not said either way." }
         waiting: { type: integer, description: Items not analysed yet. }
         oldest_waiting_deleted_on: { type: [string, "null"], description: The day the oldest waiting item will be deleted. }
         no_digest_reason: { type: [string, "null"], enum: [not_yet_time, nothing_analysed, no_assistant, waiting_for_assistant, null] }
