@@ -14,3 +14,5 @@ data
 runner
 transcriber
 docs
+deploy/.web-fetch.*
+deploy/.env.upgrade-new
