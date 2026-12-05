@@ -155,7 +155,7 @@ describe("web app: files", () => {
 
 describe("web app: single-page fallback", () => {
   it("a path that names no file is answered with index.html, status 200", async () => {
-    for (const path of ["/", "/today", "/a/b/c?x=1", "/authorize?request=req_1", "/assets/gone-123.js", "/icons", "/icons/", "/sw.js/", "/SW.JS", "/caf%C3%A9"]) {
+    for (const path of ["/", "/today", "/a/b/c?x=1", "/authorize?request=req_1", "/icons", "/icons/", "/sw.js/", "/SW.JS", "/caf%C3%A9"]) {
       const r = await ask(path);
       expect(`${path} ${r.status}`).toBe(`${path} 200`);
       expect(r.text).toBe(INDEX);
@@ -169,6 +169,37 @@ describe("web app: single-page fallback", () => {
     const tag = (await ask("/")).headers.etag!;
     expect((await ask("/today")).headers.etag).toBe(tag);
     expect((await ask("/today", { headers: { "if-none-match": tag } })).status).toBe(304);
+  });
+});
+
+describe("web app: under /assets/", () => {
+  it("a path that names no file is 404 with no body, never index.html, and is not to be kept by a cache", async () => {
+    for (const path of ["/assets/index-gone.js", "/assets/index-gone.css", "/assets/", "/assets/a/b", "/assets/index-abc.js/x", "/assets/index-gone.js?v=1"]) {
+      for (const method of ["GET", "HEAD"]) {
+        const res = app.fetch(new Request(`https://core.test${path}`, { method }));
+        expect([path, method, res.status]).toEqual([path, method, 404]);
+        expect(await res.text()).toBe("");
+        expect([...res.headers].sort()).toEqual([["cache-control", "no-store"]]);
+      }
+    }
+    // With the page's ETag in hand as well: a file that is not there is not "not modified".
+    const page = app.fetch(new Request("https://core.test/")).headers.get("etag")!;
+    expect(app.fetch(new Request("https://core.test/assets/index-gone.js", { headers: { "if-none-match": page } })).status).toBe(404);
+  });
+
+  it("a file that is there is served as before, and the rules for paths and methods come first", async () => {
+    const res = app.fetch(new Request("https://core.test/assets/index-abc.js"));
+    expect([res.status, res.headers.get("content-type"), await res.text()]).toEqual([200, "text/javascript; charset=utf-8", "console.log(1)"]);
+    expect(app.fetch(new Request("https://core.test/assets/index-gone.js", { method: "POST" })).status).toBe(405);
+    const twice = app.fetch(new Request("https://core.test/assets//index-gone.js"));
+    expect([twice.status, twice.headers.get("location")]).toEqual([307, "/assets/index-gone.js"]);
+  });
+
+  it("only there: /assets itself and a look-alike beside it are pages of the app", async () => {
+    for (const path of ["/assets", "/assetsx/index-gone.js", "/a/assets/index-gone.js", "/icons/gone.png"]) {
+      const res = app.fetch(new Request(`https://core.test${path}`));
+      expect([path, res.status, await res.text()]).toEqual([path, 200, INDEX]);
+    }
   });
 });
 
