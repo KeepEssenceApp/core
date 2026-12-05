@@ -5,7 +5,7 @@ import { now } from "./clock";
 import { LIMITS, type Env } from "./env";
 import type { Lang } from "./errors";
 import { builtinActor, getUser } from "./services/accounts";
-import { askModel, callModel, extractJson, modelConfigured, type ContentBlock, type ModelBudget, type SentRequest } from "./services/model";
+import { askModel, callModel, extractJson, modelConfigured, ROLE_TIMEOUT_MS, type ContentBlock, type ModelBudget, type SentRequest } from "./services/model";
 import { digestDue } from "./services/digests";
 import { setting } from "./services/settings";
 import { builtinCorrection, fallbackSummary } from "./services/digestcheck";
@@ -52,7 +52,7 @@ export async function dispatchForUser(env: Env, userId: string): Promise<number>
     const reply = await callModel(env, {
       role: "triage",
       onSent: (s) => sent.push(s),
-      timeoutMs: 10_000,
+      timeoutMs: ROLE_TIMEOUT_MS.triage,
       maxTokens: 1500,
       system:
         "You sort saved items. For each item decide which assistant analyses it and how many days it is kept. " +
@@ -321,7 +321,7 @@ async function analyseOne(env: Env, actor: AssistantActor, itemId: string, rules
   };
   let noEffort = false;
   const ask = async (correction?: string) => {
-    const r = await callModel(env, { role: "worker", timeoutMs: 25_000, budget, noEffort, maxTokens: 2000, system: ANALYSIS_SYSTEM(target), content: contentFor(correction), onFailure: (reason) => (why = reason), onUnusedReply: paid, onSent: (s) => sent.push(s) });
+    const r = await callModel(env, { role: "worker", timeoutMs: ROLE_TIMEOUT_MS.worker, budget, noEffort, maxTokens: 2000, system: ANALYSIS_SYSTEM(target), content: contentFor(correction), onFailure: (reason) => (why = reason), onUnusedReply: paid, onSent: (s) => sent.push(s) });
     if (r) {
       paid(r);
       if (r.effortRefused) noEffort = true;
@@ -534,7 +534,7 @@ export async function digestForUser(env: Env, user: UserRow): Promise<boolean> {
     for (let ask = 1; ask <= asksLeft; ask++) {
       const answer = await askModel(env, {
         role: "worker",
-        timeoutMs: 25_000,
+        timeoutMs: ROLE_TIMEOUT_MS.worker,
         maxTokens: 4000,
         system: DIGEST_SYSTEM(targetOf(ctx)),
         content: JSON.stringify({ ...ctx, total: ctx.analyses.length, ...(correction ? { correction } : {}) }),
