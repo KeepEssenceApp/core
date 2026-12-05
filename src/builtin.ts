@@ -2,11 +2,12 @@
 // the same service functions as any connected assistant: ask for work, claim, read the rules and
 // the context, hand results back. Nothing here writes to the database directly.
 import { now } from "./clock";
-import { LIMITS, num, type Env } from "./env";
+import { LIMITS, type Env } from "./env";
 import type { Lang } from "./errors";
 import { builtinActor, getUser } from "./services/accounts";
 import { askModel, callModel, extractJson, modelConfigured, type ContentBlock, type ModelBudget, type SentRequest } from "./services/model";
 import { digestDue } from "./services/digests";
+import { setting } from "./services/settings";
 import { builtinCorrection, fallbackSummary } from "./services/digestcheck";
 import { ANALYSIS_MAX_ATTEMPTS, analysisAttempts, capLeft, claimWork, digestCallsSpent, getContext, getDigestContext, getRules, noteAnalysisFailure, recordUnansweredRequests, recordUnsubmittedUsage, recordUnusedUsage, releaseClaim, submitResults, type UnansweredRequest, type UsageInput } from "./services/work";
 import type { AssistantActor, UserRow } from "./types";
@@ -39,7 +40,7 @@ function str(value: unknown, max: number): string | undefined {
 export async function dispatchForUser(env: Env, userId: string): Promise<number> {
   const actor = await builtinActor(env, userId, "dispatch");
   if (!actor) return 0;
-  const claim = await claimWork(env, actor, "triage", num(env.TRIAGE_BATCH, 5));
+  const claim = await claimWork(env, actor, "triage", await setting(env, "triage_batch"));
   if (!claim.claim_id) return 0;
   await seen(env, actor);
   try {
@@ -308,7 +309,7 @@ async function analyseOne(env: Env, actor: AssistantActor, itemId: string, rules
   // not asked for at all with less than 8 s left; at most 3 HTTP requests in all (two answers, and
   // one more if the gateway refuses the `effort` field once). Best effort: it does not promise that a
   // second answer is compliant, only that the whole costs a bounded time and number of requests.
-  const total = num(env.ANALYSIS_BUDGET_MS, 40_000);
+  const total = await setting(env, "analysis_budget_ms");
   const budget: ModelBudget = { until: Date.now() + total, requests: 3 };
   // Every reply that comes back is paid for, whether or not it is the one that is used.
   const spent: Spent = { input: 0, output: 0, model: "", calls: 0 };
@@ -387,9 +388,9 @@ export async function analyseForUser(env: Env, userId: string, origin: string): 
     return 0;
   }
   const user = await getUser(env, userId);
-  const left = await capLeft(env, user, "analysis", num(env.ANALYSIS_PER_USER_PER_DAY, 200));
+  const left = await capLeft(env, user, "analysis", await setting(env, "analysis_per_user_per_day"));
   if (left === 0) return 0;
-  const claim = await claimWork(env, actor, "analysis", Math.min(num(env.ANALYSIS_BATCH, 2), left));
+  const claim = await claimWork(env, actor, "analysis", Math.min(await setting(env, "analysis_batch"), left));
   if (!claim.claim_id) return 0;
   await seen(env, actor);
   try {
@@ -492,7 +493,7 @@ export async function digestForUser(env: Env, user: UserRow): Promise<boolean> {
   const actor = await builtinActor(env, user.id, "worker");
   if (!actor || user.role_digest !== actor.assistantId) return false;
   if (!(await digestDue(env, user))) return false;
-  if ((await capLeft(env, user, "digest", num(env.DIGEST_PER_USER_PER_DAY, 1))) === 0) return false;
+  if ((await capLeft(env, user, "digest", await setting(env, "digest_per_user_per_day"))) === 0) return false;
   const claim = await claimWork(env, actor, "digest", 1);
   if (!claim.claim_id) return false;
   await seen(env, actor);

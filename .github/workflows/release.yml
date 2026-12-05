@@ -20,9 +20,27 @@ jobs:
         with:
           fetch-depth: 0
           ref: main
+      # What is checked out is main as it is now (semantic-release has to stand on the branch it releases), and
+      # that may be a later commit than the one the checks passed on: a push that came in meanwhile, whose own
+      # checks have not finished or have failed. A version is published only from the commit that was checked;
+      # otherwise this run does nothing, and the run started by the later commit's checks publishes, if they pass.
+      - name: main is still the commit the checks passed on
+        id: checked
+        env:
+          CHECKED: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          head=$(git rev-parse HEAD)
+          if [ "$head" = "$CHECKED" ]; then
+            echo "same=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "same=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::main is at $head, the checks passed on $CHECKED: nothing is published by this run"
+          fi
       - uses: actions/setup-node@v4
+        if: steps.checked.outputs.same == 'true'
         with:
           node-version: 22
       - run: npx --yes -p semantic-release@24 -p conventional-changelog-conventionalcommits@8 semantic-release
+        if: steps.checked.outputs.same == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

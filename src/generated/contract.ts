@@ -1148,6 +1148,29 @@ export const CONTRACT: Contract = {
       "body": null
     },
     {
+      "operationId": "getQueueEntry",
+      "method": "GET",
+      "path": "/v1/deep-read-queue/{item_id}",
+      "auth": "device",
+      "tier": "read",
+      "tool": null,
+      "readOnly": false,
+      "idempotent": false,
+      "params": [
+        {
+          "name": "item_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "bodyType": null,
+      "bodyRequired": false,
+      "body": null
+    },
+    {
       "operationId": "addToQueue",
       "method": "PUT",
       "path": "/v1/deep-read-queue/{item_id}",
@@ -1239,6 +1262,16 @@ export const CONTRACT: Contract = {
             "type": "string",
             "maxLength": 100
           }
+        },
+        {
+          "name": "item_id",
+          "in": "query",
+          "required": false,
+          "schema": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Only the notes that came out of this item: this user's notes whose `origin.item_id` is this id, paged like the whole list; with `q` as well, a note must match both. A note keeps the id of the item it came out of after that item is gone, so these notes are given whether the item is still there, has expired, or was deleted by the user. An id that no note of this user came out of gives an empty list and not 404: an item with no note yet, an item of another user, an id that was never an item. An item saved again after it was deleted is a new item with a new id, and the notes of the old one are found by the old id only. Notes of another user are never given."
         },
         {
           "name": "cursor",

@@ -37,6 +37,12 @@ export interface Env {
   PAGE_FETCH_TIMEOUT_MS?: string;
   /** Optional: what GET /admin/overview reports as the version (defaults to the package version). */
   CORE_VERSION?: string;
+  /**
+   * Not a setting. On Node the server sets it at start to the version the web app's directory says it is (its
+   * version.json), when it says; GET /admin/overview reports it. Never set on Workers, where the web app is
+   * another Worker.
+   */
+  WEB_VERSION?: string;
 
   LLM_API_KEY?: string;
   ADMIN_SECRET?: string;
