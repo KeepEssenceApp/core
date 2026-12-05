@@ -261,7 +261,7 @@
 
 **带附件存入：条目、引用和键的答案要么都写，要么都不写（core#57）**
 现象：`POST /v1/items` 先读附件那一行，再（隔着读文件正文这样的 `await`）在一批里写条目和引用。中间附件被删掉时（最后一个用它的条目被删，或者每小时的清理拿走没人引用的文件），回 201、`image_stored: true`，条目的 `asset_id` 却指着不存在的行。加引用的那条 `UPDATE assets SET refs …` 改不到行也不报错，同一批里的 `INSERT` 不看它。
-现在怎么做：带附件的条目，`user_id` 不直接绑定，而是在写入那一刻从附件行里取（`SELECT user_id FROM assets WHERE id = ? AND user_id = ? AND status = 'stored'`）。行不在了、或者不是已存，取到的是 NULL，`items.user_id` 不收 NULL，整批都不写：条目、标签、计数、键的答案、引用。处理函数认这条报错（`NOT NULL constraint failed: items.user_id`），回 400「没有这个附件。」，和存入开始时附件就已经不在一样；`idempotent()` 把键放掉，同一把键可以再存。删除那一边（`deleteIfUnreferenced`）在自己那一批里看 `refs`，所以谁先提交谁算数：这一批要么看到行并占上引用，要么看不到行、什么都不写。
+现在怎么做：带附件的条目，`user_id` 不直接绑定，而是在写入那一刻从附件行里取（`SELECT user_id FROM assets WHERE id = ? AND user_id = ? AND status = 'stored'`）。行不在了、或者不是已存，取到的是 NULL，`items.user_id` 不收 NULL，整批都不写：条目、标签、计数、键的答案、引用。处理函数认这条报错（`NOT NULL constraint failed: items.user_id`），回 400「刚才没传上来，再存一次就好。」（原来是「没有这个附件。」，QA #155 换的字），和存入开始时附件就已经不在一样；`idempotent()` 把键放掉，同一把键可以再存。删除那一边（`deleteIfUnreferenced`）在自己那一批里看 `refs`，所以谁先提交谁算数：这一批要么看到行并占上引用，要么看不到行、什么都不写。
 - 为什么不照「超出配额」那样把条目存下、不带文件：那句现成的话说的是「超出存储配额」，这里不是这个原因，换一句话要先改 spec。并发时的结果现在和「先删、后存」一个接一个做完全一样（那本来就是 400）。（「超出配额」那条路后来也不存条目了，见下面 core#96。）
 - 为什么靠约束报错，而不是给每条语句加条件：这一批有五条语句，其中两条是别处造出来的（`countStatement`、键的 `answer`）。靠报错，整批一起不写，以后加进这一批的语句也跟着，不会漏掉哪一条。同一个函数里，重复的链接也是靠 `UNIQUE` 报错认出来的。
 - **笔记也照这个办法改了（core#65）**：`createNote`（`POST /v1/notes` 的 `asset_ids`）原来是同一个形状：先查附件都已存，再在一批里写笔记和引用；中间附件没了，笔记照样 201，`asset_ids` 里留着不存在的附件。现在带附件的笔记，`user_id` 在写入那一刻从附件行里取：`(SELECT user_id FROM assets WHERE user_id = ? AND status = 'stored' AND id IN (…) GROUP BY user_id HAVING COUNT(*) = ?)`，最后那个数是笔记点名的附件个数（已去重）。少一个、或有一个不是已存，取到的是 NULL，`notes.user_id` 不收 NULL，整批都不写：笔记、计数、别的附件的引用、条目出队、键的答案。`createNote` 认这条报错（`NOT NULL constraint failed: notes.user_id`），回原有的 400「有附件不存在或还没传完。」；键被放掉，同一把键可以再交。不带附件的笔记（助手交回的笔记都是）照旧直接绑定 `user_id`。以后新加「引用附件」的写入，照这两处的办法做。
@@ -279,6 +279,13 @@
 - `saved_image_skipped_quota`、`saved_file_skipped_quota` 两个键还留在契约的 `save_messages` 里（旧客户端按键取句子），core 不再回；`image_stored` 现在只会是 `true`。
 - 以前超额时存下的空条目没有动。
 验证方式：本机自动测试（`test/assets.test.ts`，Workers 和 Node 两套都跑；把 `items.ts` 换回 `85191ab` 的，这份测试有 9 条不过）。线上没有验过。
+
+**存入被拒时回的句子是给存东西的人看的；「文件太大」那句自家的客户端平时显示不到（QA #155）**
+`POST /v1/items` 回 400 时的 `error.message`，网页、扩展、iOS App 都当成「没存入：{reason}」里的原因显示。所以这些句子（`src/handlers/items.ts` 的 `REFUSED`、`NO_ROOM`，`src/errors.ts` 里 `too_large` 的缺省句）不以「没存入」开头，用存东西的人的话说怎么了、接下来怎么办。字是给定的（QA #155），要换先问定字的人，不在这里改。
+- 四句各在什么时候回：网址过不了 `new URL`（比如端口大于 65535）回 `address`，同一个地址再存还是它；附件行不在了回 `gone`（上传和存入之间被清走，或者客户端给了一个不存在的 `asset_id`），客户端再存一次会重新申请上传；附件行还是 `pending` 回 `pending`，传完之后同一把键再存就收下；申请上传时 `bytes` 超过上限回 413 `too_large`。
+- `too_large` 那句只改 core，用户看到的不变。网页对任何文件（`src/save.ts`，自己的 `inbox.too_large`）、扩展和 iOS App 对图片（`why_image_large`、`share.image_too_large`）都在问 core 之前先量过大小，说的是自己的句子；iPhone 快捷指令收到 `too_large` 也说自己写好的那句，不读 core 的。要看到 core 这句，只能直接调接口（`POST /v1/assets`，`bytes` 比上限大 1），或者用自己写的客户端。
+- 句子里的「3 MB」是把契约的 `x-limits.asset_max_bytes`（3,145,728 字节）按 1,048,576 字节一份折出来的数，写死在句子里。上限改了，`test/refusal-sentences.test.ts` 会不过，到时候连句子一起改。单位是定下来的：用户看得到的句子写「3 MB」，契约、代码和单子里照旧写 3 MiB，算法不变（QA #87，评论 7434855320）。网页和 iOS App 自己的句子原来写「3 MiB」，随各自下一次改字换成 MB。
+验证方式：本机自动测试（`test/refusal-sentences.test.ts` 5 条，Workers 和 Node 两套都跑；在 `13fa3de` 的 `src/` 上有 4 条不过）。「自家的客户端显示不到」是读各端 `main` 的代码得出的（web `035a59a`、extension `802c718`、ios `3539365`），没有在各端上跑；iOS App 存图片以外的文件时量不量大小，没有读。线上没有验过。
 
 ## 设计上要记住的
 
