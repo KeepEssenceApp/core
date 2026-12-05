@@ -83,6 +83,25 @@ describe("statements", () => {
     expect(await DB.prepare("SELECT count(*) n FROM p WHERE a = 'e3'").first()).toEqual({ n: 0 });
   });
 
+  it("counts the commits that changed the database: one for a batch, one for a write on its own, none for a read or a write that changes no row", async () => {
+    const start = DB.commits();
+    await DB.prepare("SELECT * FROM p").all();
+    await DB.prepare("UPDATE p SET a = 'x' WHERE id = 99").run();
+    await DB.batch([DB.prepare("SELECT 1"), DB.prepare("DELETE FROM p WHERE id = 99")]);
+    expect(DB.commits() - start).toBe(0);
+    await DB.prepare("INSERT INTO p (id, a) VALUES (101, 'c-one')").run();
+    expect(DB.commits() - start).toBe(1);
+    await DB.batch([DB.prepare("INSERT INTO p (id, a) VALUES (102, 'c-two')"), DB.prepare("INSERT INTO p (id, a) VALUES (103, 'c-three')"), DB.prepare("UPDATE p SET c = 1 WHERE id > 100")]);
+    expect(DB.commits() - start).toBe(2);
+    // A write that gives rows back (RETURNING) counts as a write.
+    await DB.prepare("UPDATE p SET c = 2 WHERE id = 101 RETURNING id").all();
+    expect(DB.commits() - start).toBe(3);
+    // A batch that fails is rolled back: nothing was committed.
+    await DB.batch([DB.prepare("INSERT INTO p (id, a) VALUES (104, 'c-four')"), DB.prepare("INSERT INTO p (id, a) VALUES (105, 'c-one')")]).catch(() => {});
+    expect(DB.commits() - start).toBe(3);
+    expect(await DB.prepare("SELECT count(*) AS n FROM p WHERE id > 100").first("n")).toBe(3);
+  });
+
   it("foreign keys are enforced", async () => {
     expect(await DB.prepare("PRAGMA foreign_keys").first()).toEqual({ foreign_keys: 1 });
   });

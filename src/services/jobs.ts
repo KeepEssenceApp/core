@@ -7,7 +7,7 @@
 // - A lease can run out without its holder knowing (the driver is synchronous: a statement can wait five seconds for
 //   the write lock, and no timer runs meanwhile). So every write of a holder names `locked_by` and `lease_seq`, the
 //   fence. A holder whose lease was taken over changes no row, and says so in one line of the log.
-import { MINUTE, now } from "../clock";
+import { DAY, MINUTE, now } from "../clock";
 import type { Env } from "../env";
 
 export type Lane = "ingest" | "reader" | "model" | "deliver" | "maint";
@@ -23,7 +23,7 @@ export interface JobKind {
   lane: Lane;
   /** The row is given up when its failures reach this. 0: never given up, only put off. */
   maxAttempts: number;
-  /** The wait after the first, second, ... failure, in ms. The last one repeats. */
+  /** The wait after the first, second, ... failure, in ms. The last one repeats. Each more than 0: the worker refuses a kind with a wait of 0, and no wait comes out under 1 ms. */
   backoff: number[];
   /** Each wait is moved up or down by at most this share of itself (0.2: 20%). Default 0. */
   jitter?: number;
@@ -86,11 +86,22 @@ function kindOf(kinds: JobKinds, kind: string): JobKind {
   return def;
 }
 
-/** How long to wait after the `failures`-th failure (1 for the first). */
+/**
+ * The longest wait after a failure, in ms. A wait written as 1e300 or Infinity would pass for a number more than 0
+ * and leave the row never to be run again without it being given up: the worker refuses such a table when it is
+ * made, and `backoffMs` gives no more than this whoever calls it.
+ */
+export const WAIT_MAX = 7 * DAY;
+
+/** How long to wait after the `failures`-th failure (1 for the first), in ms: a whole number, 1 at the least, `WAIT_MAX` at the most. */
 export function backoffMs(def: Pick<JobKind, "backoff" | "jitter">, failures: number, random: () => number = Math.random): number {
   const base = def.backoff[Math.min(Math.max(failures, 1), def.backoff.length) - 1] ?? MINUTE;
   const jitter = def.jitter ?? 0;
-  return Math.round(base * (1 + jitter * (2 * random() - 1)));
+  const ms = Math.round(base * (1 + jitter * (2 * random() - 1)));
+  // Never 0, whoever calls: a small wait with jitter rounds down to 0 (1 ms with 0.99 does, one time in four),
+  // and a row put off by 0 is taken again in the same round of taking. Not a number counts as too small.
+  if (!(ms >= 1)) return 1;
+  return ms > WAIT_MAX ? WAIT_MAX : ms;
 }
 
 // ---------------------------------------------------------------------------------------------- queueing
@@ -188,6 +199,21 @@ async function takeOverStatements(env: Env, kinds: JobKinds, t: number): Promise
 }
 
 /**
+ * The rows `takeJobs` would take: one text for the taking and for the look before it, so that the two never differ.
+ * ?1 holder, ?2 the lease's end, ?3 lane, ?4 now, ?5 limit, ?6 the known kinds, ?7 the limit per account.
+ */
+const DUE = `SELECT id FROM (
+           SELECT j.id, j.user_id, j.priority, j.run_after,
+                  row_number() OVER (PARTITION BY j.user_id ORDER BY j.priority, j.run_after, j.id) AS place
+             FROM jobs j
+            WHERE j.lane = ?3 AND j.dead_at IS NULL AND j.run_after <= ?4 AND j.locked_until IS NULL
+              AND j.kind IN (SELECT value FROM json_each(?6))
+              AND (j.user_id = '' OR NOT EXISTS (SELECT 1 FROM users u WHERE u.id = j.user_id AND u.suspended_at IS NOT NULL))) c
+          WHERE user_id = '' OR (place <= ?7 AND place + (SELECT count(*) FROM jobs o
+                    WHERE o.user_id = c.user_id AND o.lane = ?3 AND o.locked_until IS NOT NULL AND o.dead_at IS NULL) <= ?7)
+          ORDER BY priority, run_after, id LIMIT ?5`;
+
+/**
  * Takes work in one lane: one batch, so one commit however many rows. First the leases that ran out are put back
  * (see above), then the rows that are due and free are taken, the lower priority number first, then the older.
  * - An account has at most `perUser` rows held in the lane: the ones already held plus its place among the ones due.
@@ -206,17 +232,7 @@ export async function takeJobs(env: Env, take: Take, kinds: JobKinds = JOB_KINDS
   statements.push(
     env.DB.prepare(
       `UPDATE jobs SET locked_by = ?1, locked_until = ?2, lease_seq = lease_seq + 1
-       WHERE id IN (
-         SELECT id FROM (
-           SELECT j.id, j.user_id, j.priority, j.run_after,
-                  row_number() OVER (PARTITION BY j.user_id ORDER BY j.priority, j.run_after, j.id) AS place
-             FROM jobs j
-            WHERE j.lane = ?3 AND j.dead_at IS NULL AND j.run_after <= ?4 AND j.locked_until IS NULL
-              AND j.kind IN (SELECT value FROM json_each(?6))
-              AND (j.user_id = '' OR NOT EXISTS (SELECT 1 FROM users u WHERE u.id = j.user_id AND u.suspended_at IS NOT NULL))) c
-          WHERE user_id = '' OR (place <= ?7 AND place + (SELECT count(*) FROM jobs o
-                    WHERE o.user_id = c.user_id AND o.lane = ?3 AND o.locked_until IS NOT NULL AND o.dead_at IS NULL) <= ?7)
-          ORDER BY priority, run_after, id LIMIT ?5)
+       WHERE id IN (${DUE})
        RETURNING id, kind, user_id, ref, attempts, lease_seq, payload, priority, run_after`,
     ).bind(take.holder, t + take.leaseMs, take.lane, t, take.limit, JSON.stringify(known), take.perUser),
   );
@@ -225,6 +241,41 @@ export async function takeJobs(env: Env, take: Take, kinds: JobKinds = JOB_KINDS
   return results[results.length - 1]!.results
     .sort((a, b) => a.priority - b.priority || a.run_after - b.run_after || a.id - b.id)
     .map((r) => ({ id: r.id, kind: r.kind, user_id: r.user_id, ref: r.ref, attempts: r.attempts, lease_seq: r.lease_seq, payload: r.payload, holder: take.holder }));
+}
+
+// The looks before taking. They only read: a worker that looks every second and finds nothing writes nothing, and a
+// commit is a sync to the disk.
+
+/** Is there a row `takeJobs` would take in this lane now? The same conditions, read only. */
+export async function jobsDue(env: Env, take: Pick<Take, "lane" | "perUser">, kinds: JobKinds = JOB_KINDS): Promise<boolean> {
+  const known = Object.keys(kinds);
+  if (known.length === 0) return false;
+  const row = await env.DB.prepare(`SELECT ?1 AS holder, ?2 AS until, id FROM (${DUE})`).bind("", 0, take.lane, now(), 1, JSON.stringify(known), take.perUser).first();
+  return row !== null;
+}
+
+/** Is there a lease that ran out, in any lane? Read only. */
+export async function leasesRanOut(env: Env, kinds: JobKinds = JOB_KINDS): Promise<boolean> {
+  const known = Object.keys(kinds);
+  if (known.length === 0) return false;
+  const row = await env.DB.prepare(
+    `SELECT id FROM jobs INDEXED BY jobs_leased
+     WHERE locked_until IS NOT NULL AND locked_until <= ? AND dead_at IS NULL AND kind IN (SELECT value FROM json_each(?)) LIMIT 1`,
+  )
+    .bind(now(), JSON.stringify(known))
+    .first();
+  return row !== null;
+}
+
+/**
+ * Puts back the leases that ran out and takes nothing: what `takeJobs` does first, for a worker that has no room to
+ * take anything now. One batch. Answers how many rows it put back.
+ */
+export async function takeOverJobs(env: Env, kinds: JobKinds = JOB_KINDS): Promise<number> {
+  const statements = await takeOverStatements(env, kinds, now());
+  if (statements.length === 0) return 0;
+  const results = await env.DB.batch(statements);
+  return results.filter((r) => (r.meta.changes ?? 0) > 0).length;
 }
 
 // ---------------------------------------------------------------------------------------------- the holder's writes

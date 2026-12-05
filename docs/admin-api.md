@@ -218,15 +218,23 @@ runtime setting stored, every number is what the environment and the code give.
   variable that is set to something that is not a number is not used, so the source is then
   `default`. `without_runtime` is what the number would be with the runtime setting taken away.
   Read from the database on every call.
-- `PUT /admin/assistants/settings` with any of the five names → 200 with the same body as the GET.
+- `PUT /admin/assistants/settings` with any of the names the GET lists → 200 with the same body as the GET.
   A whole number inside the range sets the runtime setting; `null` takes it away; a name left out
-  is kept. A value outside its range, not a whole number, or a name that is not one of the five →
+  is kept. A value outside its range, not a whole number, or a name the GET does not list →
   400, and nothing of that request is stored. Recorded as `assistants.settings` (target
   `assistants`) with what changed, for example `analysis_batch 3 -> 4; triage_batch 6 -> unset`; a
   request that changes nothing is not recorded. Two saves at the same moment are both kept: a save
   only goes through on the row it read, and when another save came in between it reads the row
   again and applies itself to that, once. If that happens twice → 409 `conflict`, nothing of the
   request is stored or recorded; send it again.
+
+The names: `triage_batch`, `analysis_batch`, `analysis_budget_ms`, `analysis_per_user_per_day`,
+`digest_per_user_per_day` (each has an environment variable of the same name in capitals), and the
+numbers of the lanes of the jobs table, which have no environment variable (their `source` is
+`runtime` or `default`): `jobs_ingest_limit` (16) and `jobs_ingest_per_user` (4), `jobs_reader_limit`
+(2, at most 6) and `jobs_reader_per_user` (1), `jobs_deliver_limit` (8). A `…_limit` is how many jobs
+of the lane one process runs at a time; a `…_per_user` is how many jobs of one account are held at a
+time in the lane. They only matter when the worker runs (`JOBS=1`), and no kind of job exists yet.
 
 Which model each kind of job asks for, and how hard it thinks, are four more names of the same two
 routes, read in the same order (runtime setting, environment, default in the code):

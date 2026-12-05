@@ -3,7 +3,8 @@
 // One row of `core_state` (key `assistants.settings`) holds the ones that were set: `{ "analysis_batch": 3 }`.
 // A number is read in this order: the runtime setting, then the environment variable, then the default in the code.
 // With nothing stored every number is what the environment and the code gave before this file existed, to the digit
-// (the environment is still read with `num`, which takes any finite number).
+// (the environment is still read with `num`, which takes any finite number). The numbers that came after it (the
+// lanes of the jobs table) have no environment variable: the runtime setting, then the default in the code.
 //
 // Each process keeps what it read for 30 seconds of the application's clock, per database. The process that handles
 // a save sees it at once; another process on the same database sees it within 30 seconds.
@@ -18,8 +19,11 @@ import { now, SECOND } from "../clock";
 import { num, type Env } from "../env";
 
 export interface SettingDef {
-  /** The environment variable that gives the number when no runtime setting does. */
-  env: keyof Env & string;
+  /**
+   * The environment variable that gives the number when no runtime setting does. A number that never had one has
+   * none: it is the runtime setting, or the default in the code.
+   */
+  env?: keyof Env & string;
   /** The default in the code, when neither is set. */
   fallback: number;
   /** A runtime setting is a whole number from `min` to `max`. The environment is not held to this range. */
@@ -39,6 +43,15 @@ export const SETTINGS = {
   analysis_per_user_per_day: { env: "ANALYSIS_PER_USER_PER_DAY", fallback: 200, min: 0, max: 10_000 },
   // Daily digests per account per local day. 0 stops the built-in digest.
   digest_per_user_per_day: { env: "DIGEST_PER_USER_PER_DAY", fallback: 1, min: 0, max: 10 },
+  // The lanes of the jobs table (services/job-runner.ts): jobs of a lane run at a time by one process, and jobs of
+  // one account held at a time in the lane. `ingest`: pages read directly, the default triage.
+  jobs_ingest_limit: { fallback: 16, min: 1, max: 64 },
+  jobs_ingest_per_user: { fallback: 4, min: 1, max: 16 },
+  // `reader`: what goes through the reader service. Never more than 6 at a time.
+  jobs_reader_limit: { fallback: 2, min: 1, max: 6 },
+  jobs_reader_per_user: { fallback: 1, min: 1, max: 6 },
+  // `deliver`: forwarding feedback. Its jobs belong to no account.
+  jobs_deliver_limit: { fallback: 8, min: 1, max: 32 },
 } satisfies Record<string, SettingDef>;
 
 export type SettingName = keyof typeof SETTINGS;
@@ -140,7 +153,7 @@ async function storedSettings(env: Env): Promise<StoredSettings> {
 /** What the environment and the code give for `name`, without the runtime setting. */
 export function settingWithoutRuntime(env: Env, name: SettingName): number {
   const def: SettingDef = SETTINGS[name];
-  return num(env[def.env] as string | undefined, def.fallback);
+  return def.env ? num(env[def.env] as string | undefined, def.fallback) : def.fallback;
 }
 
 /**
@@ -149,7 +162,7 @@ export function settingWithoutRuntime(env: Env, name: SettingName): number {
  */
 export function settingSourceWithoutRuntime(env: Env, name: SettingName): "env" | "default" {
   const def: SettingDef = SETTINGS[name];
-  const value = env[def.env] as string | undefined;
+  const value = def.env ? (env[def.env] as string | undefined) : undefined;
   return value !== undefined && value.trim() !== "" && Number.isFinite(Number(value)) ? "env" : "default";
 }
 

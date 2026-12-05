@@ -35,6 +35,8 @@ export interface Env {
   DELETE_COPIES_ON_USER_DELETE?: string;
   ARCHIVE_RETENTION_DAYS?: string;
   PAGE_FETCH_TIMEOUT_MS?: string;
+  /** "1": background work is driven by the jobs table (src/services/job-runner.ts). Anything else, or not set: off. */
+  JOBS?: string;
   /** Optional: what GET /admin/overview reports as the version (defaults to the package version). */
   CORE_VERSION?: string;
   /**
