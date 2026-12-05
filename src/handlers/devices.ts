@@ -90,7 +90,15 @@ export const pollDeviceCode: Handler = async (cx) => {
   return ok({ status: "approved", grant: { credential, device: deviceView(updated, updated.id, false), user: userView(user) } });
 };
 
+/** How often one account may read, approve and deny codes, the three counted together (core#111). */
+const APPROVER_CALLS_PER_10_MIN = 30;
+
+/**
+ * The code a manage device reads, approves or denies. Counted first, whatever the code turns out to be: a code is
+ * short, and a longer-lived one gives more time to try them.
+ */
 async function pendingCode(cx: Parameters<Handler>[0], missing: "not_found" | "gone"): Promise<CodeRow> {
+  await rateLimit(cx.env, `device-code-approver:${cx.user!.id}`, APPROVER_CALLS_PER_10_MIN, 10 * MINUTE);
   const row = await loadCode(cx);
   if (!row) throw err(missing);
   if (row.status !== "pending" || row.expires_at <= now()) throw err("gone");

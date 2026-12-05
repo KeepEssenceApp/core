@@ -56,6 +56,55 @@ describe("K2 short codes", () => {
     expect((await call(env, "GET", `/v1/device-codes/${created.json.code}`, { token: created.json.poll_secret })).status).toBe(410);
   });
 
+  it("core#111: reading, approving and denying codes are counted together, 30 per account in 10 minutes; the 31st is rate_limited", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const bob = await signIn(env, "bob@example.com");
+    const waiting = (await ask(env)).json;
+    const toDeny = (await ask(env)).json;
+    // One approval (Ann's second manage device), 27 looks (one of them at a code that does not exist), one refused
+    // approval, one denial: 30.
+    const second = await connectDevice(env, ann, "manage");
+    for (let i = 0; i < 26; i++) {
+      expect((await call(env, "GET", `/v1/device-codes/${waiting.code}/request`, { token: ann.token })).status).toBe(200);
+    }
+    expect((await call(env, "GET", "/v1/device-codes/AAA-AAA/request", { token: ann.token })).status).toBe(404);
+    expect((await call(env, "POST", `/v1/device-codes/${waiting.code}/approve`, { token: ann.token, body: { tier: "manage" } })).status).toBe(400);
+    expect((await call(env, "POST", `/v1/device-codes/${toDeny.code}/deny`, { token: ann.token })).status).toBe(204);
+
+    const seen = await call(env, "GET", `/v1/device-codes/${waiting.code}/request`, { token: ann.token });
+    expect(`${seen.status} ${seen.json.error.code}`).toBe("429 rate_limited");
+    expect(Number(seen.headers.get("retry-after"))).toBeGreaterThan(0);
+    const approve = await call(env, "POST", `/v1/device-codes/${waiting.code}/approve`, { token: ann.token, body: {} });
+    const deny = await call(env, "POST", `/v1/device-codes/${waiting.code}/deny`, { token: ann.token });
+    expect(`${approve.status} ${approve.json.error.code} ${deny.status} ${deny.json.error.code}`).toBe("429 rate_limited 429 rate_limited");
+    // Nothing happened to the code, and no device was made.
+    expect((await call(env, "GET", `/v1/device-codes/${waiting.code}`, { token: waiting.poll_secret })).json).toEqual({ status: "pending" });
+    expect((await db(env, "SELECT COUNT(*) AS n FROM devices"))[0].n).toBe(3);
+
+    // The count is per account, whichever of its devices asks: another manage device of Ann's is refused too.
+    expect((await call(env, "GET", `/v1/device-codes/${waiting.code}/request`, { token: second.token })).status).toBe(429);
+    // Another account is not held back; the waiting client's own polling and new codes are not counted here.
+    expect((await call(env, "GET", `/v1/device-codes/${waiting.code}/request`, { token: bob.token })).status).toBe(200);
+    expect((await ask(env)).status).toBe(201);
+
+    // After the 10 minutes Ann can approve again.
+    advance(10 * MINUTE);
+    const fresh = (await ask(env)).json;
+    expect((await call(env, "POST", `/v1/device-codes/${fresh.code}/approve`, { token: ann.token, body: {} })).status).toBe(200);
+  });
+
+  it("core#111: a device without the manage tier is refused before it is counted", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const reader = await connectDevice(env, ann, "read");
+    const waiting = (await ask(env)).json;
+    for (let i = 0; i < 31; i++) {
+      expect((await call(env, "GET", `/v1/device-codes/${waiting.code}/request`, { token: reader.token })).status).toBe(403);
+    }
+    expect((await call(env, "GET", `/v1/device-codes/${waiting.code}/request`, { token: ann.token })).status).toBe(200);
+  });
+
   it("K2 short codes: a code can be approved only once", async () => {
     const env = makeEnv();
     const ann = await signIn(env);
