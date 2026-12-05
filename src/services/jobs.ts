@@ -188,30 +188,31 @@ async function takeOverStatements(env: Env, kinds: JobKinds, t: number): Promise
 }
 
 /**
- * Takes work in one lane: one batch, so one commit however many rows. First the leases that ran out are put back
- * (see above), then the rows that are due and free are taken, the lower priority number first, then the older.
- * - An account has at most `perUser` rows held in the lane: the ones already held plus its place among the ones due.
- * - The rows of a suspended account stay where they are.
- * - Rows with no account ('') are outside both: they share no limit and no account is looked up for them.
- * - Only kinds this version knows.
- * SQLite has one writer at a time, so two processes never get the same row.
- */
-/**
  * The rows `takeJobs` would take: one text for the taking and for the look before it, so that the two never differ.
  * ?1 holder, ?2 the lease's end, ?3 lane, ?4 now, ?5 limit, ?6 the known kinds, ?7 the limit per account.
  */
 const DUE = `SELECT id FROM (
            SELECT j.id, j.user_id, j.priority, j.run_after,
-                  row_number() OVER (PARTITION BY j.user_id ORDER BY j.priority, j.run_after, j.id) AS place,
-                  (SELECT count(*) FROM jobs o
-                    WHERE o.user_id = j.user_id AND o.lane = j.lane AND o.locked_until IS NOT NULL AND o.dead_at IS NULL) AS held
+                  row_number() OVER (PARTITION BY j.user_id ORDER BY j.priority, j.run_after, j.id) AS place
              FROM jobs j
             WHERE j.lane = ?3 AND j.dead_at IS NULL AND j.run_after <= ?4 AND j.locked_until IS NULL
               AND j.kind IN (SELECT value FROM json_each(?6))
-              AND (j.user_id = '' OR NOT EXISTS (SELECT 1 FROM users u WHERE u.id = j.user_id AND u.suspended_at IS NOT NULL)))
-          WHERE user_id = '' OR place + held <= ?7
+              AND (j.user_id = '' OR NOT EXISTS (SELECT 1 FROM users u WHERE u.id = j.user_id AND u.suspended_at IS NOT NULL))) c
+          WHERE user_id = '' OR (place <= ?7 AND place + (SELECT count(*) FROM jobs o
+                    WHERE o.user_id = c.user_id AND o.lane = ?3 AND o.locked_until IS NOT NULL AND o.dead_at IS NULL) <= ?7)
           ORDER BY priority, run_after, id LIMIT ?5`;
 
+/**
+ * Takes work in one lane: one batch, so one commit however many rows. First the leases that ran out are put back
+ * (see above), then the rows that are due and free are taken, the lower priority number first, then the older.
+ * - An account has at most `perUser` rows held in the lane: the ones already held plus its place among the ones due.
+ *   What it already holds is counted outside the numbering, for its first `perUser` places only: counted for
+ *   every row that waits, one take grew with the square of the rows waiting.
+ * - The rows of a suspended account stay where they are.
+ * - Rows with no account ('') are outside both: they share no limit and no account is looked up for them.
+ * - Only kinds this version knows.
+ * SQLite has one writer at a time, so two processes never get the same row.
+ */
 export async function takeJobs(env: Env, take: Take, kinds: JobKinds = JOB_KINDS): Promise<Lease[]> {
   const known = Object.keys(kinds);
   if (known.length === 0 || take.limit <= 0) return [];
