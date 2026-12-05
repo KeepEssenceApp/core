@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { WebApp } from "../src/node/web";
-import { type Answer, MISSING, judge, shown, underAssets } from "../scripts/web-compare-lib.mjs";
+import { type Answer, MISSING, judge, shown, sidesWithoutEtag, underAssets } from "../scripts/web-compare-lib.mjs";
 
 const dir = mkdtempSync(join(tmpdir(), "ke-test-web-compare-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -103,5 +103,13 @@ describe("web-compare: the rule for /assets/ goes no further", () => {
     expect(here.headers["content-type"]).toBe("application/octet-stream");
     expect(judge({ path: "/LICENSE", workers: { ...here, headers: rest }, here }).verdict).toBe("meant-type");
     expect(judge({ path: "/LICENSE", workers: { ...here, headers: rest, status: 404 }, here }).verdict).toBe("different");
+  });
+
+  it("a side that sends no ETag is named, so that the conditional requests are not asked with nothing", async () => {
+    const here = await node("/");
+    expect(sidesWithoutEtag(PAGE, here)).toEqual([]);
+    expect(sidesWithoutEtag(answer(404, {}), here)).toEqual(["workers"]);
+    expect(sidesWithoutEtag(PAGE, await node("/assets/gone.js"))).toEqual(["node"]);
+    expect(sidesWithoutEtag(answer(404, {}), answer(404, { etag: "" }))).toEqual(["workers", "node"]);
   });
 });

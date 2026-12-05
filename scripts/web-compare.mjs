@@ -23,7 +23,7 @@ import { tmpdir } from "node:os";
 import { join, relative, resolve, sep } from "node:path";
 import { serve } from "@hono/node-server";
 import { WebApp } from "../src/node/web.ts";
-import { judge, shown, underAssets } from "./web-compare-lib.mjs";
+import { judge, shown, sidesWithoutEtag, underAssets } from "./web-compare-lib.mjs";
 
 const dir = resolve(process.argv[2] ?? "");
 if (!process.argv[2]) {
@@ -115,7 +115,15 @@ try {
   }
   // Conditional requests, each side with its own ETag.
   for (const path of [first, "/", "/today"]) {
-    const tags = [(await ask(PORT_WORKERS, "GET", path)).headers.etag, (await ask(PORT_NODE, "GET", path)).headers.etag];
+    const firsts = [await ask(PORT_WORKERS, "GET", path), await ask(PORT_NODE, "GET", path)];
+    // A side that sends no ETag has nothing to be asked again with: said, counted as a difference, and on to the next.
+    const without = sidesWithoutEtag(firsts[0], firsts[1]);
+    if (without.length > 0) {
+      different++;
+      console.log(`DIFFERENT GET ${path}: no etag on ${without.join(", nor on ")}`);
+      continue;
+    }
+    const tags = [firsts[0].headers.etag, firsts[1].headers.etag];
     for (const form of [(t) => t, (t) => `W/${t}`, (t) => `${t}, "x"`, (t) => t.replace(/"/g, ""), () => "*", () => '"0"']) {
       const [a, b] = [await ask(PORT_WORKERS, "GET", path, { "if-none-match": form(tags[0]) }), await ask(PORT_NODE, "GET", path, { "if-none-match": form(tags[1]) })];
       await check(`GET ${path} if-none-match: ${form('"<its etag>"')}`, "GET", path, { "if-none-match": form(tags[0]) }, a, b);
