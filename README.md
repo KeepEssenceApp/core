@@ -167,7 +167,7 @@ ALLOW_HTTP=1 SIGNING_KEY=... ADMIN_SECRET=... npm run start:node   # http://127.
 | --- | --- |
 | `Cache-Control` | 所有文件（含带哈希名的 `/assets/…`）都是 `public, max-age=0, must-revalidate`；请求带 `Authorization` 或 `Range` 时不发这个头 |
 | `ETag` | `"32 位十六进制"` |
-| `Content-Type` | 按文件名查表（和 wrangler 上传时用的是同一个库 `mime`），`text/` 开头的补上 `; charset=utf-8`。现在这份构建里：`.html` 是 `text/html; charset=utf-8`，`.js` 是 `text/javascript; charset=utf-8`，`.css` 是 `text/css; charset=utf-8`，`.webmanifest` 是 `application/manifest+json`，`.svg` 是 `image/svg+xml`，`.png` 是 `image/png`，`.ico` 是 `image/vnd.microsoft.icon` |
+| `Content-Type` | 按文件名查表（和 wrangler 上传时用的是同一个库 `mime`），`text/` 开头的补上 `; charset=utf-8`。现在这份构建里：`.html` 是 `text/html; charset=utf-8`，`.js` 是 `text/javascript; charset=utf-8`，`.css` 是 `text/css; charset=utf-8`，`.webmanifest` 是 `application/manifest+json`，`.svg` 是 `image/svg+xml`，`.png` 是 `image/png`，`.ico` 是 `image/vnd.microsoft.icon`。表里查不到的文件名（`.shortcut`、`.mobileconfig`、`.plist`、没有扩展名的 `LICENSE`）是 `application/octet-stream`：这一条和平台不同，见下面 |
 
 和 Workers 上不一样的地方，都是有意的：
 
@@ -177,9 +177,9 @@ ALLOW_HTTP=1 SIGNING_KEY=... ADMIN_SECRET=... npm run start:node   # http://127.
 - **目录在启动时读一次，放在内存里。** 和 Worker 的一次部署一样，对外的是同一版网页的全部文件；之后改动磁盘上的文件不生效，要重启。启动时打一行日志：文件数、字节数、目录。
 - **目录里有 `_headers`、`_redirects`、`.assetsignore`、`_worker.js` 时拒绝启动。** 这些是平台静态文件服务的配置，这里没有实现；web 仓库哪天加了，要先在这里补上，不能悄悄地不生效。没有 `index.html` 也拒绝启动。
 - **不跟符号链接。** wrangler 上传时会跟；这里不跟，目录之外的文件任何时候都送不出去。构建产物里没有符号链接。
-- **表里查不到类型的文件名**（`LICENSE`、未知扩展名）：经 Node 的 HTTP 适配层发出去是 `text/plain; charset=UTF-8`；本机跑的平台服务不发 `Content-Type`，线上发什么没有查（不向线上发请求）。构建产物里没有这样的文件。
+- **表里查不到类型的文件名，这里发 `application/octet-stream`，平台什么类型都不发。** `mime` 这个库（4.1.2）不认识的名字，比如 `x.shortcut`（iPhone 的快捷指令）、`a.mobileconfig`、`a.plist`、没有扩展名的 `LICENSE`，`mime.getType()` 回的是 `null`。平台这一侧：wrangler 上传这样的文件时把类型写成 `application/null`，上传接口把它当作“不发 `Content-Type`”（Cloudflare 文档 [Static Assets › Direct upload](https://developers.cloudflare.com/workers/static-assets/direct-upload/)：“If you wish to avoid sending a `Content-Type` header in your deployment, `application/null` may be sent at upload time”；[Headers](https://developers.cloudflare.com/workers/static-assets/headers/)：“A `Content-Type` header is attached to the response if one is provided during the asset upload process”；workers-sdk 的 `deploy-helpers/src/deploy/helpers/assets.ts` 和 `asset-worker/src/utils/headers.ts`），所以线上回的是没有 `Content-Type` 的 200，浏览器看内容自己猜。本机用 `wrangler dev` 量到的也是没有这个头。线上没有发请求去量，这一句是按文档和源码说的。这里做不到“不发”：Node 的 HTTP 适配层（`@hono/node-server`）会给没有类型的内容补上 `text/plain; charset=UTF-8`，浏览器就把一个该下载的文件当成一页文字显示出来。所以明确发 `application/octet-stream`，浏览器按下载处理。这个库认识的扩展名比想的多（`a.xyz` 是 `chemical/x-xyz`），拿不准时用 `contentTypeOf()` 查。
 
-**怎么核对的。** `node scripts/web-compare.mjs <dist 目录>` 在本机用 `wrangler dev` 起一个和 web 仓库同样配置的 Worker，再起 Node 这一侧，对同一个目录把每个文件和一组覆盖上面规则的请求各问一遍，逐个比较状态码、`Location`、`Content-Type`、`Cache-Control`、ETag 的形状和内容。不联网。用 web 仓库 `b7b87bf` 的构建产物（17 个文件）问了 98 个请求，没有不同。`test-node/web.test.ts` 把同样的规则写成了测试。
+**怎么核对的。** `node scripts/web-compare.mjs <dist 目录>` 在本机用 `wrangler dev` 起一个和 web 仓库同样配置的 Worker，再起 Node 这一侧，对同一个目录把每个文件和一组覆盖上面规则的请求各问一遍，逐个比较状态码、`Location`、`Content-Type`、`Cache-Control`、ETag 的形状和内容。不联网。用 web 仓库 `b7b87bf` 的构建产物（17 个文件）问了 98 个请求，没有不同。上面那一条有意的不同，脚本单独数、单独打印（`AS MEANT`），不算进“不同”里：另拿一个放了 `ios/save.shortcut`、`ios/p.mobileconfig` 和 `LICENSE` 的 5 个文件的目录问了 74 个请求，0 个不同，17 个是这一条。`test-node/web.test.ts` 把同样的规则写成了测试。
 
 **网页怎么来、怎么更新。** `WEB_DIR` 里放的是 web 仓库（`KeepEssenceApp/web`）在指定提交上构建出的 `dist` 目录，现在固定在 `b7b87bf4`（v1.12.14）：
 
