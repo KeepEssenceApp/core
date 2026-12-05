@@ -792,7 +792,7 @@ describe("admin audit log", () => {
     const inTheClock = String(now()).slice(4, 10);
     expect(stored).toContain(inTheClock);
     for (const text of codeless) expect(text).not.toContain(inTheClock);
-    for (const text of codeless) expect(text).not.toContain("aud_");
+    for (const text of codeless) expect(text).not.toContain('"id":');
     expect(JSON.parse(served).entries.filter((e: any) => e.action === "login_code.mint")).toHaveLength(3);
     for (const text of codeless) for (const code of codes) expect(text).not.toContain(code);
     for (const text of [stored, served]) {
