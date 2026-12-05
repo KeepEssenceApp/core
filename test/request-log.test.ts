@@ -3,7 +3,7 @@
 // are counted, one line for a minute.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { advance, MINUTE } from "../src/clock";
-import { flushRequestCounts, logAnswer, noteCode, shownPath } from "../src/services/request-log";
+import { ANONYMOUS_LINES_A_MINUTE, flushRequestCounts, logAnswer, noteCode, shownPath } from "../src/services/request-log";
 import { ADMIN, call, connectDevice, db, makeEnv, saveText, signIn } from "./helpers";
 
 let lines: string[];
@@ -69,7 +69,7 @@ describe("the log of failed requests", () => {
       "PATCH /v1/items/{id} 404",
       "POST /v1/auth/email-codes 400",
       "GET /c/{secret}.svg 404",
-      "GET /v1/nothing/{} 404",
+      "GET /v1/{}/{} 404",
       "GET /admin/users/{id} 404",
     ]);
     // The upload, the download and the wrong credential were answered 401: in the minute's line.
@@ -78,7 +78,7 @@ describe("the log of failed requests", () => {
       expect(all).not.toContain(never);
     }
     // The paths are the routes'.
-    for (const route of ["PATCH /v1/items/{id} ", "GET /c/{secret}.svg ", "PUT /v1/uploads/{id} ", "GET /v1/downloads/{id} ", "GET /v1/nothing/{} 404", "GET /admin/users/{id} "]) {
+    for (const route of ["PATCH /v1/items/{id} ", "GET /c/{secret}.svg ", "PUT /v1/uploads/{id} ", "GET /v1/downloads/{id} ", "GET /v1/{}/{} 404", "GET /admin/users/{id} "]) {
       expect(all).toContain(route);
     }
   });
@@ -111,20 +111,21 @@ describe("the log of failed requests", () => {
     advance(3 * MINUTE);
     expect((await call(env, "GET", "/v1/nothing")).status).toBe(404);
     expect(refused()[1]).toBe("requests refused 2026-11-24T04:02Z 401 x 1 (GET /v1/items x 1)");
-    expect(failed()).toEqual(["request failed 2026-11-24T04:05:00.000Z GET /v1/nothing 404 code=not_found device=- client=-"]);
+    expect(failed()).toEqual(["request failed 2026-11-24T04:05:00.000Z GET /v1/{} 404 code=not_found device=- client=-"]);
   });
 
   it("a minute's line names ten requests for a status and sums the rest", async () => {
     const env = makeEnv();
     void env;
-    const paths = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"];
+    // Twelve addresses, each of words the routes have (any other word is written `{}`, and they would be one).
+    const paths = ["account", "devices", "digests", "export", "feedback", "items", "meta", "rules", "search", "settings", "status", "usage"];
     for (const [i, path] of paths.entries()) for (let n = 0; n <= i; n++) logAnswer(new Request(`https://core.test/v1/${path}`), 401);
     flushRequestCounts(true);
     const [line] = refused();
     const named = line!.slice(line!.indexOf("(") + 1, -1).split(", ");
     expect(named).toHaveLength(11);
-    expect(named[0]).toBe("GET /v1/l x 12");
-    expect(named.at(-1)).toBe("other x 3"); // /v1/a once and /v1/b twice
+    expect(named[0]).toBe("GET /v1/usage x 12");
+    expect(named.at(-1)).toBe("other x 3"); // /v1/account once and /v1/devices twice
     const total = Number(/401 x (\d+)/.exec(line!)![1]);
     expect(named.reduce((sum, part) => sum + Number(part.split(" x ")[1]), 0)).toBe(total);
   });
@@ -161,7 +162,7 @@ describe("the log of failed requests", () => {
       "POST /v1/items 400 code=bad_request",
       "DELETE /v1/status 405 code=bad_request",
       "POST /v1/items 400 code=bad_request",
-      "GET /v1/nothing 404 code=not_found",
+      "GET /v1/{} 404 code=not_found",
       "POST /oauth/token 400 code=-",
     ]);
     expect(failed().join("\n")).not.toContain("MADE_UP_FIELD");
@@ -177,14 +178,75 @@ describe("the log of failed requests", () => {
     expect(lines).toHaveLength(2);
   });
 
-  it("a path no route took is written without what may be an id or a secret", () => {
+  it("a path no route took is written with the fixed words of the routes' paths and nothing else", () => {
     expect(shownPath("/v1/items")).toBe("/v1/items");
-    expect(shownPath("/.well-known/oauth-nothing")).toBe("/.well-known/oauth-nothing");
+    expect(shownPath("/.well-known/oauth-authorization-server")).toBe("/.well-known/oauth-authorization-server");
+    expect(shownPath("/.well-known/oauth-nothing")).toBe("/.well-known/{}");
     expect(shownPath("/assets/index-Ab12Cd.js")).toBe("/assets/{}");
     expect(shownPath("/v1/items/itm_01HXABC/pin")).toBe("/v1/items/{}/pin");
-    expect(shownPath("/v1/x/ke_live_abcdefghijklmnop")).toBe("/v1/x/{}");
+    expect(shownPath("/v1/x/ke_live_abcdefghijklmnop")).toBe("/v1/{}/{}");
+    expect(shownPath("/admin/users/someone/suspend")).toBe("/admin/users/{}/suspend");
+    // A word of small letters is not written because it looks like a word: a pairing code typed small is one.
+    expect(shownPath("/v1/device-codes/abc-def/approvee")).toBe("/v1/device-codes/{}/{}");
+    expect(shownPath("/mcp/word")).toBe("/mcp/{}");
     expect(shownPath("/a b/%41/ü/UPPER")).toBe("/{}/{}/{}/{}");
     expect(shownPath("/")).toBe("/");
     expect(shownPath(`/${"word/".repeat(60)}`).length).toBeLessThanOrEqual(121);
+  });
+
+  it("what stands where a route has a parameter is not written when the method is wrong or the path is nobody's, small letters or not", async () => {
+    const env = makeEnv();
+    const asked: [string, string, number][] = [
+      ["DELETE", "/v1/device-codes/abc-def", 405],
+      ["GET", "/v1/device-codes/abc-def/approve", 405],
+      ["GET", "/v1/device-codes/abc-def/approvee", 404],
+      ["POST", "/c/calsecretmarkerlower.svg", 405],
+      ["GET", "/mcp/mcpmarkerlower", 404],
+    ];
+    for (const [method, path, status] of asked) expect((await call(env, method, path)).status, `${method} ${path}`).toBe(status);
+    flushRequestCounts(true);
+    expect(failed().map((l) => l.split(" ").slice(3, 7).join(" "))).toEqual([
+      "DELETE /v1/device-codes/{code} 405 code=bad_request",
+      "GET /v1/device-codes/{code}/approve 405 code=bad_request",
+      "GET /v1/device-codes/{}/{} 404 code=not_found",
+      "POST /c/{secret}.svg 405 code=bad_request",
+      "GET /mcp/{} 404 code=not_found",
+    ]);
+    const all = lines.join("\n");
+    for (const never of ["abc-def", "abc", "approvee", "calsecretmarkerlower", "mcpmarkerlower"]) expect(all).not.toContain(never);
+  });
+
+  it("a 4xx to a request without a device: the first twenty of a minute one by one, the rest counted in the minute's line", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    lines.length = 0;
+    expect(ANONYMOUS_LINES_A_MINUTE).toBe(20);
+    // Nobody's address, a wrong method, a body that is not what the route asks for: all without a credential.
+    for (let i = 0; i < 30; i++) expect((await call(env, "GET", `/nobody-${i}`)).status).toBe(404);
+    for (let i = 0; i < 4; i++) expect((await call(env, "DELETE", "/v1/meta")).status).toBe(405);
+    expect((await call(env, "POST", "/v1/auth/email-codes", { body: { email: "not an address" } })).status).toBe(400);
+    expect(failed()).toHaveLength(20);
+    expect(refused()).toEqual([]);
+    // A device's 4xx is written whatever the minute has had, and so is a 500.
+    for (let i = 0; i < 25; i++) expect((await call(env, "GET", `/v1/items/itm_NOSUCH${i}`, { token: ann.token })).status).toBe(404);
+    logAnswer(new Request("https://core.test/v1/meta"), 500);
+    expect(failed()).toHaveLength(20 + 25 + 1);
+
+    // The next minute starts its own twenty, and writes the line of the one before.
+    advance(MINUTE);
+    expect((await call(env, "GET", "/nobody")).status).toBe(404);
+    expect(refused()).toEqual(["requests refused 2026-11-24T04:00Z 400 x 1 (POST /v1/auth/email-codes x 1); 404 x 10 (GET /{} x 10); 405 x 4 (DELETE /v1/meta x 4)"]);
+    expect(failed()).toHaveLength(20 + 25 + 1 + 1);
+    expect(failed().at(-1)).toBe("request failed 2026-11-24T04:01:00.000Z GET /{} 404 code=not_found device=- client=-");
+  });
+
+  it("a code that is not a string is not written, whatever it turns into", () => {
+    const request = new Request("https://core.test/v1/items");
+    noteCode(request, ["not_found"] as never);
+    logAnswer(request, 400);
+    let asked = 0;
+    noteCode(request, { toString: () => (asked++ === 0 ? "not_found" : "forged\nrequest failed forged") } as never);
+    logAnswer(request, 400);
+    expect(lines).toEqual([expect.stringMatching(/ GET \/v1\/items 400 code=- device=- client=-$/), expect.stringMatching(/ GET \/v1\/items 400 code=- device=- client=-$/)]);
   });
 });

@@ -59,3 +59,10 @@ export function judge({ path, workers, here, page }) {
   }
   return { verdict: "different" };
 }
+
+// The sides whose answer has no ETag to ask again with (an answer that is not the file: a 404, say). The script
+// names them and counts a difference, instead of sending a header with nothing in it.
+export function sidesWithoutEtag(workers, here) {
+  const has = (r) => typeof r.headers.etag === "string" && r.headers.etag !== "";
+  return [...(has(workers) ? [] : ["workers"]), ...(has(here) ? [] : ["node"])];
+}

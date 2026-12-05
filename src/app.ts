@@ -18,7 +18,7 @@ import { ADMIN_ROUTES, runAdmin } from "./handlers/admin";
 import { getMeta, requestLoginCode, signIn } from "./handlers/signin";
 import { handleMcp } from "./mcp";
 import { authAssistant, authDevice, bearerOf, tierAllows } from "./services/accounts";
-import { noteCode, noteDevice, noteRoute } from "./services/request-log";
+import { noteCode, noteDevice, noteRoute, noteRoutePaths } from "./services/request-log";
 import type { Cx, Handler, Result } from "./types";
 import { assertValid, coerce } from "./validate";
 
@@ -113,6 +113,9 @@ export const EXTRA_ROUTES: { method: string; path: string; why: string }[] = [
 export function honoPath(path: string): string {
   return path.replace(/\{(\w+)\}\.svg/g, ":$1{[^/]+\\.svg}").replace(/\{(\w+)\}/g, ":$1");
 }
+
+// The log writes the fixed words of these paths too, for a request no route took (services/request-log.ts).
+noteRoutePaths(EXTRA_ROUTES.map((route) => route.path));
 
 function respond(result: Result | Response): Response {
   if (result instanceof Response) return result;
@@ -247,13 +250,16 @@ export function buildApp(): Hono<{ Bindings: Env }> {
     });
   }
 
-  const known = CONTRACT.operations.map((op) => ({ method: op.method, match: new RegExp("^" + op.path.replace(/\{\w+\}/g, "[^/]+").replace(/\./g, "\\.") + "$") }));
+  const known = CONTRACT.operations.map((op) => ({ method: op.method, path: op.path, match: new RegExp("^" + op.path.replace(/\{\w+\}/g, "[^/]+").replace(/\./g, "\\.") + "$") }));
   app.notFound((c) => {
     const lang = pickLang(c.req.header("accept-language"));
     const path = new URL(c.req.url).pathname;
-    const allowed = known.filter((k) => k.match.test(path)).map((k) => k.method);
+    const routes = known.filter((k) => k.match.test(path));
+    const allowed = routes.map((k) => k.method);
     if (allowed.length > 0) {
-      // The path exists, the method does not (for example GET on the assistant endpoint).
+      // The path exists, the method does not (for example GET on the assistant endpoint). The log has the route's
+      // own path, with its parameters by name: what stands in their place is not written.
+      noteRoute(c.req.raw, routes[0]!.path);
       noteCode(c.req.raw, "bad_request");
       return Response.json(err("bad_request", "这个地址不支持这种请求方法。", "This address does not support this method.").body(lang), {
         status: 405,
