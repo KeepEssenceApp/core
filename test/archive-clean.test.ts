@@ -1,7 +1,7 @@
 // core#72: the hourly clean-up of archived copies (cleanArchive in src/cron.ts). It removes for good, so every
 // rule it follows is pinned here: what goes with an item, what a shared file keeps, the oldest first, twenty a
-// run, one failure not stopping the rest, suspended accounts passed by, and a setting that is not understood
-// turning nothing on.
+// run, one failure not stopping the rest, suspended accounts passed by (also one suspended while a run is under
+// way), and a setting that is not understood turning nothing on.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { advance, DAY, HOUR, now } from "../src/clock";
 import { ARCHIVE_CLEAN_PER_RUN, archiveRetention, cleanArchive, runHourly } from "../src/cron";
@@ -273,7 +273,7 @@ describe("archive clean-up (core#72)", () => {
     expect(said.log).toEqual([line(3, 1, 1), line(1, 0, 0)]);
   });
 
-  it("a file that cannot be looked at after its item went: the run goes on, says so, and the file is taken by the clean-up of unreferenced files", async () => {
+  it("the file store refuses to delete the object after its item went: the run goes on, the line has the error's code and not its message, and the object is left with no row to find it by", async () => {
     const env = makeEnv(KEPT);
     const ann = await signIn(env);
     const bytes = PNG([6, 6, 6]);
@@ -285,13 +285,57 @@ describe("archive clean-up (core#72)", () => {
     await remove(env, ann.token, second);
     advance(7 * DAY);
     const said = listen();
-    const failing = { ...env, FILES: { ...env.FILES, get: env.FILES.get.bind(env.FILES), put: env.FILES.put.bind(env.FILES), delete: async () => Promise.reject(new Error("disk says no")) } as unknown as Env["FILES"] };
+    // What the Node file store throws: a code, and a message with the path, which has the account's id in it.
+    const refused = Object.assign(new Error(`EACCES: permission denied, unlink '/data/files/u/${ann.userId}/${await sha(bytes)}'`), { code: "EACCES" });
+    const failing = { ...env, FILES: { ...env.FILES, get: env.FILES.get.bind(env.FILES), put: env.FILES.put.bind(env.FILES), delete: async () => Promise.reject(refused) } as unknown as Env["FILES"] };
     await cleanArchive(failing);
     expect(await items(env)).toEqual([]);
-    expect(said.error).toEqual([`cron archive: item ${first} removed, its file not looked at: disk says no`]);
+    expect(said.error).toEqual([`cron archive: item ${first} removed, delete of its stored object failed (EACCES): the object is left, no row names it`]);
+    expect(said.error.join("\n")).not.toMatch(new RegExp(`${ann.userId}|permission denied|/data/files`));
     expect(said.log).toEqual([line(2, 0, 0)]);
     // The row went with its bytes before the object was asked for; the object is what is left.
     expect(await file(env, assetId)).toEqual([]);
+    expect(await counted(env, ann.userId)).toBe(0);
+    expect(await object(env, ann, bytes)).not.toBeNull();
+    // The clean-up of unreferenced files goes by the rows: it does not take the object, however long it is left.
+    vi.restoreAllMocks();
+    advance(3 * DAY);
+    await runHourly(env);
+    expect(await object(env, ann, bytes)).not.toBeNull();
+  });
+
+  it("the file's row cannot be removed after its item went: the run goes on, the line has the error's code only, and the row is taken by the clean-up of unreferenced files", async () => {
+    const env = makeEnv(KEPT);
+    const ann = await signIn(env);
+    const bytes = PNG([6, 1, 6]);
+    const assetId = await upload(env, ann.token, bytes);
+    const itemId = await saveWith(env, ann.token, assetId);
+    await remove(env, ann.token, itemId);
+    advance(7 * DAY);
+    const said = listen();
+    let batches = 0;
+    const failing = {
+      ...env,
+      DB: {
+        prepare: (sql: string) => env.DB.prepare(sql),
+        batch: async (statements: any[]) => {
+          // The first batch removes the item, the second is the file's row and bytes.
+          if (++batches === 2) throw Object.assign(new Error(`D1_ERROR: database is locked: ${ann.userId}`), { code: "D1_ERROR" });
+          return env.DB.batch(statements);
+        },
+      } as unknown as D1Database,
+    };
+    await cleanArchive(failing);
+    expect(await items(env)).toEqual([]);
+    expect(said.error).toEqual([`cron archive: item ${itemId} removed, removing its file's row failed (D1_ERROR): left for the clean-up of unreferenced files`]);
+    expect(said.log).toEqual([line(1, 0, 0)]);
+    expect(await file(env, assetId)).toEqual([{ refs: 0, status: "stored" }]);
+    expect(await counted(env, ann.userId)).toBe(bytes.byteLength);
+    vi.restoreAllMocks();
+    advance(2 * DAY);
+    await runHourly(env);
+    expect(await file(env, assetId)).toEqual([]);
+    expect(await object(env, ann, bytes)).toBeNull();
     expect(await counted(env, ann.userId)).toBe(0);
   });
 
@@ -328,6 +372,140 @@ describe("archive clean-up (core#72)", () => {
     expect(await items(env)).toEqual([]);
     expect(await file(env, assetId)).toEqual([]);
     expect(await counted(env, ann.userId)).toBe(0);
+  });
+
+  // The run picks its copies in one statement and removes each in a batch of its own: an account suspended between
+  // the two was picked while it was active. The batch asks again (purgeItemStatements, unlessSuspended).
+  describe("an account suspended while a run is under way", () => {
+    const DUE = `SELECT id, user_id, asset_id FROM items WHERE archived_at IS NOT NULL AND archived_at <= ? AND user_id NOT IN (SELECT id FROM users WHERE suspended_at IS NOT NULL) ORDER BY archived_at, id LIMIT ${ARCHIVE_CLEAN_PER_RUN}`;
+    const suspend = async (env: Env, userId: string) => expect((await call(env, "POST", `/admin/users/${userId}/suspend`, { token: ADMIN })).status).toBeLessThan(300);
+    const restore = async (env: Env, userId: string) => expect((await call(env, "POST", `/admin/users/${userId}/restore`, { token: ADMIN })).status).toBeLessThan(300);
+    const HANGING = ["analyses", "item_tags", "deep_read_queue", "deep_dive_requests", "submissions", "digests"];
+    /** Every row of the tables a removal writes to, as they are. */
+    const everything = async (env: Env) => {
+      const all: Record<string, unknown[]> = {};
+      for (const table of [...HANGING, "items", "assets"]) all[table] = await db(env, `SELECT * FROM ${table} ORDER BY 1, 2`);
+      all.users = await db(env, "SELECT id, storage_bytes FROM users ORDER BY id");
+      return all;
+    };
+    /** `step` runs once: `at` "read", when the run has picked its copies and removed none; a number, before that batch of the run. */
+    function during(env: Env, at: "read" | number, step: () => Promise<unknown>): Env {
+      let todo: (() => Promise<unknown>) | undefined = step;
+      let batches = 0;
+      const fire = async () => {
+        const next = todo;
+        todo = undefined;
+        if (next) await next();
+      };
+      const DB = {
+        batch: async (statements: any[]) => {
+          if (++batches === at) await fire();
+          return env.DB.batch(statements);
+        },
+        prepare: (sql: string) => {
+          const statement = env.DB.prepare(sql);
+          if (sql !== DUE || at !== "read") return statement;
+          return {
+            bind: (...values: unknown[]) => ({
+              all: async () => {
+                const got = await statement.bind(...values).all();
+                await fire();
+                return got;
+              },
+            }),
+          };
+        },
+      };
+      return { ...env, DB: DB as unknown as D1Database };
+    }
+    /** Ann's archived copies, all due: a text, then a picture with a tag (the only reference to its file), then a text. */
+    async function due(env: Env) {
+      const ann = await signIn(env);
+      const bytes = PNG([3, 1, 4, 1, 5]);
+      const older = await saveText(env, ann.token, "The older thought.");
+      await remove(env, ann.token, older);
+      advance(HOUR);
+      const assetId = await upload(env, ann.token, bytes);
+      const picture = await saveWith(env, ann.token, assetId);
+      await call(env, "PATCH", `/v1/items/${picture}`, { token: ann.token, body: { tags: ["tea"] } });
+      expect((await db(env, "SELECT item_id FROM item_tags WHERE item_id = ?", picture)).length).toBeGreaterThan(0);
+      await remove(env, ann.token, picture);
+      advance(HOUR);
+      const newer = await saveText(env, ann.token, "The newer thought.");
+      await remove(env, ann.token, newer);
+      advance(7 * DAY);
+      return { ann, bytes, assetId, older, picture, newer };
+    }
+
+    it("suspended after the run picked its copies and before it removed one: every copy, what hangs on it, the file, its reference and the bytes counted stay as they were, and the run counts nothing removed", async () => {
+      const env = makeEnv(KEPT);
+      const { ann, bytes, assetId, older, picture, newer } = await due(env);
+      const before = await everything(env);
+      const said = listen();
+      let suspended = false;
+      await cleanArchive(
+        during(env, "read", async () => {
+          await suspend(env, ann.userId);
+          suspended = true;
+        }),
+      );
+      expect(suspended).toBe(true);
+      expect(said.log).toEqual([line(0, 0, 0)]);
+      expect(said.error).toEqual([]);
+      vi.restoreAllMocks();
+      expect(await items(env)).toEqual([older, picture, newer].sort());
+      expect(await everything(env)).toEqual(before);
+      expect(await file(env, assetId)).toEqual([{ refs: 1, status: "stored" }]);
+      expect(await object(env, ann, bytes)).not.toBeNull();
+      expect(await counted(env, ann.userId)).toBe(bytes.byteLength);
+      // The clean-up of unreferenced files, a day and more later, finds nothing of hers either.
+      advance(2 * DAY);
+      await runHourly(env);
+      expect(await everything(env)).toEqual(before);
+      expect(await object(env, ann, bytes)).not.toBeNull();
+    });
+
+    it("suspended between two copies of one run: the copy removed before stays removed, the picture and the copy after it stay with everything of theirs", async () => {
+      const env = makeEnv(KEPT);
+      const { ann, bytes, assetId, older, picture, newer } = await due(env);
+      const said = listen();
+      // The first batch removes the older text; the account is suspended before the second, which is the picture's.
+      await cleanArchive(during(env, 2, () => suspend(env, ann.userId)));
+      expect(said.log).toEqual([line(1, 0, 0)]);
+      expect(said.error).toEqual([]);
+      vi.restoreAllMocks();
+      expect(await items(env)).toEqual([picture, newer].sort());
+      expect(await db(env, "SELECT 1 FROM items WHERE id = ?", older)).toEqual([]);
+      expect((await db(env, "SELECT item_id FROM item_tags WHERE item_id = ?", picture)).length).toBeGreaterThan(0);
+      expect(await file(env, assetId)).toEqual([{ refs: 1, status: "stored" }]);
+      expect(await object(env, ann, bytes)).not.toBeNull();
+      expect(await counted(env, ann.userId)).toBe(bytes.byteLength);
+    });
+
+    it("restored after that: the next run removes the copies that were kept, the file goes and the quota has its bytes back", async () => {
+      const env = makeEnv(KEPT);
+      const { ann, bytes, assetId, older, picture, newer } = await due(env);
+      const said = listen();
+      await cleanArchive(during(env, "read", () => suspend(env, ann.userId)));
+      expect(await items(env)).toEqual([older, picture, newer].sort());
+      // Still suspended, a run later: nothing.
+      await runHourly(env);
+      expect(await items(env)).toEqual([older, picture, newer].sort());
+      await restore(env, ann.userId);
+      await runHourly(env);
+      expect(said.log.filter((l) => l.startsWith("cron archive:"))).toEqual([line(0, 0, 0), line(0, 0, 0), line(3, 0, 0)]);
+      expect(said.error).toEqual([]);
+      vi.restoreAllMocks();
+      expect(await items(env)).toEqual([]);
+      for (const table of ["analyses", "item_tags", "deep_read_queue", "deep_dive_requests"]) {
+        expect(await db(env, `SELECT 1 FROM ${table} WHERE item_id = ?`, picture)).toEqual([]);
+      }
+      expect(await file(env, assetId)).toEqual([]);
+      expect(await object(env, ann, bytes)).toBeNull();
+      expect(await counted(env, ann.userId)).toBe(0);
+      // The room is hers again: the same bytes are taken as a new upload.
+      expect((await ask(env, ann.token, bytes)).json.status).toBe("upload");
+    });
   });
 
   describe("ARCHIVE_RETENTION_DAYS", () => {
