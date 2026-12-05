@@ -58,9 +58,15 @@ export class JobRunner {
       if (!this.#handlers[kind]) throw new Error(`the kind of job ${kind} has no handler`);
       // A wait of 0 after a failure: a lease that ran out would be put back and taken again in one round of taking,
       // and a kind that always fails and is never given up would run without a pause, one commit each time.
+      // (`backoffMs` gives 1 ms at the least whatever it is handed; these are refused here so that a table written
+      // wrong is seen when the process starts.)
+      const wrong = def.backoff.find((ms) => !(Number.isFinite(ms) && ms > 0));
+      if (wrong !== undefined) {
+        throw new Error(`the kind of job ${kind} has a wait of ${wrong} after a failure: every wait must be a number of ms more than 0`);
+      }
       const jitter = def.jitter ?? 0;
-      if (!def.backoff.every((ms) => Number.isFinite(ms) && ms > 0) || !(jitter >= 0 && jitter < 1)) {
-        throw new Error(`the kind of job ${kind} has a wait of 0 after a failure: every wait must be more than 0 ms, and its jitter less than 1`);
+      if (!(jitter >= 0 && jitter < 1)) {
+        throw new Error(`the kind of job ${kind} has a jitter of ${jitter}: it must be 0 or more and less than 1`);
       }
     }
   }

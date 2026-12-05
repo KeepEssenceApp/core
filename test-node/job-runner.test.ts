@@ -167,14 +167,18 @@ describe("how much a worker takes", () => {
     expect(() => new JobRunner(env, { kinds: KINDS, handlers: {} })).toThrow("the kind of job t.page has no handler");
   });
 
-  it("a kind whose wait after a failure can be 0 is refused when the worker is made", () => {
+  it("a kind whose table of waits or jitter is wrong is refused when the worker is made, and the message says which", () => {
     const g = gated();
     const made = (kind: Partial<JobKinds[string]>) => () => new JobRunner(env, { kinds: { ...KINDS, "t.page": { ...KINDS["t.page"]!, ...kind } }, handlers: g.handlers });
-    for (const kind of [{ backoff: [0] }, { backoff: [MINUTE, 0] }, { backoff: [-1] }, { backoff: [Number.NaN] }, { jitter: 1 }, { jitter: -0.1 }]) {
-      expect(made(kind), JSON.stringify(kind)).toThrow("the kind of job t.page has a wait of 0 after a failure");
+    for (const [kind, wait] of [[{ backoff: [0] }, "0"], [{ backoff: [MINUTE, 0] }, "0"], [{ backoff: [-1] }, "-1"], [{ backoff: [Number.NaN] }, "NaN"], [{ backoff: [Infinity] }, "Infinity"]] as const) {
+      expect(made({ backoff: [...kind.backoff] }), JSON.stringify(kind)).toThrow(`the kind of job t.page has a wait of ${wait} after a failure: every wait must be a number of ms more than 0`);
     }
-    // 1 ms is a wait, and so is the default when no wait is named.
+    for (const jitter of [1, -0.1, Number.NaN]) {
+      expect(made({ jitter }), String(jitter)).toThrow(`the kind of job t.page has a jitter of ${jitter}: it must be 0 or more and less than 1`);
+    }
+    // A small wait is a wait (what comes out of it is 1 ms at the least: test/jobs.test.ts), and so is the default when no wait is named.
     expect(made({ backoff: [1], jitter: 0.99 })).not.toThrow();
+    expect(made({ backoff: [0.4] })).not.toThrow();
     expect(made({ backoff: [] })).not.toThrow();
   });
 });

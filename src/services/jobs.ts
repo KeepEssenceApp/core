@@ -23,7 +23,7 @@ export interface JobKind {
   lane: Lane;
   /** The row is given up when its failures reach this. 0: never given up, only put off. */
   maxAttempts: number;
-  /** The wait after the first, second, ... failure, in ms. The last one repeats. Each more than 0: the worker refuses a kind with a wait of 0. */
+  /** The wait after the first, second, ... failure, in ms. The last one repeats. Each more than 0: the worker refuses a kind with a wait of 0, and no wait comes out under 1 ms. */
   backoff: number[];
   /** Each wait is moved up or down by at most this share of itself (0.2: 20%). Default 0. */
   jitter?: number;
@@ -86,11 +86,14 @@ function kindOf(kinds: JobKinds, kind: string): JobKind {
   return def;
 }
 
-/** How long to wait after the `failures`-th failure (1 for the first). */
+/** How long to wait after the `failures`-th failure (1 for the first), in ms: a whole number, 1 at the least. */
 export function backoffMs(def: Pick<JobKind, "backoff" | "jitter">, failures: number, random: () => number = Math.random): number {
   const base = def.backoff[Math.min(Math.max(failures, 1), def.backoff.length) - 1] ?? MINUTE;
   const jitter = def.jitter ?? 0;
-  return Math.round(base * (1 + jitter * (2 * random() - 1)));
+  const ms = Math.round(base * (1 + jitter * (2 * random() - 1)));
+  // Never 0, whoever calls: a small wait with jitter rounds down to 0 (1 ms with 0.99 does, one time in four),
+  // and a row put off by 0 is taken again in the same round of taking. Not a number counts as too small.
+  return ms >= 1 ? ms : 1;
 }
 
 // ---------------------------------------------------------------------------------------------- queueing

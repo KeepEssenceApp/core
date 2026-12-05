@@ -397,6 +397,12 @@ describe("a lease that ran out", () => {
     // The waits themselves: the table, the last one repeating, and the share either way.
     expect([1, 2, 5, 6, 60].map((n) => backoffMs(PUT_OFF, n, () => 0.5))).toEqual([MINUTE, 2 * MINUTE, 15 * MINUTE, 15 * MINUTE, 15 * MINUTE]);
     expect([backoffMs(PUT_OFF, 1, () => 0), backoffMs(PUT_OFF, 1, () => 1)]).toEqual([48 * SECOND, 72 * SECOND]);
+    // Never 0, with or without a worker to refuse the table: a wait that would round down to 0 is 1 ms.
+    expect([0, 0.25, 0.5, 1].map((r) => backoffMs({ backoff: [1], jitter: 0.99 }, 1, () => r))).toEqual([1, 1, 1, 2]);
+    for (const backoff of [[0.4], [0], [-5], [Number.NaN]]) expect(backoffMs({ backoff }, 1), String(backoff)).toBe(1);
+    let seed = 7;
+    const random = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+    for (let i = 0; i < 100_000; i++) if (backoffMs({ backoff: [1], jitter: 0.99 }, 1, random) < 1) throw new Error(`a wait of 0 at draw ${i}`);
   });
 });
 
