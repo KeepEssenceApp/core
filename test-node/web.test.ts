@@ -1,10 +1,13 @@
 // The web app on Node (src/node/web.ts): what the WEB binding, the assets-only Worker `keepessence-web`, answers
 // on Workers. Each expectation here was read off the platform's asset server run on the same kind of directory
-// (scripts/web-compare.mjs does that comparison again on any directory).
+// (scripts/web-compare.mjs does that comparison again on any directory), but for one: the type of a file whose
+// name has no known type, which the platform does not send and this server does.
+import type { AddressInfo } from "node:net";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { serve } from "@hono/node-server";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { handle, isCorePath } from "../src/index";
 import { WebApp, contentTypeOf, openWeb } from "../src/node/web";
 import { makeEnv } from "../test/helpers";
@@ -38,6 +41,8 @@ const dir = site({
   "both.html": "<p>both file</p>",
   "both/index.html": "<p>both folder</p>",
   "LICENSE": "text",
+  "ios/Save to KeepEssence.shortcut": "bplist00 signed",
+  "ios/profile.mobileconfig": "<plist/>",
   "[b].txt": "brackets",
   "café.txt": "accent",
   ".well-known/assetlinks.json": "[]",
@@ -82,10 +87,47 @@ describe("web app: files", () => {
     expect(contentTypeOf("a.wasm")).toBe("application/wasm");
   });
 
-  it("a name with no known type is served with no Content-Type", async () => {
-    const r = await ask("/LICENSE");
-    expect(r.text).toBe("text");
-    expect(Object.keys(r.headers).sort()).toEqual(["cache-control", "etag"]);
+  it("a name with no known type is served as application/octet-stream, whatever its content", async () => {
+    // What the table says today, so that the day it learns one of these names this test says so.
+    for (const name of ["LICENSE", "x.shortcut", "a.mobileconfig", "a.plist", "a.unknown-extension", ".hidden"]) {
+      expect(`${name} ${contentTypeOf(name)}`).toBe(`${name} application/octet-stream`);
+    }
+    const bodies: Record<string, string> = {
+      "/LICENSE": "text",
+      "/ios/Save%20to%20KeepEssence.shortcut": "bplist00 signed",
+      "/ios/profile.mobileconfig": "<plist/>",
+    };
+    for (const [path, body] of Object.entries(bodies)) {
+      for (const method of ["GET", "HEAD"]) {
+        const r = await ask(path, { method });
+        expect(`${method} ${path} ${r.status}`).toBe(`${method} ${path} 200`);
+        expect(r.text).toBe(method === "GET" ? body : "");
+        expect(Object.keys(r.headers).sort()).toEqual(["cache-control", "content-type", "etag"]);
+        expect(r.headers["content-type"]).toBe("application/octet-stream");
+      }
+    }
+    const first = await ask("/ios/Save%20to%20KeepEssence.shortcut");
+    const again = await ask("/ios/Save%20to%20KeepEssence.shortcut", { headers: { "if-none-match": first.headers.etag! } });
+    expect(again.status).toBe(304);
+    expect(again.headers["content-type"]).toBe("application/octet-stream");
+  });
+
+  it("over HTTP, through the adapter the server uses, such a file still arrives as application/octet-stream", async () => {
+    // The adapter gives a body that has no type "text/plain; charset=UTF-8": this is where the answer was wrong.
+    const server = serve({ fetch: (request) => app.fetch(request), port: 0, hostname: "127.0.0.1" });
+    try {
+      await new Promise<void>((done) => server.once("listening", () => done()));
+      const at = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      for (const path of ["/ios/Save%20to%20KeepEssence.shortcut", "/LICENSE"]) {
+        const r = await fetch(at + path);
+        expect(`${path} ${r.status} ${r.headers.get("content-type")}`).toBe(`${path} 200 application/octet-stream`);
+        await r.arrayBuffer();
+      }
+      const r = await fetch(`${at}/ios/Save%20to%20KeepEssence.shortcut`);
+      expect(await r.text()).toBe("bplist00 signed");
+    } finally {
+      await new Promise((done) => server.close(done));
+    }
   });
 
   it("HEAD answers the same headers and no body", async () => {
@@ -127,6 +169,39 @@ describe("web app: single-page fallback", () => {
     const tag = (await ask("/")).headers.etag!;
     expect((await ask("/today")).headers.etag).toBe(tag);
     expect((await ask("/today", { headers: { "if-none-match": tag } })).status).toBe(304);
+  });
+});
+
+describe("web app: the version of the build", () => {
+  const withVersion = (content: string) => new WebApp(site({ "index.html": INDEX, "version.json": content })).version;
+
+  it("is `version` of version.json at the top of the directory", () => {
+    expect(withVersion('{"name":"keepessence-web","version":"1.12.15","commit":"abc"}')).toBe("1.12.15");
+    expect(withVersion('{ "version": "0.0.0-development" }')).toBe("0.0.0-development");
+    expect(new WebApp(site({ "index.html": INDEX, "a/version.json": '{"version":"9.9.9"}' })).version).toBeUndefined();
+  });
+
+  it("is not known, and the app is served all the same, when the file is missing or does not say", async () => {
+    expect(app.version).toBeUndefined();
+    for (const content of ["", "not json", "null", "[]", '{"version":1}', '{"version":""}', '{"version":"1.2.3\nx"}', `{"version":"${"1".repeat(65)}"}`]) {
+      expect([content, withVersion(content)]).toEqual([content, undefined]);
+    }
+    const d = site({ "index.html": INDEX, "version.json": "not json" });
+    expect(await new WebApp(d).fetch(new Request("https://core.test/version.json")).text()).toBe("not json");
+  });
+
+  it("the line logged at start names it when it is known, and is the line it was when it is not", () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const a = site({ "index.html": INDEX, "version.json": '{"version":"1.12.15"}' });
+      expect(openWeb(a).version).toBe("1.12.15");
+      expect(log.mock.calls.at(-1)![0]).toMatch(/^web app: 2 files, \d+ bytes, version 1\.12\.15, read from \S+$/);
+      const b = site({ "index.html": INDEX });
+      expect(openWeb(b).version).toBeUndefined();
+      expect(log.mock.calls.at(-1)![0]).toMatch(/^web app: 1 files, \d+ bytes, read from \S+$/);
+    } finally {
+      log.mockRestore();
+    }
   });
 });
 

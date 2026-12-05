@@ -20,11 +20,13 @@
 // The directory is read once, when the server starts, and kept in memory: like a deploy of the Worker, what is
 // served is one version of the app as a whole. Files changed on disk afterwards are not seen until a restart.
 //
-// Two things are not the same as on Workers, by necessity:
+// Three things are not the same as on Workers, by necessity:
 //   ETag             the platform's is its own hash of the file (BLAKE3 of the content and the extension, 32 hex
 //                    digits). Here: the first 32 hex digits of the SHA-256 of the same two. Same form, another
 //                    value; a browser checks each file again once after the move.
 //   CF-Cache-Status  set by the platform's cache. Not set here.
+//   Content-Type     of a name with no known type: none on the platform, "application/octet-stream" here (see
+//                    contentTypeOf).
 // Compression is not done here either, as it is not done by the asset server: Cloudflare's edge does it, in front
 // of both.
 import { createHash } from "node:crypto";
@@ -33,6 +35,9 @@ import { extname, join, sep } from "node:path";
 import mime from "mime";
 
 const CACHE_CONTROL = "public, max-age=0, must-revalidate";
+
+/** What a version in version.json may look like: 1.12.15, 1.13.0-beta.2, 0.0.0-development. */
+const VERSION = /^[0-9A-Za-z][0-9A-Za-z.+-]{0,63}$/;
 
 /**
  * Files that configure the asset server on Workers and are never served. This server implements none of them, so
@@ -43,22 +48,28 @@ const CONFIG_FILES = ["_headers", "_redirects", ".assetsignore", "_worker.js"];
 interface Asset {
   /** Of the content and the extension together: two files with one ETag have one type as well. */
   eTag: string;
-  /** Undefined for a name the table does not know: see contentTypeOf. */
-  contentType: string | undefined;
+  contentType: string;
   content: Uint8Array<ArrayBuffer>;
 }
 
 type Intent = { asset: { eTag: string }; redirect: null } | { asset: null; redirect: string } | null;
 
-/** wrangler's rule at upload: the type by file name, `charset=utf-8` added to every text type. */
-export function contentTypeOf(name: string): string | undefined {
+/** What a file is sent as when the table has no type for its name: a browser stores it, it does not show it. */
+const NO_KNOWN_TYPE = "application/octet-stream";
+
+/**
+ * wrangler's rule at upload: the type by file name, `charset=utf-8` added to every text type. One thing is not
+ * wrangler's: a name the table does not know (LICENSE, a.shortcut, a.plist) is sent as NO_KNOWN_TYPE.
+ *
+ * The platform sends no Content-Type at all for such a file: wrangler uploads it as "application/null", which the
+ * upload API reads as "send none" (Cloudflare's documentation, Workers > Static Assets > Direct upload and
+ * > Headers; workers-sdk, deploy-helpers/src/deploy/helpers/assets.ts), and a browser is left to guess from the
+ * content. Sending none is not possible here: the HTTP adapter (@hono/node-server) gives a body without a type
+ * "text/plain; charset=UTF-8", and a browser then shows a file that is meant to be downloaded as a page of text.
+ */
+export function contentTypeOf(name: string): string {
   const type = mime.getType(name);
-  // A name the table does not know (LICENSE, a.xyz): no type from here. Run locally, the asset server sends no
-  // Content-Type for it; what the deployed one sends was not looked at (wrangler uploads it as
-  // "application/null"). On the way out the HTTP adapter (@hono/node-server) gives a body without a type
-  // "text/plain; charset=UTF-8", so that is what a client of this server sees: the one answer
-  // scripts/web-compare.mjs reports as different. The web app's build has no such file.
-  if (!type) return undefined;
+  if (!type) return NO_KNOWN_TYPE;
   return type.startsWith("text/") && !type.includes("charset") ? `${type}; charset=utf-8` : type;
 }
 
@@ -94,6 +105,12 @@ export class WebApp {
   private readonly assets = new Map<string, Asset>();
   private readonly byETag = new Map<string, Asset>();
   readonly bytes: number;
+  /**
+   * The version the build says it is: `version` of /version.json, which the web repository's release writes into
+   * the dist. Undefined when there is no such file (a build from before that, or made by hand), or when it does
+   * not say: the app is served all the same.
+   */
+  readonly version: string | undefined;
 
   constructor(dir: string) {
     const root = realpathSync(dir);
@@ -124,6 +141,7 @@ export class WebApp {
     walk(root);
     this.bytes = bytes;
     if (!this.assets.has("/index.html")) throw new Error(`WEB_DIR: ${root} has no index.html`);
+    this.version = versionOf(this.assets.get("/version.json")?.content);
   }
 
   get count(): number {
@@ -181,8 +199,7 @@ export class WebApp {
     }
     const asset = this.byETag.get(intent.asset!.eTag)!;
     const strong = `"${asset.eTag}"`;
-    const headers = new Headers({ etag: strong });
-    if (asset.contentType !== undefined) headers.set("content-type", asset.contentType);
+    const headers = new Headers({ etag: strong, "content-type": asset.contentType });
     if (!request.headers.has("authorization") && !request.headers.has("range")) headers.set("cache-control", CACHE_CONTROL);
     const ifNoneMatch = request.headers.get("if-none-match") || "";
     if (ifNoneMatch === strong || ifNoneMatch === `W/${strong}`) return new Response(null, { status: 304, headers });
@@ -190,9 +207,23 @@ export class WebApp {
   }
 }
 
-/** The web app of `dir` as the binding the core forwards to: only `fetch` is ever called (src/index.ts). */
-export function openWeb(dir: string): Fetcher {
+function versionOf(content: Uint8Array | undefined): string | undefined {
+  if (!content) return undefined;
+  try {
+    const version = (JSON.parse(new TextDecoder().decode(content)) as { version?: unknown } | null)?.version;
+    return typeof version === "string" && VERSION.test(version) ? version : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The web app of `dir` as the binding the core forwards to: only `fetch` is ever called (src/index.ts). `version`
+ * is what the build says it is, for the operator's overview (WebApp.version).
+ */
+export function openWeb(dir: string): Fetcher & { readonly version: string | undefined } {
   const app = new WebApp(dir);
-  console.log(`web app: ${app.count} files, ${app.bytes} bytes, read from ${realpathSync(dir)}`);
-  return { fetch: (input: Request) => Promise.resolve(app.fetch(input)) } as unknown as Fetcher;
+  const version = app.version === undefined ? "" : `version ${app.version}, `;
+  console.log(`web app: ${app.count} files, ${app.bytes} bytes, ${version}read from ${realpathSync(dir)}`);
+  return { fetch: (input: Request) => Promise.resolve(app.fetch(input)), version: app.version } as unknown as Fetcher & { version: string | undefined };
 }

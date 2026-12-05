@@ -406,9 +406,13 @@ describe("core#3 (QA's review of 6f28c34): the model is paid for two answers per
       await runMinute(env);
       advance(60_000);
     }
-    expect(await spent(env)).toEqual([]);
+    // Since M3 PR 6 each of the three requests leaves a row saying that it got no answer: no call, no token, no item.
+    // So still no cost on record, the digest's two answers are not spent, and the owner is shown no entry for it.
+    const nothing = { calls: 0, input_tokens: 0, output_tokens: 0, items: 0 };
+    expect(await spent(env)).toEqual([nothing, nothing, nothing]);
+    expect(await db(env, "SELECT DISTINCT outcome, attempt FROM usage_records WHERE kind = 'digest'")).toEqual([{ outcome: "retry", attempt: 1 }]);
     expect(await written(env)).toEqual([]);
-    expect((await call(env, "GET", "/v1/usage", { token: ann.token })).json.assistants.find((u: any) => u.name === "Built-in assistant")?.calls ?? 0).toBe(0);
+    expect((await call(env, "GET", "/v1/usage", { token: ann.token })).json.assistants.find((u: any) => u.name === "Built-in assistant")).toBeUndefined();
   });
 
   it("the next day's digest has a budget of its own", async () => {

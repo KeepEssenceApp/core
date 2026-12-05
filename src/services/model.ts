@@ -22,6 +22,23 @@ export interface ModelBudget {
   requests: number;
 }
 
+/**
+ * One HTTP request that went out to the model, told when it is over. Every request that is sent is told once:
+ * the one a gateway answers 400 for the `effort` field, and the one sent again without it, are two.
+ */
+export interface SentRequest {
+  /** The model that was asked for. */
+  model: string;
+  /** From sending it to the end of its answer, or to the status, error or time limit that ended it. Real time, not the application's clock. */
+  durationMs: number;
+  /**
+   * It came back as an answer that is accounted for: one that says what it used, or one whose text can be used
+   * (the callers count exactly these as a call). False for a time limit, a network error, a status that is not
+   * 2xx, a body that is not an answer, and an answer with no usage and nothing to use.
+   */
+  answered: boolean;
+}
+
 export type ContentBlock =
   | { type: "text"; text: string }
   | { type: "image"; source: { type: "url"; url: string } }
@@ -56,6 +73,8 @@ export interface ModelRequest {
    * usage (nothing is made up), and not for a reply that is returned (its cost is in the reply).
    */
   onUnusedReply?: (cost: { inputTokens: number; outputTokens: number; model: string }) => void;
+  /** Told of every HTTP request that was sent, when it is over. Not called for a request that was never sent (no credential, a budget that is spent). */
+  onSent?: (sent: SentRequest) => void;
 }
 
 /** What each job asks for when nothing is configured (the table in internal-qa#99). */
@@ -171,8 +190,18 @@ export async function askModel(env: Env, req: ModelRequest): Promise<ModelAnswer
     req.budget.requests--;
     return true;
   };
-  const send = (extra: Record<string, unknown>) =>
-    outbound(env, `${base}/v1/messages`, {
+  /** When the request now in flight was sent; null when none is. */
+  let sentAt: number | null = null;
+  /** The request in flight is over. */
+  const over = (answered: boolean) => {
+    if (sentAt === null) return;
+    const durationMs = Math.max(0, Date.now() - sentAt);
+    sentAt = null;
+    req.onSent?.({ model, durationMs, answered });
+  };
+  const send = (extra: Record<string, unknown>) => {
+    sentAt = Date.now();
+    return outbound(env, `${base}/v1/messages`, {
       method: "POST",
       signal: abort.signal,
       headers: {
@@ -189,6 +218,7 @@ export async function askModel(env: Env, req: ModelRequest): Promise<ModelAnswer
         ...extra,
       }),
     });
+  };
   try {
     // Ask for the job's effort (low for the sort, medium for what the owner reads). A gateway that does
     // not know the field answers 400; then ask once more without it.
@@ -197,31 +227,40 @@ export async function askModel(env: Env, req: ModelRequest): Promise<ModelAnswer
     let response = await send(req.noEffort ? {} : { output_config: { effort } });
     if (response.status === 400 && !req.noEffort) {
       await response.body?.cancel().catch(() => {});
+      over(false);
       if (!take()) return none("request budget spent");
       effortRefused = true;
       response = await send({});
     }
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
+      over(false);
       const what = response.status === 401 || response.status === 403 ? "credential refused" : "model answered";
       return none(`${what} ${response.status}`);
     }
     const data = (await response.json()) as any;
     // The model answered: what it says it used is on record whatever came of the text.
     const cost = usageOf(data, model);
-    if (data?.stop_reason === "refusal") return { reply: null, cost, failure: "model refused" };
-    if (!Array.isArray(data?.content)) return { reply: null, cost, failure: "reply has no content" };
+    /** An answer with nothing to use: accounted for when it says what it used. */
+    const unused = (failure: string): ModelAnswer => {
+      over(cost !== null);
+      return { reply: null, cost, failure };
+    };
+    if (data?.stop_reason === "refusal") return unused("model refused");
+    if (!Array.isArray(data?.content)) return unused("reply has no content");
     const text = data.content
       .filter((b: any) => b?.type === "text" && typeof b.text === "string")
       .map((b: any) => b.text)
       .join("");
-    if (!text.trim()) return { reply: null, cost, failure: "reply is empty" };
+    if (!text.trim()) return unused("reply is empty");
+    over(true);
     const used = cost ?? { model: typeof data.model === "string" ? data.model : model, inputTokens: 0, outputTokens: 0 };
     return {
       reply: { text, model: used.model, inputTokens: used.inputTokens, outputTokens: used.outputTokens, ...(effortRefused ? { effortRefused } : {}) },
       cost: used,
     };
   } catch (e) {
+    over(false);
     return none(abort.signal.aborted ? `no reply within ${timeoutMs} ms` : `request failed: ${e instanceof Error ? e.name : "error"}`);
   } finally {
     clearTimeout(timer);

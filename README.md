@@ -167,34 +167,31 @@ ALLOW_HTTP=1 SIGNING_KEY=... ADMIN_SECRET=... npm run start:node   # http://127.
 | --- | --- |
 | `Cache-Control` | 所有文件（含带哈希名的 `/assets/…`）都是 `public, max-age=0, must-revalidate`；请求带 `Authorization` 或 `Range` 时不发这个头 |
 | `ETag` | `"32 位十六进制"` |
-| `Content-Type` | 按文件名查表（和 wrangler 上传时用的是同一个库 `mime`），`text/` 开头的补上 `; charset=utf-8`。现在这份构建里：`.html` 是 `text/html; charset=utf-8`，`.js` 是 `text/javascript; charset=utf-8`，`.css` 是 `text/css; charset=utf-8`，`.webmanifest` 是 `application/manifest+json`，`.svg` 是 `image/svg+xml`，`.png` 是 `image/png`，`.ico` 是 `image/vnd.microsoft.icon` |
+| `Content-Type` | 按文件名查表（和 wrangler 上传时用的是同一个库 `mime`），`text/` 开头的补上 `; charset=utf-8`。现在这份构建里：`.html` 是 `text/html; charset=utf-8`，`.js` 是 `text/javascript; charset=utf-8`，`.css` 是 `text/css; charset=utf-8`，`.webmanifest` 是 `application/manifest+json`，`.svg` 是 `image/svg+xml`，`.png` 是 `image/png`，`.ico` 是 `image/vnd.microsoft.icon`。表里查不到的文件名（`.shortcut`、`.mobileconfig`、`.plist`、没有扩展名的 `LICENSE`）是 `application/octet-stream`：这一条和平台不同，见下面 |
 
 和 Workers 上不一样的地方，都是有意的：
 
 - **ETag 的值不同，形状相同。** 平台用它自己的哈希（内容加扩展名的 BLAKE3），这里用内容加扩展名的 SHA-256 的前 32 位。切换后浏览器对每个文件重新验证一次。
 - **没有 `CF-Cache-Status`。** 那是平台缓存加的。
 - **不压缩。** 平台的静态文件服务本身也不压缩，压缩是 Cloudflare 边缘做的，V2 前面同样有它。
-- **目录在启动时读一次，放在内存里。** 和 Worker 的一次部署一样，对外的是同一版网页的全部文件；之后改动磁盘上的文件不生效，要重启。启动时打一行日志：文件数、字节数、目录。
+- **目录在启动时读一次，放在内存里。** 和 Worker 的一次部署一样，对外的是同一版网页的全部文件；之后改动磁盘上的文件不生效，要有一个新进程（`deploy/web.sh use`，见下）。启动时打一行日志：文件数、字节数、目录；目录顶层有 `version.json`（web 仓库发版时写进去的）时还有它写的版本，`web app: 18 files, … bytes, version 1.12.15, read from /web`，同一个值也在 `/admin/overview` 的 `config.web_version` 里。没有这个文件时这一行和以前一样，`web_version` 这一项不出现。
 - **目录里有 `_headers`、`_redirects`、`.assetsignore`、`_worker.js` 时拒绝启动。** 这些是平台静态文件服务的配置，这里没有实现；web 仓库哪天加了，要先在这里补上，不能悄悄地不生效。没有 `index.html` 也拒绝启动。
 - **不跟符号链接。** wrangler 上传时会跟；这里不跟，目录之外的文件任何时候都送不出去。构建产物里没有符号链接。
-- **表里查不到类型的文件名**（`LICENSE`、未知扩展名）：经 Node 的 HTTP 适配层发出去是 `text/plain; charset=UTF-8`；本机跑的平台服务不发 `Content-Type`，线上发什么没有查（不向线上发请求）。构建产物里没有这样的文件。
+- **表里查不到类型的文件名，这里发 `application/octet-stream`，平台什么类型都不发。** `mime` 这个库（4.1.2）不认识的名字，比如 `x.shortcut`（iPhone 的快捷指令）、`a.mobileconfig`、`a.plist`、没有扩展名的 `LICENSE`，`mime.getType()` 回的是 `null`。平台这一侧：wrangler 上传这样的文件时把类型写成 `application/null`，上传接口把它当作“不发 `Content-Type`”（Cloudflare 文档 [Static Assets › Direct upload](https://developers.cloudflare.com/workers/static-assets/direct-upload/)：“If you wish to avoid sending a `Content-Type` header in your deployment, `application/null` may be sent at upload time”；[Headers](https://developers.cloudflare.com/workers/static-assets/headers/)：“A `Content-Type` header is attached to the response if one is provided during the asset upload process”；workers-sdk 的 `deploy-helpers/src/deploy/helpers/assets.ts` 和 `asset-worker/src/utils/headers.ts`），所以线上回的是没有 `Content-Type` 的 200，浏览器看内容自己猜。本机用 `wrangler dev` 量到的也是没有这个头。线上没有发请求去量，这一句是按文档和源码说的。这里做不到“不发”：Node 的 HTTP 适配层（`@hono/node-server`）会给没有类型的内容补上 `text/plain; charset=UTF-8`，浏览器就把一个该下载的文件当成一页文字显示出来。所以明确发 `application/octet-stream`，浏览器按下载处理。这个库认识的扩展名比想的多（`a.xyz` 是 `chemical/x-xyz`），拿不准时用 `contentTypeOf()` 查。
 
-**怎么核对的。** `node scripts/web-compare.mjs <dist 目录>` 在本机用 `wrangler dev` 起一个和 web 仓库同样配置的 Worker，再起 Node 这一侧，对同一个目录把每个文件和一组覆盖上面规则的请求各问一遍，逐个比较状态码、`Location`、`Content-Type`、`Cache-Control`、ETag 的形状和内容。不联网。用 web 仓库 `b7b87bf` 的构建产物（17 个文件）问了 98 个请求，没有不同。`test-node/web.test.ts` 把同样的规则写成了测试。
+**怎么核对的。** `node scripts/web-compare.mjs <dist 目录>` 在本机用 `wrangler dev` 起一个和 web 仓库同样配置的 Worker，再起 Node 这一侧，对同一个目录把每个文件和一组覆盖上面规则的请求各问一遍，逐个比较状态码、`Location`、`Content-Type`、`Cache-Control`、ETag 的形状和内容。不联网。用 web 仓库 `b7b87bf` 的构建产物（17 个文件）问了 98 个请求，没有不同。上面那一条有意的不同，脚本单独数、单独打印（`AS MEANT`），不算进“不同”里：另拿一个放了 `ios/save.shortcut`、`ios/p.mobileconfig` 和 `LICENSE` 的 5 个文件的目录问了 74 个请求，0 个不同，17 个是这一条。`test-node/web.test.ts` 把同样的规则写成了测试。
 
-**网页怎么来、怎么更新。** `WEB_DIR` 里放的是 web 仓库（`KeepEssenceApp/web`）在指定提交上构建出的 `dist` 目录，现在固定在 `b7b87bf4`（v1.12.14）：
+**网页怎么来、怎么更新。** `WEB_DIR` 里放的是 web 仓库（`KeepEssenceApp/web`）某一个版本构建出的 `dist` 目录：`index.html`、`assets/`、`sw.js`、`manifest.webmanifest`、`icons/`、`brand/`、`favicon.ico`，从带附件的版本起还有 `version.json`。构建不需要任何密钥，产物和接口地址无关（网页和接口同域，用相对路径）。
 
-```sh
-git clone https://github.com/KeepEssenceApp/web.git && cd web && git checkout b7b87bf4
-npm ci && npm run build        # 产出 dist/：index.html、assets/、sw.js、manifest.webmanifest、icons/、brand/、favicon.ico
-```
+网页的发布不再是 `wrangler deploy`，也不在服务器上构建。web 仓库发版时 CI 构建好 `dist`，作为附件 `keepessence-web-<tag>.tar.gz` 挂在 Release 上；部署的那台机器上（步骤和道理都在 [deploy/README.md](deploy/README.md) 的“网页”一节）：
 
-构建不需要任何密钥，产物和接口地址无关（网页和接口同域，用相对路径）。切换之后网页的发布不再是 `wrangler deploy`，而是这三步：
+1. **备料**：`deploy/web.sh fetch <tag> <sha256>` 下载、校验、检查，放进只属于这个版本的目录 `web-releases/<tag>`。目录建好之后不再改，这一步不碰任何在跑的东西。
+2. **切换**：`deploy/web.sh use <tag>`。目录只在进程启动时读一次，所以换版本就是让一个新的应用进程带着新目录起来：新的应答之后代理切过去，旧的再停，**不停机**；新目录有问题时新的起不来，旧的照常服务。启动日志里的 `web app: …` 这一行和 `/version.json` 可以核对读到的是哪一版。
+3. **回退**：`deploy/web.sh use <上一个 tag>`，同一个动作，不联网。
 
-1. 在新的提交上按上面构建出 `dist`。
-2. 把 `WEB_DIR` 指的目录换成新的 `dist`（整个目录换，不要往旧目录里叠：旧的带哈希名的文件留着没有害处，但 `index.html` 和它引用的文件必须是同一次构建的）。
-3. **重启服务。** 目录只在启动时读一次，不重启新文件不生效；启动日志里的 `web app: N files, N bytes, read from …` 这一行可以核对读到的是不是新的一份。
+**不往正在用的目录里换文件**，也不整个目录换掉重启：换进去的文件会在那个容器下一次重启时生效，不管是谁触发的。Release 没有附件的旧版本怎么备，见 deploy/README.md 的“Release 没有附件的旧版本怎么办”。
 
-重启的那一两秒里网页和接口都不可用。已经打开的页面不受影响；重启之后它们再请求已经不存在的旧文件名时拿到的是 `index.html`（单页回退），网页自己会重新载入一次（web 仓库 `index.html` 里处理 QA #77 的那段脚本），和 V1 上发布新版时一样。
+已经打开的页面不受切换影响，继续跑旧的 JS 直到刷新；它们再请求已经不存在的旧文件名时拿到的是 `index.html`（单页回退），网页自己会重新载入一次（web 仓库 `index.html` 里处理 QA #77 的那段脚本）。
 
 ### 从 V1 迁数据库
 
@@ -379,5 +376,7 @@ npm run typecheck   # 类型检查
 Workers 免费档每次调用只有很少的 CPU 时间和 50 次数据库查询。上表的缺省值是按这个限制估的，没有在线上的免费档实测过；用户多了以后升到付费档，再把每分钟的条数调大。
 
 ## 参与
+
+版本由 `main` 上的提交信息决定，在 `main` 的检查（`ci`）通过之后发布（`.github/workflows/release.yml`），而且**只从检查通过的那个提交发布**：发布的那一刻 `main` 已经又往前走了的话，这一次什么都不发，等后一个提交自己的检查通过时一起发。所以 `main` 上后一个提交的检查没过时，前一个提交也发不出去，要等 `main` 上再有一个检查通过的提交。
 
 见 [贡献指南](https://github.com/KeepEssenceApp/.github/blob/main/CONTRIBUTING.md)。安全问题见 [安全说明](https://github.com/KeepEssenceApp/.github/blob/main/SECURITY.md)。许可证：[AGPL-3.0](LICENSE)。

@@ -243,12 +243,49 @@ export async function recordUnusedUsage(env: Env, actor: AssistantActor, claimId
   if (!usage.calls) return;
   const claim = await ownClaim(env, actor, claimId);
   await env.DB.prepare(
-    `INSERT INTO usage_records (id, user_id, assistant_id, claim_id, kind, model, input_tokens, output_tokens, calls, items, self_reported, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)`,
+    `INSERT INTO usage_records (id, user_id, assistant_id, claim_id, kind, model, input_tokens, output_tokens, calls, items, self_reported, created_at, duration_ms, outcome)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, 'retry')`,
   )
-    .bind(newId("use"), actor.userId, actor.assistantId, claim.id, claim.kind, usage.model ?? null, usage.input_tokens ?? 0, usage.output_tokens ?? 0, usage.calls, now())
+    .bind(newId("use"), actor.userId, actor.assistantId, claim.id, claim.kind, usage.model ?? null, usage.input_tokens ?? 0, usage.output_tokens ?? 0, usage.calls, now(), usage.duration_ms ?? null)
     .run();
 }
+
+/** A request a built-in assistant sent to the model that got no answer: a time limit, a network error, a status that is not 2xx. */
+export interface UnansweredRequest {
+  model: string;
+  durationMs: number;
+  /** `retry`: the piece of work is tried again. `failed`: this was the attempt that took the item to its limit. */
+  outcome: "retry" | "failed";
+  /** Which attempt at the item (analysis), which ask (digest), 1 (triage). */
+  attempt: number;
+}
+
+/**
+ * One row for each request that got no answer, against the claim it was sent for: no call, no tokens, no item,
+ * only how long it took and what became of the work. Nothing was paid, so nothing is added to any sum of calls or
+ * tokens; `USAGE_COUNTED` keeps these rows out of the groupings. Written in one commit. Built-in assistants only:
+ * the core does not see the requests of an assistant that runs elsewhere.
+ */
+export async function recordUnansweredRequests(env: Env, actor: AssistantActor, claimId: string, kind: WorkKind, requests: UnansweredRequest[]): Promise<void> {
+  if (!actor.builtIn || requests.length === 0) return;
+  const t = now();
+  await env.DB.batch(
+    requests.map((r) =>
+      env.DB.prepare(
+        `INSERT INTO usage_records (id, user_id, assistant_id, claim_id, kind, model, input_tokens, output_tokens, calls, items, self_reported, created_at, duration_ms, outcome, attempt)
+         VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, ?, ?, ?, ?)`,
+      ).bind(newId("use"), actor.userId, actor.assistantId, claimId, kind, r.model, t, Math.round(r.durationMs), r.outcome, Math.max(1, Math.floor(r.attempt))),
+    ),
+  );
+}
+
+/**
+ * For a WHERE over usage_records that is then grouped (by assistant, by account): leaves out the rows of requests
+ * that were not answered or not sent, which carry no call, no token and no item. With them in, an assistant or an
+ * account whose only rows are such ones would appear as an entry of zeros. The sums themselves need no filter.
+ * A row of an assistant that reports for itself always has the outcome "ok" and is never left out.
+ */
+export const usageCounted = (alias: string): string => `NOT (${alias}.calls = 0 AND ${alias}.outcome IN ('retry', 'failed', 'capped'))`;
 
 /**
  * How many answers the core's own model calls have returned for the digest of this day, over every claim and every Cron
@@ -277,6 +314,15 @@ export async function noteAnalysisFailure(env: Env, actor: AssistantActor, itemI
     .bind(itemId, actor.userId, actor.assistantId)
     .first<{ analysis_attempts: number }>();
   return row?.analysis_attempts ?? 0;
+}
+
+/** How many failed attempts each of these items of the assistant has on record. An item that is not there (any more) is left out. */
+export async function analysisAttempts(env: Env, actor: AssistantActor, itemIds: string[]): Promise<Map<string, number>> {
+  if (itemIds.length === 0) return new Map();
+  const rows = await env.DB.prepare(`SELECT id, analysis_attempts FROM items WHERE user_id = ? AND id IN (${itemIds.map(() => "?").join(",")})`)
+    .bind(actor.userId, ...itemIds)
+    .all<{ id: string; analysis_attempts: number }>();
+  return new Map(rows.results.map((r) => [r.id, r.analysis_attempts]));
 }
 
 // ---------------------------------------------------------------- triage tags
@@ -356,6 +402,8 @@ export interface UsageInput {
   input_tokens?: number;
   output_tokens?: number;
   calls?: number;
+  /** Built-in assistants only (measured by the core): how long the answered requests took, together. Never read from an assistant that reports for itself. */
+  duration_ms?: number;
 }
 
 /**
@@ -364,10 +412,14 @@ export interface UsageInput {
  */
 export async function recordUnsubmittedUsage(env: Env, actor: AssistantActor, claimId: string, kind: WorkKind, usage: UsageInput): Promise<void> {
   await env.DB.prepare(
-    `INSERT INTO usage_records (id, user_id, assistant_id, claim_id, kind, model, input_tokens, output_tokens, calls, items, self_reported, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+    `INSERT INTO usage_records (id, user_id, assistant_id, claim_id, kind, model, input_tokens, output_tokens, calls, items, self_reported, created_at, duration_ms, outcome)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
   )
-    .bind(newId("use"), actor.userId, actor.assistantId, claimId, kind, usage.model ?? null, usage.input_tokens ?? 0, usage.output_tokens ?? 0, usage.calls ?? 0, actor.builtIn ? 0 : 1, now())
+    .bind(
+      newId("use"), actor.userId, actor.assistantId, claimId, kind, usage.model ?? null, usage.input_tokens ?? 0, usage.output_tokens ?? 0, usage.calls ?? 0, actor.builtIn ? 0 : 1, now(),
+      actor.builtIn ? usage.duration_ms ?? null : null,
+      actor.builtIn ? "retry" : "ok",
+    )
     .run();
 }
 
@@ -430,6 +482,8 @@ export async function submitResults(
 
   const outcomes: { ref: string; accepted: boolean; reason?: string }[] = [];
   const statements: D1PreparedStatement[] = [];
+  /** An analysis in this hand-in says its item could not be read. */
+  let unreadable = false;
   const refuse = (ref: string, why: keyof typeof REASONS) => outcomes.push({ ref, accepted: false, reason: REASONS[why][lang] });
   const accept = (ref: string) => {
     outcomes.push({ ref, accepted: true });
@@ -507,6 +561,7 @@ export async function submitResults(
           continue;
         }
         const a = checkAnalysis(r, item);
+        if (a.unavailable) unreadable = true;
         statements.push(
           env.DB.prepare(
             `INSERT OR REPLACE INTO analyses (item_id, user_id, unavailable, summary, key_fact, points, verdict, related_hint, assistant_id, claim_id, created_at)
@@ -597,9 +652,14 @@ export async function submitResults(
   // Every hand-in is recorded. Built-in assistants are measured by the core; the others report themselves.
   statements.push(
     env.DB.prepare(
-      `INSERT INTO usage_records (id, user_id, assistant_id, claim_id, kind, model, input_tokens, output_tokens, calls, items, self_reported, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).bind(newId("use"), user.id, actor.assistantId, claim.id, claim.kind, usage?.model ?? null, usage?.input_tokens ?? 0, usage?.output_tokens ?? 0, usage?.calls ?? 0, accepted, actor.builtIn ? 0 : 1, t),
+      `INSERT INTO usage_records (id, user_id, assistant_id, claim_id, kind, model, input_tokens, output_tokens, calls, items, self_reported, created_at, duration_ms, outcome)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(
+      newId("use"), user.id, actor.assistantId, claim.id, claim.kind, usage?.model ?? null, usage?.input_tokens ?? 0, usage?.output_tokens ?? 0, usage?.calls ?? 0, accepted, actor.builtIn ? 0 : 1, t,
+      // The two new columns are the core's own measurements: an assistant that reports for itself gets the defaults, whatever it sent.
+      actor.builtIn ? usage?.duration_ms ?? null : null,
+      actor.builtIn && unreadable ? "unreadable" : "ok",
+    ),
     env.DB.prepare(
       `UPDATE claims SET status = 'done' WHERE id = ?1 AND user_id = ?2 AND status = 'active'
        AND (SELECT COUNT(*) FROM submissions WHERE user_id = ?2 AND claim_id = ?1) >= ?3`,

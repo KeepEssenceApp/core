@@ -30,6 +30,9 @@ import {
 } from "../services/items";
 import { likePattern } from "../services/work";
 
+/** What SQLite says, on D1 and on Node alike, when an item is written without an owner. */
+const NO_OWNER = "NOT NULL constraint failed: items.user_id";
+
 function saveResult(cx: Cx, status: "saved" | "duplicate", itemId: string, key: string, imageStored?: boolean) {
   return {
     status,
@@ -95,14 +98,21 @@ async function save(cx: Cx, answer: Answer): Promise<Result> {
   // "the image", anything else (a PDF, a text file) is "the file". `image_stored` stays the one flag for both.
   const skippedKey = b.kind === "image" ? "saved_image_skipped_quota" : "saved_file_skipped_quota";
   const saved = ok(saveResult(cx, "saved", id, imageStored === false ? skippedKey : "saved", imageStored), 201);
+  // The file's row was read above, and since then the file may have been removed (the last item that held it was
+  // deleted, or the hourly job took a file nothing referred to). The item must not be written with a file that is
+  // gone, and neither must its tag, its count, the key's answer or the reference. So an item that comes with a file
+  // takes its owner from the file's row as it is when this batch runs: with no stored row the value is NULL,
+  // `items.user_id` refuses it, and the batch as a whole writes nothing. A removal looks at `refs` in its own batch
+  // (deleteIfUnreferenced), so either this batch sees the row and takes the reference, or it sees no row and fails.
+  const owner = imageStored ? "(SELECT user_id FROM assets WHERE id = ? AND user_id = ? AND status = 'stored')" : "?";
   const statements = [
     env.DB.prepare(
       `INSERT INTO items (id, user_id, kind, url, url_key, title, title_from, site, opening, body, asset_id, source, content_unavailable,
          fetch_state, expiry_days, expires_at, hard_expires_at, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ${owner}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).bind(
       id,
-      user.id,
+      ...(imageStored ? [asset!.id, user.id] : [user.id]),
       b.kind,
       b.url ?? null,
       key,
@@ -135,6 +145,10 @@ async function save(cx: Cx, answer: Answer): Promise<Result> {
       const existing = await env.DB.prepare("SELECT id FROM items WHERE user_id = ? AND url_key = ? AND archived_at IS NULL").bind(user.id, key).first<{ id: string }>();
       if (existing) return ok(saveResult(cx, "duplicate", existing.id, "duplicate"));
     }
+    // The file went between the read and this batch: nothing was written, and the answer is the one a save gets
+    // when the file is already gone as it starts. The key is given back by idempotent(), so the client can save
+    // again under it once the file is uploaded again.
+    if (imageStored && String(e).includes(NO_OWNER)) throw err("bad_request", "没有这个附件。", "There is no such attachment.");
     throw e;
   }
   if (fetchNeeded) {
@@ -303,7 +317,17 @@ export const updateItem: Handler = async (cx) => {
   return ok(await detail(cx, item.id));
 };
 
-/** Statements that remove an item and everything that hangs on it. Its digest line first keeps what the user had done with it. */
+/**
+ * Statements that remove an item and everything that hangs on it. Its digest line first keeps what the user had done with it.
+ *
+ * The item's reference to its file comes off here too, in the statement before the one that deletes the item's row:
+ * the file is the one that row names as the batch runs, so the reference comes off exactly when this batch is the
+ * one that removes the row. Whoever calls this has read the item earlier, and another removal of the same item (the
+ * same DELETE sent twice, or the hourly clean-up) may have run since: then there is no row any more, this batch
+ * deletes nothing, and it takes nothing off the file either. Taken off by what the caller had read, the reference
+ * of another item that shares the file went with it, and the file was removed from under that item (core#69).
+ * The caller still asks deleteIfUnreferenced about the file afterwards, which looks at `refs` itself.
+ */
 export function purgeItemStatements(env: Env, userId: string, itemId: string): D1PreparedStatement[] {
   return [
     keepHandledLines(env, "i.id = ?1 AND i.user_id = ?2", itemId, userId),
@@ -312,6 +336,11 @@ export function purgeItemStatements(env: Env, userId: string, itemId: string): D
     env.DB.prepare("DELETE FROM deep_read_queue WHERE user_id = ? AND item_id = ?").bind(userId, itemId),
     env.DB.prepare("DELETE FROM deep_dive_requests WHERE user_id = ? AND item_id = ?").bind(userId, itemId),
     env.DB.prepare("DELETE FROM submissions WHERE user_id = ? AND ref = ? AND kind <> 'digest'").bind(userId, itemId),
+    env.DB.prepare("UPDATE assets SET refs = MAX(0, refs - 1) WHERE user_id = ? AND id = (SELECT asset_id FROM items WHERE user_id = ? AND id = ?)").bind(
+      userId,
+      userId,
+      itemId,
+    ),
     env.DB.prepare("DELETE FROM items WHERE user_id = ? AND id = ?").bind(userId, itemId),
   ];
 }
@@ -321,9 +350,7 @@ export const deleteItem: Handler = async (cx) => {
   const item = await liveItem(cx.env, cx.user!.id, cx.path.id);
   if (!item) throw err("not_found");
   if ((cx.env.DELETE_COPIES_ON_USER_DELETE ?? "true") !== "false") {
-    const statements = purgeItemStatements(cx.env, cx.user!.id, item.id);
-    if (item.asset_id) statements.push(refStatement(cx.env, cx.user!.id, item.asset_id, -1));
-    await cx.env.DB.batch(statements);
+    await cx.env.DB.batch(purgeItemStatements(cx.env, cx.user!.id, item.id));
     if (item.asset_id) await deleteIfUnreferenced(cx.env, cx.user!.id, item.asset_id);
     // The row is gone, so the minute job could never find the job again: the runner is told now.
     if (item.fetch_job) {

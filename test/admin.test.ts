@@ -207,6 +207,10 @@ describe("admin overview", () => {
     // Half of a pair is not "configured".
     const half = await admin(makeEnv({ RESEND_API_KEY: "k", VAPID_PUBLIC_KEY: "p" }), "GET", "/admin/overview");
     expect(half.json.config).toMatchObject({ mail_configured: false, push_configured: false });
+    // The web app's version is there only when the server knows it (Node, from the web directory's version.json).
+    expect(full.json.config).not.toHaveProperty("web_version");
+    const withWeb = await admin(makeEnv({ WEB_VERSION: "1.12.15" }), "GET", "/admin/overview");
+    expect(withWeb.json.config.web_version).toBe("1.12.15");
   });
 });
 

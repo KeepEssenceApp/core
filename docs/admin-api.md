@@ -51,7 +51,9 @@ before: the model's name when both jobs use the same one, otherwise both named
 (`claude-haiku-5-5 (triage), claude-sonnet-5-5 (analysis, digest)`). `model_configured` is true when `LLM_API_KEY` is set,
 `mail_configured` when both `RESEND_API_KEY` and `EMAIL_FROM` are, `push_configured` when both
 VAPID keys are. `version` is the variable `CORE_VERSION` when it is set, otherwise the version in
-`package.json`. No secret is ever returned.
+`package.json`. `web_version` is the version of the web app the server answers with, as the
+`version.json` of its web directory says it; the field is absent when the server does not know it
+(on Workers, or a web directory without that file). No secret is ever returned.
 
 ## Invitations
 
