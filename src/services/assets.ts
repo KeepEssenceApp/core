@@ -169,7 +169,9 @@ export function hasRoom(storage: Storage): boolean {
  * across a call to the file store. Stopped between the two steps, this order leaves an object no row names, which
  * costs disk and is written over by the next upload of the same bytes; the other order left a row whose file was gone.
  * Nothing collects such an object afterwards: cleanAssets goes by the rows, and this one has none. When the file
- * store refuses the delete, ObjectNotDeleted is thrown, so the caller can say that an object was left.
+ * store refuses the delete, ObjectNotDeleted is thrown, so the caller can say that an object was left. When the row
+ * is gone and the question "is there a new row for the same bytes?" fails, the object is not deleted and
+ * SuccessorUnknown is thrown: the caller can say that the row went and the object was kept on purpose.
  */
 export async function deleteIfUnreferenced(env: Env, userId: string, assetId: string): Promise<void> {
   const asset = await env.DB.prepare("SELECT * FROM assets WHERE id = ? AND user_id = ?").bind(assetId, userId).first<AssetRow>();
@@ -187,7 +189,14 @@ export async function deleteIfUnreferenced(env: Env, userId: string, assetId: st
   if (!removed.meta.changes) return;
   // The key is made of the user and the SHA-256, so the same bytes asked for again since the row went have a new
   // row and the same object: it is that row's now.
-  const successor = await env.DB.prepare("SELECT id FROM assets WHERE user_id = ? AND sha256 = ?").bind(userId, asset.sha256).first();
+  // When that cannot be asked, the object is kept: deleting it could take the file of a row made a moment ago, and
+  // an object left over costs only disk.
+  let successor: unknown;
+  try {
+    successor = await env.DB.prepare("SELECT id FROM assets WHERE user_id = ? AND sha256 = ?").bind(userId, asset.sha256).first();
+  } catch (e) {
+    throw new SuccessorUnknown(errorCode(e), e);
+  }
   if (successor) return;
   try {
     await env.FILES.delete(asset.r2_key);
@@ -218,6 +227,21 @@ export class ObjectNotDeleted extends Error {
   ) {
     super(`stored object not deleted: ${code}`, { cause });
     this.name = "ObjectNotDeleted";
+  }
+}
+
+/**
+ * The asset's row and its bytes in the quota are gone, and whether the same bytes have a new row since could not be
+ * read, so the object was left where it is. The message has the error's code only (errorCode); the error itself is
+ * in `cause`.
+ */
+export class SuccessorUnknown extends Error {
+  constructor(
+    readonly code: string,
+    cause: unknown,
+  ) {
+    super(`stored object kept, new row for the same bytes not known: ${code}`, { cause });
+    this.name = "SuccessorUnknown";
   }
 }
 
