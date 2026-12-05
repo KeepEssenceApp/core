@@ -1035,7 +1035,8 @@ case "$*" in
     [ -z "\${REFUSE_PROXY:-}" ] || refuse "driver failed programming external connectivity: port is already allocated"
     put app running caddy:2.11.9-alpine ;;
   "compose "*" up -d "*)
-    among "\${REFUSE_START:-}" "$KE_TAG" && refuse "failed to set up container networking"
+    # As docker does: the container is made anew, and it is the start that is refused.
+    among "\${REFUSE_START:-}" "$KE_TAG" && { put "$svc" created "keepessence-core:$KE_TAG"; refuse "failed to set up container networking"; }
     put "$svc" running "keepessence-core:$KE_TAG" ;;
   "compose "*" stop "*) [ -f "$S/$svc.state" ] && [ "$(cat "$S/$svc.state")" != created ] && put "$svc" exited ;;
   "compose "*" rm -f "*) rm -f "$S/$svc.state" "$S/$svc.image" ;;
@@ -1172,7 +1173,9 @@ describe("deploy/upgrade.sh --stop-first, when docker refuses the new one", () =
       expect(r.err).toContain("the requests held meanwhile were answered 502. deploy/.env is unchanged");
       expect(r.err).not.toContain("NOTHING SERVES");
       expect([s.state("core-blue"), s.image("core-blue"), s.upstream(), readFileSync(s.envFile, "utf8")]).toEqual(["running", "keepessence-core:abc1234", "to core-blue:8801\n", env]);
-      expect(s.state("core-green")).not.toBe("running");
+      // The new colour's container was last made for a start docker refused: it never ran, and is gone.
+      expect(s.state("core-green")).toBe("");
+      expect(s.acts()).toContain("KE_TAG=def5678 compose rm -f core-green");
       // The proxy first, then the old one: what arrives in between is held for it.
       const acts = s.acts();
       const back = acts.lastIndexOf("KE_TAG=def5678 compose exec -T app caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile");
@@ -1206,6 +1209,10 @@ describe("deploy/upgrade.sh --stop-first, when docker refuses the new one", () =
     expect(never.status).toBe(1);
     expect(never.err).not.toContain("started again as it was and answers");
     expect(never.err).toContain("The proxy was sent back to core-blue, and core-blue answers in its container, but no request through the proxy was answered 200 in time (see 'logs app'). NOTHING SERVES");
+    // A new colour that ran and did not answer (on the image before too, here) stays, stopped, for its log.
+    const ran = upgradeStage("blue");
+    ran.run(["--stop-first", "def5678"], { SILENT: "all", KE_UPGRADE_WAIT: "1" });
+    expect([ran.state("core-green"), ran.acts().some((c) => c.includes(" rm "))]).toEqual(["exited", false]);
     const back = /\nback_on_the_old_one\(\) \{\n([\s\S]*?)\n\}\n/.exec(upgrade)![1]!;
     expect(back.indexOf("until through_the_proxy; do")).toBeGreaterThan(back.indexOf('wait_until_it_answers "$old" "$until"'));
   });
@@ -1264,6 +1271,8 @@ describe("deploy/upgrade.sh: the image before is the one the container has, and 
     const refused = o.run(["def5678"], { REFUSE_START: "def5678" });
     expect(refused.err).toContain("core-blue (abc1234) served all along; nothing was changed");
     expect(readFileSync(o.envFile, "utf8")).toBe("KE_TAG=zzz9999\nKE_UID=10001\nCOMPOSE_PROFILES=blue\n");
+    // The container docker refused to start is not left behind.
+    expect([o.state("core-green"), o.acts().at(-1)]).toEqual(["", "KE_TAG=def5678 compose rm -f core-green"]);
 
     // The move from the layout before the proxy: the image app had, behind the proxy and as app alike.
     const l = upgradeStage("before");
@@ -1387,10 +1396,9 @@ describe("deploy/upgrade.sh, the move from the layout before the proxy, when the
       // From the file of that layout, on the tag app had (not the one asked for), and it was the last thing done.
       expect(s.acts().at(-1)).toBe("KE_TAG=abc1234 compose[layout-before.yml] up -d --no-deps --force-recreate app");
       expect([s.state("app"), s.image("app"), readFileSync(s.envFile, "utf8")]).toEqual(["running", "keepessence-core:abc1234", env]);
-      // A core-blue that was only made, or that docker refused to start, is gone; one that ran stays, stopped,
-      // for its log.
-      expect(s.state("core-blue")).toBe(what === "core-blue answers on neither image" ? "exited" : "");
-      expect(s.acts().includes("KE_TAG=def5678 compose rm -f core-blue")).toBe(what !== "core-blue answers on neither image");
+      // A core-blue that was only made, or that docker refused to start, is gone.
+      expect(s.state("core-blue")).toBe("");
+      expect(s.acts()).toContain("KE_TAG=def5678 compose rm -f core-blue");
       // No proxy reads the upstream now: --live does not name a colour, and the next run sees the layout before.
       expect(s.upstream()).toBeNull();
       expect(s.run(["--live"]).err).toContain("nothing serves yet");

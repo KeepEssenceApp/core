@@ -321,6 +321,7 @@ back_on_the_image_before() {
 # started again: the container it was, on the image and the directories it had.
 back_on_the_old_one() {
   quiet compose stop "core-$new" || true
+  forget_unstarted
   local moved=1 until
   point "$old" || moved=0
   quiet compose start "core-$old" || { why="could not be started again"; return 1; }
@@ -352,9 +353,10 @@ back_on_the_layout_before() {
     sleep 1
   done
 }
-# The container can_be_made left, when the run ends before it was ever started: it is removed. It has no log and
-# never starts by itself, but `ps -a` would show a core-$new "created" that nothing accounts for. One that was
-# started stays, stopped: its log says why it did not come up.
+# The container of core-$new that was made (by can_be_made, or by a start docker refused) and never started,
+# when the run ends without it: it is removed. It has no log and never starts by itself, but `ps -a` would show
+# a core-$new "created" that nothing accounts for. One that was started stays, stopped: its log says why it did
+# not come up.
 forget_unstarted() { [ "$(state "core-$new")" != created ] || quiet compose rm -f "core-$new" || true; }
 # Asked before anything is stopped: docker makes core-$new's container on $tag and does not start it. What it
 # says when it refuses is shown.
@@ -432,7 +434,8 @@ elif [ "$stop_first" = 1 ]; then
     if [ -n "$before" ]; then second="and on $before it $why"; else second="and the image before $why"; fi
     if [ -n "$old" ]; then
       if back_on_the_old_one; then
-        die "core-$new on $tag $failed, $second. The proxy is back on core-$old, which is started again as it was and answers, $((SECONDS - held_since)) s after it stopped; the requests held meanwhile were answered 502. deploy/.env is unchanged. If $tag ran a migration before it failed, core-$old is now on the changed database"
+        if [ "$old_runs" = 1 ]; then stopped_for="$((SECONDS - held_since)) s after it stopped"; else stopped_for="though it was not running when this began"; fi
+        die "core-$new on $tag $failed, $second. The proxy is back on core-$old, which is started again as it was and answers, $stopped_for; the requests held meanwhile were answered 502. deploy/.env is unchanged. If $tag ran a migration before it failed, core-$old is now on the changed database"
       fi
       die "core-$new on $tag $failed, $second. The proxy was sent back to core-$old, and core-$old $why. NOTHING SERVES. See 'logs core-$old' and 'logs core-$new'"
     fi
@@ -450,6 +453,7 @@ else
   # docker refuses to start it at all (the directory to mount is not there, for one): its own words are above.
   if ! start_new; then
     quiet compose stop "core-$new" || true
+    forget_unstarted
     refused="core-$new could not be started on $tag${web:+ with the web app of $web} (what docker said is above; a directory that is not there reads \"bind source path does not exist\")"
     if [ "$old_runs" = 1 ]; then
       die "$refused. core-$old ($before) served all along; nothing was changed"
