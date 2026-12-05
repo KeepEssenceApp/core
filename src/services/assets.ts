@@ -1,7 +1,7 @@
 // Files in R2. Upload and download addresses point at the core itself and are signed with
 // SIGNING_KEY (HMAC-SHA-256); an upload address is locked to its byte count and type.
 import { HOUR, MINUTE, now } from "../clock";
-import { signingKey, type Env } from "../env";
+import { LIMITS, signingKey, type Env } from "../env";
 import { hmacHex, safeEqual, truncate } from "../util";
 
 export const UPLOAD_MINUTES = 10;
@@ -104,6 +104,59 @@ export function headerMatches(bytes: Uint8Array, type: string): boolean {
 /** Statement: one more reference to a stored asset. */
 export function refStatement(env: Env, userId: string, assetId: string, delta: 1 | -1): D1PreparedStatement {
   return env.DB.prepare("UPDATE assets SET refs = MAX(0, refs + ?) WHERE id = ? AND user_id = ?").bind(delta, assetId, userId);
+}
+
+/**
+ * Does the stored file `a` count towards the quota (core#97)? It does when the user can still see it: an item the
+ * user still has refers to it, or a note does, or nothing refers to it yet (uploaded, waiting for its item; a day
+ * later the hourly job takes it). A file left with archived items only does not count: the user cannot see those
+ * items and cannot delete them, so deleting everything in sight would otherwise leave the storage full. Nothing is
+ * removed for it: the row, the object and `users.storage_bytes` (what is on disk) stay as they are until the
+ * archived copies go (cleanArchive).
+ *
+ * `?1` is the user. The two lists are made once per statement, each from an index that starts with the user
+ * (`items_live`, `notes_user`), and `assets` is read by its own (`user_id`, `sha256`): no table is read whole.
+ * Notes keep their files as a JSON list; the ones with none are passed by before the list is opened.
+ */
+const COUNTS = `(a.refs = 0
+  OR a.id IN (SELECT asset_id FROM items WHERE user_id = ?1 AND archived_at IS NULL AND asset_id IS NOT NULL)
+  OR a.id IN (SELECT j.value FROM notes n, json_each(n.asset_ids) j WHERE n.user_id = ?1 AND n.asset_ids <> '[]'))`;
+
+export interface Storage {
+  /** Bytes that count towards the quota now. */
+  used: number;
+  /** Bytes of the files asked about that are stored and do not count now: what using them would add. */
+  more: number;
+}
+
+/** The statement of storageOf for `files` files asked about: `?1` is the user, the files follow. */
+export function storageSql(files: number): string {
+  const asked = files ? `a.id IN (${Array.from({ length: files }, (_, i) => `?${i + 2}`).join(",")})` : "0";
+  // The inner SELECT is kept as it is written (MATERIALIZED): folded into the outer one, the two lists of COUNTS
+  // would be made once for each of the two sums.
+  return `WITH f AS MATERIALIZED (SELECT a.bytes AS bytes, ${COUNTS} AS c, ${asked} AS asked FROM assets a WHERE a.user_id = ?1 AND a.status = 'stored')
+     SELECT COALESCE(SUM(CASE WHEN c THEN bytes ELSE 0 END), 0) AS used, COALESCE(SUM(CASE WHEN NOT c AND asked THEN bytes ELSE 0 END), 0) AS more FROM f`;
+}
+
+/**
+ * The bytes that count towards the user's quota, read now, and what the stored files `assetIds` would add to them
+ * (those among them that count already add nothing). The quota check and the number shown to the user both come
+ * from here, so they cannot disagree. Read each time: the number moves when an item expires, with no request of
+ * the user's in between.
+ */
+export async function storageOf(env: Env, userId: string, assetIds: string[] = []): Promise<Storage> {
+  const row = await env.DB.prepare(storageSql(assetIds.length))
+    .bind(userId, ...assetIds)
+    .first<Storage>();
+  return { used: row?.used ?? 0, more: row?.more ?? 0 };
+}
+
+/**
+ * Is there room for what the files asked about would add? Files that count already add nothing and always have
+ * room, also when what counts is over the quota (it can be: nothing is locked between the check and the write).
+ */
+export function hasRoom(storage: Storage): boolean {
+  return storage.more === 0 || storage.used + storage.more <= LIMITS.storage_quota_bytes;
 }
 
 /**

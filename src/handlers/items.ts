@@ -5,7 +5,7 @@ import { err } from "../errors";
 import { NO_CONTENT, ok, type Cx, type Handler, type ItemRow, type Result } from "../types";
 import { decodeCursor, encodeCursor, firstSentence, iso, newId, parseJson, sha256Hex, truncate } from "../util";
 import { listAssistants } from "../services/accounts";
-import { assetText, deleteIfUnreferenced, isTextType, refStatement, type AssetRow } from "../services/assets";
+import { assetText, deleteIfUnreferenced, hasRoom, isTextType, refStatement, storageOf, type AssetRow } from "../services/assets";
 import { keepHandledLines } from "../services/digests";
 import { cancelJob } from "../services/fetchers";
 import { idempotent, rateLimit, type Answer } from "../services/guard";
@@ -100,6 +100,12 @@ async function save(cx: Cx, answer: Answer): Promise<Result> {
     // The code is `bad_request` and no other: the clients already out end a save on it, and would send the save
     // again and again on another.
     if (asset.status === "over_quota") throw err("bad_request", NO_ROOM[b.kind].zh, NO_ROOM[b.kind].en);
+    // Stored, but left with archived items only, its bytes stopped counting, and this save would make them count
+    // again (core#97). POST /v1/assets answers `stored` for such a file without taking anything, so the room is
+    // asked about here, with what counts now; no room, and the save is refused like the one above. A file that
+    // counts already adds nothing and is saved however full the storage is.
+    const storage = await storageOf(env, user.id, [asset.id]);
+    if (!hasRoom(storage)) throw err("bad_request", NO_ROOM[b.kind].zh, NO_ROOM[b.kind].en);
     imageStored = true;
     // A text file is read here, once: its content is the item's body, so that triage and every
     // assistant get the text itself (QA #20). Images and PDFs stay files.

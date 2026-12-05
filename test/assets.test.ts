@@ -3,7 +3,7 @@ import { advance, HOUR, MINUTE } from "../src/clock";
 import { runHourly } from "../src/cron";
 import { deleteIfUnreferenced } from "../src/services/assets";
 import type { Env } from "../src/env";
-import { call, connectDevice, db, idem, makeEnv, saveText, signIn } from "./helpers";
+import { call, connectDevice, db, fillStorage, idem, makeEnv, saveText, signIn } from "./helpers";
 
 const PNG = (extra: number[] = [1, 2, 3]) => new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, ...extra]);
 
@@ -131,7 +131,7 @@ describe("K7 attachments", () => {
   it("K7 attachments: over quota the item is not saved, whatever else the request carries: 400 bad_request, and no item, no tag, no count of a save", async () => {
     const env = makeEnv();
     const ann = await signIn(env);
-    await env.DB.prepare("UPDATE users SET storage_bytes = ? WHERE id = ?").bind(1024 * 1024 * 1024 - 5, ann.userId).run();
+    await fillStorage(env, ann.userId, 1024 * 1024 * 1024 - 5);
     const up = await ask(env, ann.token, PNG());
     // Asking to upload is answered 200 as before: the clients already out repeat that step for as long as it fails.
     expect(up.status).toBe(200);
@@ -201,7 +201,7 @@ describe("K7 attachments: the storage quota sentence follows the kind of the ite
   it("a PDF over quota is not saved and is told the file did not fit, in both languages", async () => {
     const env = makeEnv();
     const ann = await signIn(env);
-    await env.DB.prepare("UPDATE users SET storage_bytes = ? WHERE id = ?").bind(QUOTA - 5, ann.userId).run();
+    await fillStorage(env, ann.userId, QUOTA - 5);
     const up = await ask(env, ann.token, PDF(), "application/pdf");
     expect(up.json.status).toBe("over_quota");
     expect(up.json.upload_url).toBeUndefined();
@@ -220,7 +220,7 @@ describe("K7 attachments: the storage quota sentence follows the kind of the ite
   it("a picture over quota is not saved and is told the image did not fit, in both languages", async () => {
     const env = makeEnv();
     const ann = await signIn(env);
-    await env.DB.prepare("UPDATE users SET storage_bytes = ? WHERE id = ?").bind(QUOTA - 5, ann.userId).run();
+    await fillStorage(env, ann.userId, QUOTA - 5);
     const up = await ask(env, ann.token, PNG());
     expect(up.json.status).toBe("over_quota");
     for (const lang of ["zh", "en"] as const) {
@@ -236,7 +236,7 @@ describe("K7 attachments: the storage quota sentence follows the kind of the ite
   it("a text file over quota is a file too: the file sentence, and nothing is saved", async () => {
     const env = makeEnv();
     const ann = await signIn(env);
-    await env.DB.prepare("UPDATE users SET storage_bytes = ? WHERE id = ?").bind(QUOTA - 5, ann.userId).run();
+    await fillStorage(env, ann.userId, QUOTA - 5);
     const up = await ask(env, ann.token, new TextEncoder().encode("synthetic notes\n"), "text/markdown");
     expect(up.json.status).toBe("over_quota");
     const refused = await saveAs(env, ann.token, "en", { kind: "file", asset_id: up.json.asset_id, title: "notes.md" });
@@ -250,7 +250,7 @@ describe("K7 attachments: the storage quota sentence follows the kind of the ite
     // "Not saved: {reason}". A sentence that opened with those words would say them twice.
     const env = makeEnv();
     const ann = await signIn(env);
-    await env.DB.prepare("UPDATE users SET storage_bytes = ? WHERE id = ?").bind(QUOTA - 5, ann.userId).run();
+    await fillStorage(env, ann.userId, QUOTA - 5);
     const picture = (await ask(env, ann.token, PNG())).json.asset_id;
     const pdf = (await ask(env, ann.token, PDF(), "application/pdf")).json.asset_id;
     const failed = (await call(env, "GET", "/v1/meta")).json.shared_rules.save_messages.failed;
@@ -272,7 +272,7 @@ describe("K7 attachments: the storage quota sentence follows the kind of the ite
     const env = makeEnv();
     const ann = await signIn(env);
     const bytes = PNG();
-    await env.DB.prepare("UPDATE users SET storage_bytes = ? WHERE id = ?").bind(QUOTA - 5, ann.userId).run();
+    await fillStorage(env, ann.userId, QUOTA - 5);
     const up = await ask(env, ann.token, bytes);
     expect(up.json.status).toBe("over_quota");
     const key = idem();
@@ -293,7 +293,7 @@ describe("K7 attachments: the storage quota sentence follows the kind of the ite
     expect(await items(env, ann.userId)).toEqual([]);
 
     // Room is made. Asked again, the same bytes get an upload address under the same id.
-    await env.DB.prepare("UPDATE users SET storage_bytes = 0 WHERE id = ?").bind(ann.userId).run();
+    await fillStorage(env, ann.userId, 0);
     const again = await ask(env, ann.token, bytes);
     expect(again.json).toMatchObject({ asset_id: up.json.asset_id, status: "upload" });
     expect((await call(env, "PUT", again.json.upload_url, { raw: bytes, headers: { "content-type": "image/png" } })).status).toBe(204);
@@ -326,7 +326,7 @@ describe("K7 attachments: the storage quota sentence follows the kind of the ite
     const env = makeEnv();
     const bytes = PDF();
     const fits = await signIn(env, "fits@example.com");
-    await env.DB.prepare("UPDATE users SET storage_bytes = ? WHERE id = ?").bind(QUOTA - bytes.byteLength, fits.userId).run();
+    await fillStorage(env, fits.userId, QUOTA - bytes.byteLength);
     const exact = await upload(env, fits.token, bytes, "application/pdf");
     expect(exact.done.status).toBe(204);
     const stored = await saveAs(env, fits.token, "en", { kind: "file", asset_id: exact.id });
@@ -334,7 +334,7 @@ describe("K7 attachments: the storage quota sentence follows the kind of the ite
     expect((await db(env, "SELECT storage_bytes FROM users WHERE id = ?", fits.userId))[0].storage_bytes).toBe(QUOTA);
 
     const short = await signIn(env, "short@example.com");
-    await env.DB.prepare("UPDATE users SET storage_bytes = ? WHERE id = ?").bind(QUOTA - bytes.byteLength + 1, short.userId).run();
+    await fillStorage(env, short.userId, QUOTA - bytes.byteLength + 1);
     const up = await ask(env, short.token, bytes, "application/pdf");
     expect(up.json.status).toBe("over_quota");
     const refused = await saveAs(env, short.token, "en", { kind: "file", asset_id: up.json.asset_id });
@@ -807,7 +807,7 @@ describe("K7 attachments: a removal and another request at the same time", () =>
     const id = await announced(env, ann.token, bytes);
     // Since the first ask other files have filled the quota to 5 bytes short of it: the second ask is over quota.
     const used = 1024 * 1024 * 1024 - 5;
-    await env.DB.prepare("UPDATE users SET storage_bytes = ? WHERE id = ?").bind(used, ann.userId).run();
+    await fillStorage(env, ann.userId, used);
     const again = await ask(whileAsking(env, () => complete(env, ann.token, id)), ann.token, bytes);
     expect(again.json).toEqual({ asset_id: id, status: "stored" });
     expect(await stored(env, id)).toEqual([{ status: "stored", bytes: bytes.byteLength, content_type: "image/png" }]);
@@ -845,7 +845,7 @@ describe("K7 attachments: a removal and another request at the same time", () =>
   // with the row as that statement left it. So two asks for one new file share one row, and an ask whose row went
   // away after it was read gets a row that is there. `whileAsking` places the other request after the ask's read,
   // whatever that read found.
-  const rows = (env: Env, userId: string) => db(env, "SELECT id, status FROM assets WHERE user_id = ?", userId);
+  const rows = (env: Env, userId: string) => db(env, "SELECT id, status FROM assets WHERE user_id = ? AND id NOT LIKE 'fil_filler_%'", userId);
   const put = (env: Env, url: string, bytes: Uint8Array) => call(env, "PUT", url, { raw: bytes, headers: { "content-type": "image/png" } });
   const QUOTA = 1024 * 1024 * 1024;
 
@@ -904,7 +904,7 @@ describe("K7 attachments: a removal and another request at the same time", () =>
     const ann = await signIn(env);
     const bytes = PNG();
     const used = QUOTA - 5;
-    await env.DB.prepare("UPDATE users SET storage_bytes = ? WHERE id = ?").bind(used, ann.userId).run();
+    await fillStorage(env, ann.userId, used);
     let first: any;
     const second = await ask(
       whileAsking(env, async () => {
@@ -977,7 +977,7 @@ describe("K7 attachments: a removal and another request at the same time", () =>
     // it, so the second ask is over quota; the row it has read is cleared before it writes.
     const old = (await ask(env, ann.token, bytes)).json.asset_id;
     const used = QUOTA - 5;
-    await env.DB.prepare("UPDATE users SET storage_bytes = ? WHERE id = ?").bind(used, ann.userId).run();
+    await fillStorage(env, ann.userId, used);
     const again = await ask(whileAsking(env, () => deleteIfUnreferenced(env, ann.userId, old)), ann.token, bytes);
     expect(again.status).toBe(200);
     expect(again.json).toEqual({ asset_id: again.json.asset_id, status: "over_quota" });

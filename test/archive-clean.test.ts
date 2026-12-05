@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { advance, DAY, HOUR, now } from "../src/clock";
 import { ARCHIVE_CLEAN_PER_RUN, archiveRetention, cleanArchive, runHourly } from "../src/cron";
 import type { Env } from "../src/env";
-import { ADMIN, call, db, idem, makeEnv, PNG, saveText, sha, signIn, type Session } from "./helpers";
+import { ADMIN, call, db, fillStorage, idem, makeEnv, PNG, saveText, sha, signIn, type Session } from "./helpers";
 
 const KEPT = { DELETE_COPIES_ON_USER_DELETE: "false", ARCHIVE_RETENTION_DAYS: "7" };
 const QUOTA = 1024 * 1024 * 1024;
@@ -60,7 +60,7 @@ async function backlog(env: Env, token: string, count: number): Promise<string[]
 afterEach(() => vi.restoreAllMocks());
 
 describe("archive clean-up (core#72)", () => {
-  it("an item with a file: the item and what hangs on it go, the file's last reference comes off, its row and bytes go, and the quota has the room back", async () => {
+  it("an item with a file: the item and what hangs on it go, the file's last reference comes off, its row and bytes go, and the disk has the room back", async () => {
     const env = makeEnv(KEPT);
     const ann = await signIn(env);
     const bytes = PNG([7, 2, 1]);
@@ -69,14 +69,15 @@ describe("archive clean-up (core#72)", () => {
     await call(env, "PATCH", `/v1/items/${itemId}`, { token: ann.token, body: { tags: ["tea"] } });
     expect((await db(env, "SELECT item_id FROM item_tags WHERE item_id = ?", itemId)).length).toBeGreaterThan(0);
     expect((await remove(env, ann.token, itemId)).status).toBe(204);
-    // Out of sight, the copy keeps its file and its bytes stay counted.
+    // Out of sight, the copy keeps its file, and its bytes stay on disk (`storage_bytes`). They stopped counting
+    // towards the quota when the item went out of sight (core#97): with the disk 5 bytes short of the quota, a
+    // file of the same size is let in at once, before the copy is cleaned.
     expect(await file(env, assetId)).toEqual([{ refs: 1, status: "stored" }]);
     expect(await counted(env, ann.userId)).toBe(bytes.byteLength);
-    // The account is 5 bytes short of full besides this file: the same size again does not fit.
-    await db(env, "UPDATE users SET storage_bytes = ? WHERE id = ?", QUOTA - 5, ann.userId);
+    await fillStorage(env, ann.userId, QUOTA - 5);
     const other = PNG([9, 9, 9]);
-    expect((await ask(env, ann.token, other)).json.status).toBe("over_quota");
-    await db(env, "DELETE FROM assets WHERE status = 'over_quota'");
+    expect((await ask(env, ann.token, other)).json.status).toBe("upload");
+    await db(env, "DELETE FROM assets WHERE status = 'pending'");
 
     const said = listen();
     advance(7 * DAY - HOUR);

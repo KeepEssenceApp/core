@@ -280,6 +280,16 @@
 - 以前超额时存下的空条目没有动。
 验证方式：本机自动测试（`test/assets.test.ts`，Workers 和 Node 两套都跑；把 `items.ts` 换回 `85191ab` 的，这份测试有 9 条不过）。线上没有验过。
 
+**额度只算用户还看得见的（core#97）**
+现象：到期收起的图还占额度。用户照提示把看得见的图都删了，空间可能还是满的；收起的条目他看不见也删不了。
+现在怎么做：占额度的字节每次现算（`src/services/assets.ts` 的 `storageOf`）：`stored` 的附件里，被一条在世条目或一条笔记引用着的，加上没有任何引用的（刚传完、等着建条目）；同一个附件算一次。只剩归档条目引用着的不算。额度检查和 `GET /v1/settings` 的 `storage.used_bytes` 出自这一个函数。
+- 什么都不删。`users.storage_bytes` 的意思没变：盘上实际占的，含归档副本，后台看的还是它。它不再用来查额度，所以测试里只改 `storage_bytes` 填不满一个账户了，用 `test/helpers.ts` 的 `fillStorage`（补一行真的附件）。
+- 只剩归档引用的文件再存一次，要像新文件一样放得下。`POST /v1/assets` 对它不写任何东西：放得下回 `stored`，放不下回 `over_quota`，行还是 `stored`（比较用行里的 `bytes`，不用这次报的）。真正挡的是存入那一步：`saveItem` 和带附件的 `createNote` 各自再查一次，放不下回 400 `bad_request`，什么都不写，键不记。一条笔记的附件合起来查一次。已经占着额度的文件不查，账户多满都照存。
+- 回了 `over_quota` 的这种 id 调 `complete` 回 204（行是 `stored`），不是 409。知道，接受。
+- 不加锁。检查和写入之间别的请求可以挤进来，最多多出「同时在途的请求数 × 3 MiB」；所以 `used_bytes` 可以比上限大，不封顶，照实给。
+- 查询不整表扫：条目走 `items_live`，笔记走 `notes_user`，附件走 `(user_id, sha256)`。但条目和笔记要读到行里才拿得到 `asset_id` / `asset_ids`，行里有正文，正文越长越慢。本机量的数和要不要加索引见 core#97。
+验证方式：本机自动测试（`test/quota-seen.test.ts`，Workers 和 Node 两套都跑）。线上没有验过。
+
 ## 设计上要记住的
 
 **「这个账户存入过没有」不看月历，看 `daily_counts`（internal-qa#105 F06）**
