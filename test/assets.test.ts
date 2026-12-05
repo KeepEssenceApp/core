@@ -139,7 +139,7 @@ describe("K7 attachments", () => {
     // A title and a text come with the picture: the save is refused whole (core#96).
     const refused = await call(env, "POST", "/v1/items", { token: ann.token, body: { kind: "image", asset_id: up.json.asset_id, text: "Caption of the picture.", title: "A picture" }, idem: idem() });
     expect(refused.status).toBe(400);
-    expect(refused.json).toEqual({ error: { code: "bad_request", message: "Your storage is full and this image won’t fit. Delete a few items with images or files, then save it again." } });
+    expect(refused.json).toEqual({ error: { code: "bad_request", message: "Your storage is full and this image won’t fit. Delete some items with images or files, then save it again." } });
     expect(await db(env, "SELECT id FROM items")).toHaveLength(0);
     expect(await db(env, "SELECT item_id FROM item_tags")).toHaveLength(0);
     expect(await db(env, "SELECT saved FROM daily_counts WHERE saved > 0")).toHaveLength(0);
@@ -172,8 +172,8 @@ describe("K7 attachments: the storage quota sentence follows the kind of the ite
   const PDF = (extra = "synthetic") => new TextEncoder().encode(`%PDF-1.4\n% ${extra}\n%%EOF\n`);
   const SENTENCES = {
     saved: { zh: "已存入。", en: "Saved." },
-    image: { zh: "空间满了，放不下这张图片。删掉几条带图片或文件的，再存一次。", en: "Your storage is full and this image won’t fit. Delete a few items with images or files, then save it again." },
-    file: { zh: "空间满了，放不下这个文件。删掉几条带图片或文件的，再存一次。", en: "Your storage is full and this file won’t fit. Delete a few items with images or files, then save it again." },
+    image: { zh: "空间满了，放不下这张图片。删掉一些带图片或文件的，再存一次。", en: "Your storage is full and this image won’t fit. Delete some items with images or files, then save it again." },
+    file: { zh: "空间满了，放不下这个文件。删掉一些带图片或文件的，再存一次。", en: "Your storage is full and this file won’t fit. Delete some items with images or files, then save it again." },
   };
 
   async function saveAs(env: any, token: string, lang: "zh" | "en", body: Record<string, unknown>, key = idem()) {
@@ -984,7 +984,7 @@ describe("K7 attachments: a removal and another request at the same time", () =>
     // A client that saves with the id it was given is refused for the quota, not told that there is no such file.
     const refused = await saveWith(env, ann.token, again.json.asset_id);
     expect(refused.status).toBe(400);
-    expect(refused.json).toEqual({ error: { code: "bad_request", message: "Your storage is full and this image won’t fit. Delete a few items with images or files, then save it again." } });
+    expect(refused.json).toEqual({ error: { code: "bad_request", message: "Your storage is full and this image won’t fit. Delete some items with images or files, then save it again." } });
     expect(await db(env, "SELECT id FROM items")).toHaveLength(0);
     expect(await counted(env, ann.userId)).toBe(used);
   });

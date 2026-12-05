@@ -37,16 +37,17 @@ const NO_OWNER = "NOT NULL constraint failed: items.user_id";
  * What a save hears when the storage quota had no room for its attachment (core#96): the item is not saved. One
  * sentence for a picture, one for any other file (a PDF, a text file). The web page, the extension and the iOS app
  * show the sentence after their own "Not saved: ", so neither opens with those words. The words are given, not
- * written here: core#96.
+ * written here: core#96, and after it one word by the same hand for every sentence of this kind: 「一些」 / "some"
+ * (it was 「几条」 / "a few").
  */
 const NO_ROOM = {
   image: {
-    zh: "空间满了，放不下这张图片。删掉几条带图片或文件的，再存一次。",
-    en: "Your storage is full and this image won’t fit. Delete a few items with images or files, then save it again.",
+    zh: "空间满了，放不下这张图片。删掉一些带图片或文件的，再存一次。",
+    en: "Your storage is full and this image won’t fit. Delete some items with images or files, then save it again.",
   },
   file: {
-    zh: "空间满了，放不下这个文件。删掉几条带图片或文件的，再存一次。",
-    en: "Your storage is full and this file won’t fit. Delete a few items with images or files, then save it again.",
+    zh: "空间满了，放不下这个文件。删掉一些带图片或文件的，再存一次。",
+    en: "Your storage is full and this file won’t fit. Delete some items with images or files, then save it again.",
   },
 };
 
