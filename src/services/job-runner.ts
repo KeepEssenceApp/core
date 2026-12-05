@@ -6,6 +6,7 @@
 // Nothing is registered here yet: no kind of job exists, so a worker that is switched on (JOBS=1) has nothing to do.
 import { MINUTE, SECOND, now } from "../clock";
 import type { Env } from "../env";
+import { SETTINGS, setting, type SettingName } from "./settings";
 import { JOB_KINDS, doneStatement, failStatements, holderWrite, laterStatement, renewStatement, type JobKinds, type Lane, type Lease } from "./jobs";
 
 /** The switch. Off unless it is "1": then nothing is queued, no worker runs, and the scheduled work is as before. */
@@ -54,20 +55,40 @@ export interface LaneLimits {
 }
 
 /**
- * The lanes and their starting numbers. `model` is 2 until the model's slots exist; `maint` has no job yet.
- * These are to be read from the runtime settings once those are there: one place, `laneLimits`.
+ * The lanes and their starting numbers. The ones the operator can change while the server runs are lines of the
+ * runtime settings (services/settings.ts), and their defaults there are the numbers here.
+ * - `model` is 2 jobs, one per account, until the model's slots exist: then it follows the slots, and that change
+ *   registers its number.
+ * - `maint` has no job yet. `deliver` and `maint` have no jobs of accounts, so their `perUser` limits nothing.
+ * - The leases are not settings.
  */
 export const LANES: Record<Lane, LaneLimits> = {
-  ingest: { limit: 16, perUser: 4, leaseMs: 60 * SECOND },
-  reader: { limit: 2, perUser: 1, leaseMs: 60 * SECOND },
+  ingest: { limit: SETTINGS.jobs_ingest_limit.fallback, perUser: SETTINGS.jobs_ingest_per_user.fallback, leaseMs: 60 * SECOND },
+  reader: { limit: SETTINGS.jobs_reader_limit.fallback, perUser: SETTINGS.jobs_reader_per_user.fallback, leaseMs: 60 * SECOND },
   model: { limit: 2, perUser: 1, leaseMs: 180 * SECOND },
-  deliver: { limit: 8, perUser: 1, leaseMs: 60 * SECOND },
+  deliver: { limit: SETTINGS.jobs_deliver_limit.fallback, perUser: 1, leaseMs: 60 * SECOND },
   maint: { limit: 1, perUser: 1, leaseMs: 10 * MINUTE },
 };
 
-/** The numbers of one lane as they are now. */
-export function laneLimits(_env: Env, lane: Lane, lanes: Record<Lane, LaneLimits> = LANES): LaneLimits {
-  return lanes[lane];
+/** Which runtime setting gives which number of a lane. */
+const LANE_SETTINGS: Partial<Record<Lane, { limit?: SettingName; perUser?: SettingName }>> = {
+  ingest: { limit: "jobs_ingest_limit", perUser: "jobs_ingest_per_user" },
+  reader: { limit: "jobs_reader_limit", perUser: "jobs_reader_per_user" },
+  deliver: { limit: "jobs_deliver_limit" },
+};
+
+/**
+ * The numbers of one lane as they are in force now: the runtime setting where there is one (read at most once in 30
+ * seconds, as every setting), the lane's own number otherwise.
+ */
+export async function laneLimits(env: Env, lane: Lane): Promise<LaneLimits> {
+  const own = LANES[lane];
+  const names = LANE_SETTINGS[lane];
+  return {
+    limit: names?.limit ? await setting(env, names.limit) : own.limit,
+    perUser: names?.perUser ? await setting(env, names.perUser) : own.perUser,
+    leaseMs: own.leaseMs,
+  };
 }
 
 // The wake: a write that queued a job says so after its commit, and the worker of this process looks at once instead

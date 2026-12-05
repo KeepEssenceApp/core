@@ -19,6 +19,7 @@ export interface JobRunnerOptions {
   lookMs?: number;
   kinds?: JobKinds;
   handlers?: JobHandlers;
+  /** Tests: fixed numbers for the lanes, in place of the ones in force (the runtime settings). */
   lanes?: Record<Lane, LaneLimits>;
   /** Tests: called when a run has ended and its row is written. */
   onEnd?: (lease: Lease, end: JobEnd) => void;
@@ -29,7 +30,7 @@ export class JobRunner {
   readonly #env: Env;
   readonly #kinds: JobKinds;
   readonly #handlers: JobHandlers;
-  readonly #lanes: Record<Lane, LaneLimits>;
+  readonly #limits: (lane: Lane) => Promise<LaneLimits>;
   readonly #lookMs: number;
   readonly #onEnd: ((lease: Lease, end: JobEnd) => void) | undefined;
   /** What is being run, by lane: the lease and the run's promise. */
@@ -47,11 +48,12 @@ export class JobRunner {
     this.holder = options.holder ?? `worker-${process.pid}-${Date.now()}`;
     this.#kinds = options.kinds ?? JOB_KINDS;
     this.#handlers = options.handlers ?? JOB_HANDLERS;
-    this.#lanes = options.lanes ?? LANES;
+    const fixed = options.lanes;
+    this.#limits = fixed ? async (lane) => fixed[lane] : (lane) => laneLimits(env, lane);
     this.#lookMs = options.lookMs ?? 1000;
     this.#onEnd = options.onEnd;
-    for (const lane of Object.keys(this.#lanes) as Lane[]) this.#running.set(lane, new Map());
-    this.#inUse = (Object.keys(this.#lanes) as Lane[]).filter((lane) => Object.values(this.#kinds).some((kind) => kind.lane === lane));
+    for (const lane of Object.keys(LANES) as Lane[]) this.#running.set(lane, new Map());
+    this.#inUse = (Object.keys(LANES) as Lane[]).filter((lane) => Object.values(this.#kinds).some((kind) => kind.lane === lane));
     for (const kind of Object.keys(this.#kinds)) {
       if (!this.#handlers[kind]) throw new Error(`the kind of job ${kind} has no handler`);
     }
@@ -94,7 +96,7 @@ export class JobRunner {
         // are put back on their own.
         let toPutBack = await leasesRanOut(this.#env, this.#kinds);
         for (const lane of this.#inUse) {
-          const { limit, perUser, leaseMs } = laneLimits(this.#env, lane, this.#lanes);
+          const { limit, perUser, leaseMs } = await this.#limits(lane);
           const room = limit - this.running(lane);
           if (room <= 0) continue;
           if (!(await jobsDue(this.#env, { lane, perUser }, this.#kinds))) continue;

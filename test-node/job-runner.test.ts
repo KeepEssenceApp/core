@@ -167,6 +167,41 @@ describe("how much a worker takes", () => {
   });
 });
 
+describe("the numbers of the lanes are runtime settings", () => {
+  const save = (body: unknown) => call(env, "PUT", "/admin/assistants/settings", { headers: { authorization: `Bearer ${ADMIN}` }, body });
+
+  it("with nothing set they are the lanes' own; a change applies to the worker of the process that saved it at once", async () => {
+    await queue("t.read", Array.from({ length: 6 }, (_, i) => ({ ref: "r" + i })));
+    const g = gated();
+    // No fixed numbers: this worker reads the ones in force.
+    runner = new JobRunner(env, { kinds: KINDS, handlers: g.handlers, lookMs: 3_600_000, holder: "w1" });
+    await runner.look();
+    expect(runner.running("reader")).toBe(2);
+    expect((await save({ jobs_reader_limit: 5 })).status).toBe(200);
+    await runner.look();
+    expect(runner.running("reader")).toBe(5);
+    // Lowered under what is running: nothing is taken away, and nothing more is taken until there is room again.
+    expect((await save({ jobs_reader_limit: 1 })).status).toBe(200);
+    g.finish(g.running()[0]!.id);
+    await until(() => g.running().length === 4);
+    await runner.look();
+    expect(runner.running("reader")).toBe(4);
+    expect(g.started.length).toBe(5);
+  });
+
+  it("the limit per account as well, and a number out of its range is refused", async () => {
+    const ann = (await signIn(env, "ann@example.com")).userId;
+    await queue("t.page", Array.from({ length: 5 }, (_, i) => ({ userId: ann, ref: "a" + i })));
+    expect((await save({ jobs_ingest_per_user: 2 })).status).toBe(200);
+    expect((await save({ jobs_reader_limit: 7 })).status).toBe(400);
+    expect((await save({ jobs_ingest_limit: 0 })).status).toBe(400);
+    const g = gated();
+    runner = new JobRunner(env, { kinds: KINDS, handlers: g.handlers, lookMs: 3_600_000, holder: "w1" });
+    await runner.look();
+    expect(runner.running("ingest")).toBe(2);
+  });
+});
+
 describe("a worker with nothing to do writes nothing", () => {
   it("sixty looks a second apart, over rows that are not for it: not one commit", async () => {
     const ann = (await signIn(env, "ann@example.com")).userId;
