@@ -3,6 +3,7 @@ import { buildApp, errorResponse } from "./app";
 import { runHourly, runMinute } from "./cron";
 import type { Env } from "./env";
 import { err, pickLang } from "./errors";
+import { logAnswer } from "./services/request-log";
 
 const app = buildApp();
 
@@ -47,7 +48,14 @@ function corsHeaders(env: Env, request: Request, path: string): Record<string, s
   };
 }
 
+/** Answers the request, and says in the log when the answer is 4xx or 5xx (services/request-log.ts). */
 export async function handle(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  const response = await answer(request, env, ctx);
+  logAnswer(request, response.status);
+  return response;
+}
+
+async function answer(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const url = new URL(request.url);
   const lang = pickLang(request.headers.get("accept-language"));
   // HTTPS only. Plain http is redirected (reads) or refused (writes); local development may opt out.
@@ -57,7 +65,7 @@ export async function handle(request: Request, env: Env, ctx: ExecutionContext):
       url.protocol = "https:";
       return new Response(null, { status: 308, headers: { location: url.toString() } });
     }
-    return Response.json(err("bad_request", "只接受 HTTPS。", "HTTPS only.").body(lang), { status: 400 });
+    return errorResponse(err("bad_request", "只接受 HTTPS。", "HTTPS only."), lang, request);
   }
   if (!isCorePath(url.pathname)) {
     // A share from the phone's share sheet normally stops in the web app's service worker.
@@ -67,7 +75,7 @@ export async function handle(request: Request, env: Env, ctx: ExecutionContext):
       return new Response(null, { status: 303, headers: { location: "/share" } });
     }
     if (env.WEB) return env.WEB.fetch(request);
-    return Response.json(err("not_found").body(lang), { status: 404 });
+    return errorResponse(err("not_found"), lang, request);
   }
   const cors = corsHeaders(env, request, url.pathname);
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
@@ -75,7 +83,7 @@ export async function handle(request: Request, env: Env, ctx: ExecutionContext):
   try {
     response = await app.fetch(request, env, ctx);
   } catch (e) {
-    response = errorResponse(e, lang);
+    response = errorResponse(e, lang, request);
   }
   const out = new Response(response.body, response);
   for (const [k, v] of Object.entries(cors)) out.headers.set(k, v);
