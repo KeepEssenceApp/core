@@ -23,7 +23,9 @@ export default defineConfig({
   test: {
     include: ["test/**/*.test.ts", "test-node/**/*.test.ts"],
     testNamePattern: new RegExp(`^(?!(?:${D1_ONLY.map(escape).join("|")})$)`),
-    setupFiles: ["test/setup.ts"],
+    setupFiles: ["test/setup.ts", "test-node/setup.ts"],
+    // Finds the Valkey the tests of test-node/ use, or starts a throwaway one (test-node/valkey-global-setup.ts).
+    globalSetup: ["test-node/valkey-global-setup.ts"],
     testTimeout: 20000,
     pool: "forks",
   },
