@@ -236,6 +236,109 @@ describe("K2 short codes", () => {
     expect((await call(env, "GET", `/v1/device-codes/${late.code}`, { token: late.poll_secret })).status).toBe(410);
   });
 
+  describe("a code of the shortcut that was denied stays (core#113)", () => {
+    const askAs = (env: any, client: string, tier = "save") =>
+      call(env, "POST", "/v1/device-codes", { body: { device_name: "iPhone", client, requested_tier: tier } });
+    const poll = (env: any, c: { code: string; poll_secret: string }) => call(env, "GET", `/v1/device-codes/${c.code}`, { token: c.poll_secret });
+
+    it("K2 short codes: the shortcut's denied code answers denied on day 2, day 31 and day 400, through every hourly clean-up", async () => {
+      const env = makeEnv();
+      const ann = await signIn(env);
+      const code = (await askAs(env, "shortcut")).json;
+      expect((await call(env, "POST", `/v1/device-codes/${code.code}/deny`, { token: ann.token })).status).toBe(204);
+      // Who denied it is not written on the row.
+      expect(await db(env, "SELECT status, client, user_id, device_id FROM device_codes")).toEqual([{ status: "denied", client: "shortcut", user_id: null, device_id: null }]);
+      // A denied code cannot be approved or read any more.
+      expect((await call(env, "POST", `/v1/device-codes/${code.code}/approve`, { token: ann.token, body: {} })).status).toBe(410);
+      expect((await call(env, "GET", `/v1/device-codes/${code.code}/request`, { token: ann.token })).status).toBe(410);
+      let day = 0;
+      for (const target of [2, 31, 400]) {
+        advance((target - day) * DAY);
+        day = target;
+        await runHourly(env);
+        const answer = await poll(env, code);
+        expect([target, answer.status, answer.json]).toEqual([target, 200, { status: "denied" }]);
+      }
+      // Still only for the one who holds the poll_secret.
+      expect((await call(env, "GET", `/v1/device-codes/${code.code}`, { token: "kp_wrong" })).status).toBe(401);
+    });
+
+    it("K2 short codes: the shortcut's denied code still answers denied after the account that denied it is deleted", async () => {
+      const env = makeEnv();
+      const ann = await signIn(env);
+      const code = (await askAs(env, "shortcut")).json;
+      expect((await call(env, "POST", `/v1/device-codes/${code.code}/deny`, { token: ann.token })).status).toBe(204);
+      expect((await call(env, "DELETE", "/v1/account", { token: ann.token, body: { confirm_email: ann.email } })).status).toBe(204);
+      expect(await db(env, "SELECT id FROM users")).toEqual([]);
+      expect((await poll(env, code)).json).toEqual({ status: "denied" });
+      advance(31 * DAY);
+      await runHourly(env);
+      expect((await poll(env, code)).json).toEqual({ status: "denied" });
+    });
+
+    it("K2 short codes: the shortcut's denied code stays whichever tier it asked for, also the short-lived one", async () => {
+      const env = makeEnv();
+      const ann = await signIn(env);
+      const code = (await askAs(env, "shortcut", "read")).json;
+      expect((await call(env, "POST", `/v1/device-codes/${code.code}/deny`, { token: ann.token })).status).toBe(204);
+      advance(400 * DAY);
+      await runHourly(env);
+      expect((await poll(env, code)).json).toEqual({ status: "denied" });
+    });
+
+    it("K2 short codes: another client's denied code answers denied within the day and 410 after it", async () => {
+      const env = makeEnv();
+      const ann = await signIn(env);
+      const codes: any[] = [];
+      for (const client of ["eink", "extension", "web"]) {
+        const asked = await askAs(env, client, "read");
+        expect([client, asked.status]).toEqual([client, 201]);
+        expect((await call(env, "POST", `/v1/device-codes/${asked.json.code}/deny`, { token: ann.token })).status).toBe(204);
+        codes.push(asked.json);
+      }
+      advance(DAY);
+      await runHourly(env);
+      for (const c of codes) expect((await poll(env, c)).json).toEqual({ status: "denied" });
+      advance(11 * MINUTE);
+      await runHourly(env);
+      for (const c of codes) expect((await poll(env, c)).status).toBe(410);
+      expect(await db(env, "SELECT status FROM device_codes")).toEqual([]);
+    });
+
+    it("K2 short codes: the shortcut's other codes go as before: pending and used after a day, approved and not collected after 30", async () => {
+      const env = makeEnv();
+      const ann = await signIn(env);
+      const pending = (await askAs(env, "shortcut")).json;
+      const used = (await askAs(env, "shortcut")).json;
+      const approved = (await askAs(env, "shortcut")).json;
+      const denied = (await askAs(env, "shortcut")).json;
+      for (const c of [used, approved]) expect((await call(env, "POST", `/v1/device-codes/${c.code}/approve`, { token: ann.token, body: {} })).status).toBe(200);
+      expect((await poll(env, used)).json.status).toBe("approved");
+      expect((await call(env, "POST", `/v1/device-codes/${denied.code}/deny`, { token: ann.token })).status).toBe(204);
+      const statuses = async () => (await db(env, "SELECT status FROM device_codes ORDER BY status")).map((r: any) => r.status);
+      expect(await statuses()).toEqual(["approved", "denied", "pending", "used"]);
+
+      // The save code lasts 60 minutes; a day after that the pending and the used one are still there, a bit later gone.
+      advance(DAY + 60 * MINUTE - MINUTE);
+      await runHourly(env);
+      expect(await statuses()).toEqual(["approved", "denied", "pending", "used"]);
+      advance(2 * MINUTE);
+      await runHourly(env);
+      expect(await statuses()).toEqual(["approved", "denied"]);
+      expect((await poll(env, pending)).status).toBe(410);
+      expect((await poll(env, used)).status).toBe(410);
+
+      advance(28 * DAY);
+      await runHourly(env);
+      expect(await statuses()).toEqual(["approved", "denied"]);
+      advance(DAY + 2 * MINUTE);
+      await runHourly(env);
+      expect(await statuses()).toEqual(["denied"]);
+      expect((await poll(env, approved)).status).toBe(410);
+      expect((await poll(env, denied)).json).toEqual({ status: "denied" });
+    });
+  });
+
   it("K2 short codes: the device that waits is listed on day 2 and can be revoked; the code then answers 410", async () => {
     const env = makeEnv();
     const ann = await signIn(env);

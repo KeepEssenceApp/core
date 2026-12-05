@@ -258,9 +258,14 @@ async function cleanTables(env: Env): Promise<void> {
   const t = now();
   await env.DB.batch([
     env.DB.prepare("DELETE FROM login_codes WHERE expires_at <= ?").bind(t),
-    // A code someone approved and the client has not collected yet stays 30 days, with the device made for it;
-    // every other code, and a device without a credential that no such code points at, goes after a day.
-    env.DB.prepare("DELETE FROM device_codes WHERE expires_at <= ? AND (status != 'approved' OR expires_at <= ?)").bind(t - DAY, t - 30 * DAY),
+    // A code someone approved and the client has not collected yet stays 30 days, with the device made for it.
+    // A code of the shortcut that was denied is never removed: the phone may come back any time later, and the
+    // answer `denied` is what makes it drop the page it held back for this code instead of sending it (core#113).
+    // Every other code, and a device without a credential that no approved code points at, goes after a day.
+    env.DB.prepare(
+      `DELETE FROM device_codes WHERE expires_at <= ? AND (status != 'approved' OR expires_at <= ?)
+       AND NOT (status = 'denied' AND client = 'shortcut')`,
+    ).bind(t - DAY, t - 30 * DAY),
     env.DB.prepare(
       `DELETE FROM devices WHERE credential_hash IS NULL AND revoked_at IS NULL AND created_at <= ?
        AND id NOT IN (SELECT device_id FROM device_codes WHERE status = 'approved' AND device_id IS NOT NULL)`,

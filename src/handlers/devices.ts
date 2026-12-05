@@ -130,11 +130,14 @@ export const approveDeviceCode: Handler = async (cx) => {
   return ok(deviceView(device, cx.device!.id, false));
 };
 
+/**
+ * The row does not record who denied it: deleting an account removes every row that carries its `user_id`, and a
+ * denied code of the shortcut has to go on answering `denied` after that (core#113). Nothing reads the column on
+ * a denied row.
+ */
 export const denyDeviceCode: Handler = async (cx) => {
   const row = await pendingCode(cx, "gone");
-  await cx.env.DB.prepare("UPDATE device_codes SET status = 'denied', user_id = ? WHERE code_hash = ? AND status = 'pending'")
-    .bind(cx.user!.id, row.code_hash)
-    .run();
+  await cx.env.DB.prepare("UPDATE device_codes SET status = 'denied' WHERE code_hash = ? AND status = 'pending'").bind(row.code_hash).run();
   return NO_CONTENT;
 };
 
