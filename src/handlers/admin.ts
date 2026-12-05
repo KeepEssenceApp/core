@@ -14,7 +14,7 @@ import { CRON_KEYS } from "../cron";
 import type { Env } from "../env";
 import { err } from "../errors";
 import { releaseAllClaimsStatements } from "../services/accounts";
-import { modelFor, modelInForce, modelSourceFor, ROLE_DEFAULTS, tryModel, type Effort, type ModelRole } from "../services/model";
+import { modelFor, modelsInForce, modelSourceFor, ROLE_DEFAULTS, tryModel, type Effort, type ModelRole } from "../services/model";
 import {
   EFFORT_OPTIONS, loadSettingsRow, loadStoredSettings, MODEL_NAME_MAX, saveSettingsStatements, SETTING_NAMES, SETTINGS, settingSourceWithoutRuntime, settingsSaved, settingsWereSaved,
   settingWithoutRuntime, TEXT_SETTING_NAMES, TEXT_SETTINGS, validSetting, validTextSetting, type SettingDef, type SettingName, type StoredSettings, type TextSettingDef, type TextSettingName,
@@ -540,8 +540,7 @@ const getOverview: AdminHandler = async (env) => {
   // What the two kinds of job really use. `config.model` stays one string for what reads it as before: the model when both
   // jobs use the same one, else both named, so it never shows the sort's model as if it were the analysis's.
   // The pair in force: the runtime setting when there is one, else the environment, else the default.
-  const triage = await modelInForce(env, "triage");
-  const worker = await modelInForce(env, "worker");
+  const { triage, worker } = await modelsInForce(env);
   const modelLabel = triage.model === worker.model ? triage.model : `${triage.model} (triage), ${worker.model} (analysis, digest)`;
   return json({
     users: { total: one(users).total ?? 0, active_7d: one(active7d).n ?? 0, suspended: one(users).suspended ?? 0 },

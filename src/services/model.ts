@@ -2,7 +2,7 @@
 // format, with a hard time limit. Returns null on any failure; the caller then leaves the work
 // for later (or for the core's defaults).
 import { outbound, type Env } from "../env";
-import { textSetting } from "./settings";
+import { textSettings } from "./settings";
 
 export interface ModelReply {
   text: string;
@@ -97,15 +97,24 @@ export function modelSourceFor(env: Env, role: ModelRole): { model: "env" | "def
 }
 
 /**
- * The model and the effort a job really uses: the runtime setting (src/services/settings.ts, changed through
+ * The model and the effort each job really uses: the runtime setting (src/services/settings.ts, changed through
  * PUT /admin/assistants/settings and kept by each process for 30 seconds), then what modelFor gives. With nothing
- * stored it is modelFor, to the letter.
+ * stored it is modelFor, to the letter. All four words come out of one read of the settings, so a model is never
+ * paired with the effort of another save, nor one job's pair shown beside the other job's from a later row.
  */
+export async function modelsInForce(env: Env): Promise<Record<ModelRole, { model: string; effort: Effort }>> {
+  const stored = await textSettings(env);
+  const triage = modelFor(env, "triage");
+  const worker = modelFor(env, "worker");
+  return {
+    triage: { model: stored.llm_model_triage ?? triage.model, effort: (stored.llm_effort_triage as Effort | undefined) ?? triage.effort },
+    worker: { model: stored.llm_model_worker ?? worker.model, effort: (stored.llm_effort_worker as Effort | undefined) ?? worker.effort },
+  };
+}
+
+/** The model and the effort one job really uses (see modelsInForce): the two out of the same read. */
 export async function modelInForce(env: Env, role: ModelRole): Promise<{ model: string; effort: Effort }> {
-  const base = modelFor(env, role);
-  const model = await textSetting(env, role === "triage" ? "llm_model_triage" : "llm_model_worker");
-  const effort = await textSetting(env, role === "triage" ? "llm_effort_triage" : "llm_effort_worker");
-  return { model: model ?? base.model, effort: (effort as Effort | undefined) ?? base.effort };
+  return (await modelsInForce(env))[role];
 }
 
 export function modelConfigured(env: Env): boolean {

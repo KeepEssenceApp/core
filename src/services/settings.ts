@@ -156,9 +156,14 @@ export async function setting(env: Env, name: SettingName): Promise<number> {
   return stored[name] ?? settingWithoutRuntime(env, name);
 }
 
-/** The stored word for `name`, or undefined when there is none: the caller then takes what the environment gives. */
-export async function textSetting(env: Env, name: TextSettingName): Promise<string | undefined> {
-  return (await storedSettings(env))[name];
+/**
+ * The stored words, all of them out of one read of the row (or of what this process remembers of it): undefined
+ * for a name with none, and the caller then takes what the environment gives. Words that belong together (a model
+ * and its effort) are taken from one answer of this, never from two calls: what the process remembers may run out
+ * between two calls, and the second would then come from a newer row than the first.
+ */
+export async function textSettings(env: Env): Promise<Partial<Record<TextSettingName, string>>> {
+  return storedSettings(env);
 }
 
 // True while the row's text is still `?N` (`raw` of loadSettingsRow; no row and `null` are the same).
