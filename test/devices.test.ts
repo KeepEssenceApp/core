@@ -130,6 +130,37 @@ describe("K2 short codes", () => {
     expect(await bare()).toBe(0);
     expect((await call(env, "GET", `/v1/device-codes/${late.code}`, { token: late.poll_secret })).status).toBe(410);
   });
+
+  it("K2 short codes: the device that waits is listed on day 2 and can be revoked; the code then answers 410", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const waiting = (await ask(env, "save")).json;
+    const approved = await call(env, "POST", `/v1/device-codes/${waiting.code}/approve`, { token: ann.token, body: {} });
+    expect(approved.status).toBe(200);
+    advance(2 * DAY);
+    await runHourly(env);
+    const list = await call(env, "GET", "/v1/devices", { token: ann.token });
+    expect(list.json.devices.map((d: any) => d.id).sort()).toEqual([ann.deviceId, approved.json.id].sort());
+    expect((await call(env, "DELETE", `/v1/devices/${approved.json.id}`, { token: ann.token })).status).toBe(204);
+    expect((await call(env, "GET", `/v1/device-codes/${waiting.code}`, { token: waiting.poll_secret })).status).toBe(410);
+    expect((await call(env, "GET", "/v1/devices", { token: ann.token })).json.devices.map((d: any) => d.id)).toEqual([ann.deviceId]);
+  });
+
+  it("K2 short codes: a code left at approving answers 410 to the poll and to a second approval, and goes after a day", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const stuck = (await ask(env)).json;
+    await env.DB.prepare("UPDATE device_codes SET status = 'approving'").run();
+    expect((await call(env, "GET", `/v1/device-codes/${stuck.code}`, { token: stuck.poll_secret })).status).toBe(410);
+    expect((await call(env, "POST", `/v1/device-codes/${stuck.code}/approve`, { token: ann.token, body: {} })).status).toBe(410);
+    // Still there just before the day is over, gone just after: it does not get the 30 days of an approved code.
+    advance(DAY);
+    await runHourly(env);
+    expect(await db(env, "SELECT status FROM device_codes")).toEqual([{ status: "approving" }]);
+    advance(11 * MINUTE);
+    await runHourly(env);
+    expect(await db(env, "SELECT status FROM device_codes")).toEqual([]);
+  });
 });
 
 describe("K3 devices", () => {
@@ -179,6 +210,33 @@ describe("K3 devices", () => {
     const again = await call(env, "POST", "/v1/auth/sessions", { body: { email: ann.email, code: await loginCode(env, ann.email), device_name: "Back again", client: "web", timezone: TZ } });
     expect(again.json.device.tier).toBe("manage");
     expect(again.json.user.id).toBe(ann.userId);
+  });
+
+  // An approved manage code nobody collected leaves a device without a credential: it cannot act, so it is not a
+  // manager. Without `credential_hash IS NOT NULL` in liveManageDevices these end in 200 and 204.
+  it("K3 devices: a manage device nobody collected does not count as a manager, on the same day", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const waiting = (await ask(env, "manage")).json;
+    expect((await call(env, "POST", `/v1/device-codes/${waiting.code}/approve`, { token: ann.token, body: {} })).status).toBe(200);
+    const lowered = await call(env, "PATCH", `/v1/devices/${ann.deviceId}`, { token: ann.token, body: { tier: "read" } });
+    expect(`${lowered.status} ${lowered.json?.error?.code}`).toBe("409 last_manager");
+  });
+
+  it("K3 devices: nor on day 2, after the clean-up; once collected it counts", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const waiting = (await ask(env, "manage")).json;
+    expect((await call(env, "POST", `/v1/device-codes/${waiting.code}/approve`, { token: ann.token, body: {} })).status).toBe(200);
+    advance(2 * DAY);
+    await runHourly(env);
+    const revoked = await call(env, "DELETE", `/v1/devices/${ann.deviceId}`, { token: ann.token });
+    expect(`${revoked.status} ${revoked.json?.error?.code}`).toBe("409 last_manager");
+    // The client comes for its credential: now there are two managers and the first may go.
+    const got = await call(env, "GET", `/v1/device-codes/${waiting.code}`, { token: waiting.poll_secret });
+    expect(got.json.status).toBe("approved");
+    expect((await call(env, "DELETE", `/v1/devices/${ann.deviceId}`, { token: ann.token })).status).toBe(204);
+    expect((await call(env, "GET", "/v1/devices/me", { token: got.json.grant.credential })).status).toBe(200);
   });
 
   it("K3 devices: a device idle for 90 days stops working; a device in use keeps working", async () => {
