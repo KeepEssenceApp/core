@@ -1,10 +1,15 @@
 // What the log says of a request that was answered 4xx or 5xx: one line, written when the answer is known.
 //
-//   request failed 2026-12-05T03:10:00.123Z POST /v1/items/{id} 404 device=dev_… client=shortcut
+//   request failed 2026-12-05T03:10:00.123Z POST /v1/items/{id} 404 code=not_found device=dev_… client=shortcut
 //
-// The time, the method, the path, the status, the device that asked and what kind of client it is. Nothing else:
-// not the query, not a header, not the body of the request or of the answer, not a credential, not an email
-// address, not the address the request came from.
+// The time, the method, the path, the status, the error's code, the device that asked and what kind of client it
+// is. Nothing else: not the query, not a header, not the body of the request or of the answer, not a credential,
+// not an email address, not the address the request came from.
+//
+// The code is one of the contract's fixed ones (ErrorCode in errors.ts: `idempotency_key_required`, `too_large`,
+// …), taken from the error that was thrown, never read out of the answer: the `message` beside it in the answer
+// is free text that may quote what the caller sent, and it is not written. An answer that is not the core's own
+// error shape (the OAuth and JSON-RPC errors, a missing file of the web app) has `code=-`.
 //
 // The path is the route's own, with its parameters as the contract names them (`/v1/items/{id}`,
 // `/c/{secret}.svg`, `/v1/uploads/{id}`): an id in a path may be all that protects what is behind it (the address
@@ -19,11 +24,13 @@
 // The line of a minute is written by the first failed request after it, and by flushRequestCounts(), which the
 // Node server calls on its minute timer and when it stops. Every running server counts and writes for itself.
 import { MINUTE, now } from "../clock";
+import { DEFAULT_TEXTS, type ErrorCode } from "../errors";
 
 interface Caller {
   route?: string;
   device?: string;
   client?: string;
+  code?: ErrorCode;
 }
 
 // What is known of a request while it is being answered. Keyed by the request: gone with it.
@@ -44,6 +51,11 @@ export function noteDevice(request: Request, device: { id: string; client: strin
   const caller = callerOf(request);
   caller.device = device.id;
   caller.client = device.client;
+}
+
+/** The code of the error the request is being answered with. */
+export function noteCode(request: Request, code: ErrorCode): void {
+  callerOf(request).code = code;
 }
 
 const SHOWN_PATH_MAX = 120;
@@ -124,7 +136,9 @@ export function logAnswer(request: Request, status: number): void {
   // A client is one of the contract's kinds; anything else in that column is not written.
   const client = caller.client !== undefined && /^[a-z]{1,20}$/.test(caller.client) ? caller.client : "-";
   const device = caller.device !== undefined && /^[A-Za-z0-9_-]{1,64}$/.test(caller.device) ? caller.device : "-";
-  write(`request failed ${new Date(now()).toISOString()} ${method} ${path} ${status} device=${device} client=${client}`);
+  // Only a code of the fixed list is written, whatever a caller of noteCode passed.
+  const code = caller.code !== undefined && Object.hasOwn(DEFAULT_TEXTS, caller.code) ? caller.code : "-";
+  write(`request failed ${new Date(now()).toISOString()} ${method} ${path} ${status} code=${code} device=${device} client=${client}`);
 }
 
 /** Tests: forget what was being counted. */

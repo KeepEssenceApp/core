@@ -1,9 +1,9 @@
 // What the log says of a request answered 4xx or 5xx (src/services/request-log.ts): one line with the time, the
-// method, the route, the status, the device and its kind of client, and nothing a caller sent besides. 401 and 429
+// method, the route, the status, the error's code, the device and its kind of client, and nothing a caller sent besides. 401 and 429
 // are counted, one line for a minute.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { advance, MINUTE } from "../src/clock";
-import { flushRequestCounts, logAnswer, shownPath } from "../src/services/request-log";
+import { flushRequestCounts, logAnswer, noteCode, shownPath } from "../src/services/request-log";
 import { ADMIN, call, connectDevice, db, makeEnv, saveText, signIn } from "./helpers";
 
 let lines: string[];
@@ -26,15 +26,15 @@ describe("the log of failed requests", () => {
     // A save without its Idempotency-Key: 400.
     const r = await call(env, "POST", "/v1/items?source=widget", { token: shortcut.token, body: { kind: "text", text: "SECRET-TEXT-OF-THE-BODY" }, idem: false });
     expect(r.status).toBe(400);
-    expect(failed()).toEqual([`request failed 2026-11-24T04:00:00.000Z POST /v1/items 400 device=${device.id} client=shortcut`]);
+    expect(failed()).toEqual([`request failed 2026-11-24T04:00:00.000Z POST /v1/items 400 code=idempotency_key_required device=${device.id} client=shortcut`]);
 
     // A device of the save tier asks for what it may not read: 403. An item that is not there: 404, and its id is not written.
     lines.length = 0;
     expect((await call(env, "GET", "/v1/items", { token: shortcut.token })).status).toBe(403);
     expect((await call(env, "GET", "/v1/items/itm_NOSUCHITEM0000?x=QUERY-VALUE", { token: ann.token })).status).toBe(404);
     expect(failed().map((l) => l.split(" ").slice(3).join(" "))).toEqual([
-      `GET /v1/items 403 device=${device.id} client=shortcut`,
-      expect.stringMatching(/^GET \/v1\/items\/\{id\} 404 device=\S+ client=web$/),
+      `GET /v1/items 403 code=forbidden device=${device.id} client=shortcut`,
+      expect.stringMatching(/^GET \/v1\/items\/\{id\} 404 code=not_found device=\S+ client=web$/),
     ]);
   });
 
@@ -111,7 +111,7 @@ describe("the log of failed requests", () => {
     advance(3 * MINUTE);
     expect((await call(env, "GET", "/v1/nothing")).status).toBe(404);
     expect(refused()[1]).toBe("requests refused 2026-11-24T04:02Z 401 x 1 (GET /v1/items x 1)");
-    expect(failed()).toEqual(["request failed 2026-11-24T04:05:00.000Z GET /v1/nothing 404 device=- client=-"]);
+    expect(failed()).toEqual(["request failed 2026-11-24T04:05:00.000Z GET /v1/nothing 404 code=not_found device=- client=-"]);
   });
 
   it("a minute's line names ten requests for a status and sums the rest", async () => {
@@ -137,8 +137,44 @@ describe("the log of failed requests", () => {
     const broken = { ...env, DB: { prepare: () => { throw new Error("the database is gone"); } } as unknown as D1Database };
     const r = await call(broken, "GET", "/v1/items", { token: ann.token });
     expect(r.status).toBe(500);
-    expect(failed()).toEqual(["request failed 2026-11-24T04:00:00.000Z GET /v1/items 500 device=- client=-"]);
+    expect(failed()).toEqual(["request failed 2026-11-24T04:00:00.000Z GET /v1/items 500 code=server_error device=- client=-"]);
     expect(failed()[0]).not.toContain("the database is gone");
+  });
+
+  it("the code is the error's own, one of the fixed list, and never the words of the message", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    lines.length = 0;
+    const codes = () => failed().map((l) => l.split(" ").slice(3, 7).join(" "));
+
+    // The message of this 400 names the field the caller got wrong; the line has the code only.
+    const r = await call(env, "POST", "/v1/items", { token: ann.token, body: { kind: "text", text: "a note", MADE_UP_FIELD: 1 }, idem: "key-1" });
+    expect(r.status).toBe(400);
+    expect(r.text).toContain("MADE_UP_FIELD");
+    // The method the address does not take, plain http for a write, a path that is nobody's.
+    expect((await call(env, "DELETE", "/v1/status", { token: ann.token })).status).toBe(405);
+    expect((await call(env, "POST", "/v1/items", { token: ann.token, body: {}, idem: "key-2", headers: { "x-forwarded-proto": "http" } })).status).toBe(400);
+    expect((await call(env, "GET", "/v1/nothing")).status).toBe(404);
+    // An OAuth error has its own shape, not the core's: no code.
+    expect((await call(env, "POST", "/oauth/token", { form: { grant_type: "refresh_token", refresh_token: "no-such-credential" } })).status).toBe(400);
+    expect(codes()).toEqual([
+      "POST /v1/items 400 code=bad_request",
+      "DELETE /v1/status 405 code=bad_request",
+      "POST /v1/items 400 code=bad_request",
+      "GET /v1/nothing 404 code=not_found",
+      "POST /oauth/token 400 code=-",
+    ]);
+    expect(failed().join("\n")).not.toContain("MADE_UP_FIELD");
+
+    // What is not on the list is not written, whoever noted it.
+    lines.length = 0;
+    const request = new Request("https://core.test/v1/items");
+    noteCode(request, "free words\nrequest failed forged" as never);
+    logAnswer(request, 400);
+    noteCode(request, "toString" as never);
+    logAnswer(request, 400);
+    expect(codes()).toEqual(["GET /v1/items 400 code=-", "GET /v1/items 400 code=-"]);
+    expect(lines).toHaveLength(2);
   });
 
   it("a path no route took is written without what may be an id or a secret", () => {

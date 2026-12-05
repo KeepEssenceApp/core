@@ -18,7 +18,7 @@ import { ADMIN_ROUTES, runAdmin } from "./handlers/admin";
 import { getMeta, requestLoginCode, signIn } from "./handlers/signin";
 import { handleMcp } from "./mcp";
 import { authAssistant, authDevice, bearerOf, tierAllows } from "./services/accounts";
-import { noteDevice, noteRoute } from "./services/request-log";
+import { noteCode, noteDevice, noteRoute } from "./services/request-log";
 import type { Cx, Handler, Result } from "./types";
 import { assertValid, coerce } from "./validate";
 
@@ -120,9 +120,14 @@ function respond(result: Result | Response): Response {
   return Response.json(result.body, { status: result.status, headers: result.headers });
 }
 
-export function errorResponse(e: unknown, lang: Lang): Response {
-  if (e instanceof ApiError) return Response.json(e.body(lang), { status: e.status, headers: e.headers });
+/** The answer for an error, and its code noted for the log's line of this request (services/request-log.ts). */
+export function errorResponse(e: unknown, lang: Lang, request: Request): Response {
+  if (e instanceof ApiError) {
+    noteCode(request, e.code);
+    return Response.json(e.body(lang), { status: e.status, headers: e.headers });
+  }
   console.error("unhandled", e);
+  noteCode(request, "server_error");
   return Response.json(err("server_error").body(lang), { status: 500 });
 }
 
@@ -199,7 +204,7 @@ async function run(op: ContractOperation, handler: Handler, env: Env, request: R
     if (op.body && op.operationId !== "assistantEndpoint") assertValid(cx.body, op.body, op.operationId === "submitResult" ? "invalid_result" : "bad_request");
     return respond(await handler(cx));
   } catch (e) {
-    return errorResponse(e, lang);
+    return errorResponse(e, lang, request);
   }
 }
 
@@ -226,7 +231,7 @@ export function buildApp(): Hono<{ Bindings: Env }> {
     } catch (e) {
       // Do not leave an unread upload hanging.
       if (c.req.raw.body && !c.req.raw.body.locked) await c.req.raw.body.cancel().catch(() => {});
-      return errorResponse(e, pickLang(c.req.header("accept-language")));
+      return errorResponse(e, pickLang(c.req.header("accept-language")), c.req.raw);
     }
   };
   app.put("/v1/uploads/:id", guarded("/v1/uploads/{id}", handleUpload));
@@ -237,7 +242,7 @@ export function buildApp(): Hono<{ Bindings: Env }> {
       try {
         return await runAdmin(route, c.env, c.req.raw, c.req.param() as Record<string, string>);
       } catch (e) {
-        return errorResponse(e, pickLang(c.req.header("accept-language")));
+        return errorResponse(e, pickLang(c.req.header("accept-language")), c.req.raw);
       }
     });
   }
@@ -249,13 +254,14 @@ export function buildApp(): Hono<{ Bindings: Env }> {
     const allowed = known.filter((k) => k.match.test(path)).map((k) => k.method);
     if (allowed.length > 0) {
       // The path exists, the method does not (for example GET on the assistant endpoint).
+      noteCode(c.req.raw, "bad_request");
       return Response.json(err("bad_request", "这个地址不支持这种请求方法。", "This address does not support this method.").body(lang), {
         status: 405,
         headers: { allow: [...new Set(allowed)].join(", ") },
       });
     }
-    return Response.json(err("not_found").body(lang), { status: 404 });
+    return errorResponse(err("not_found"), lang, c.req.raw);
   });
-  app.onError((e, c) => errorResponse(e, pickLang(c.req.header("accept-language"))));
+  app.onError((e, c) => errorResponse(e, pickLang(c.req.header("accept-language")), c.req.raw));
   return app;
 }
