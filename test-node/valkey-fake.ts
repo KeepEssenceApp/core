@@ -10,8 +10,12 @@ export interface FakeValkey {
   received: string[][];
   /** True: commands are taken and not answered. Set back to false: the held answers go out, then it answers again. */
   silence(on: boolean): void;
-  /** Answer every command but PING and the handshake with this error (`OOM ...`, `LOADING ...`); "" stops it. */
-  refuse(error: string): void;
+  /**
+   * Answer every command but PING and the handshake with this error (`OOM ...`, `LOADING ...`); "" stops it. With
+   * `only`, just the commands of those names (upper case): as a real server out of memory refuses the writes alone,
+   * so that a transaction is opened, has a queued command refused, and is discarded at EXEC (EXECABORT).
+   */
+  refuse(error: string, only?: string[]): void;
   close(): Promise<void>;
 }
 
@@ -54,6 +58,8 @@ export async function startFakeValkey(): Promise<FakeValkey> {
   const held: (() => void)[] = [];
   let silent = false;
   let refusal = "";
+  let refused: string[] | undefined;
+  let discard = false; // a command queued in the open transaction was refused
 
   function answer(words: string[]): string {
     const name = (words[0] ?? "").toUpperCase();
@@ -63,7 +69,9 @@ export async function startFakeValkey(): Promise<FakeValkey> {
       return `$${Buffer.byteLength(text)}\r\n${text}\r\n`;
     }
     if (name === "CLIENT" || name === "SELECT" || name === "HELLO" || name === "AUTH") return "+OK\r\n";
-    if (refusal) return `-${refusal}\r\n`;
+    if (refusal && (!refused || refused.includes(name))) { discard = true; return `-${refusal}\r\n`; }
+    if (name === "MULTI") { discard = false; return "+OK\r\n"; }
+    if (name === "EXEC") return discard ? "-EXECABORT Transaction discarded because of previous errors.\r\n" : "*0\r\n";
     if (name === "SET") { values.set(words[1]!, words[2]!); return "+OK\r\n"; }
     if (name === "GET") {
       const value = values.get(words[1]!);
@@ -105,7 +113,7 @@ export async function startFakeValkey(): Promise<FakeValkey> {
       silent = on;
       if (!on) for (const send of held.splice(0)) send();
     },
-    refuse(error) { refusal = error; },
+    refuse(error, only) { refusal = error; refused = only; },
     close() {
       for (const socket of sockets) socket.destroy();
       return new Promise((r) => server.close(() => r()));

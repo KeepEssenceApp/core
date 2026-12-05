@@ -128,6 +128,43 @@ describe("Valkey client, connected", () => {
     expect(await v.commands.get(key)).toBe("not a number");
   });
 
+  valkeyIt("a pipeline with one command the server refuses for itself answers as the library does, pair by pair, and the gate stays open", async () => {
+    const v = valkey();
+    const text = v.name("ke:test:value");
+    const count = v.name("ke:test:count");
+    await v.commands.set(text, "not a number");
+    const results = await v.commands.pipeline().incr(count).incr(text).get(text).exec();
+    expect(results).toHaveLength(3);
+    expect(results![0]).toEqual([null, 1]);
+    expect(results![1]![0]).toBeInstanceOf(Error);
+    expect(results![1]![0]!.message).toMatch(/not an integer/);
+    expect(results![2]).toEqual([null, "not a number"]);
+    expect(valkeyGateShut()).toBe(false);
+    // A transaction: the commands' own answers, in order.
+    expect(await v.commands.multi().incr(count).get(text).exec()).toEqual([[null, 2], [null, "not a number"]]);
+    expect(v.available()).toBe(true);
+  });
+
+  valkeyIt("a script named with defineCommand runs, alone and in a pipeline, and its error is its own", async () => {
+    const v = valkey();
+    const commands = v.commands as typeof v.commands & {
+      keAddTo(key: string, by: number): Promise<number>;
+      keAddToBuffer(key: string, by: number): Promise<number>;
+    };
+    commands.defineCommand("keAddTo", { numberOfKeys: 1, lua: "return redis.call('INCRBY', KEYS[1], ARGV[1])" });
+    const count = v.name("ke:test:count");
+    expect(await commands.keAddTo(count, 5)).toBe(5);
+    expect(await commands.keAddToBuffer(count, 2)).toBe(7);
+    const chain = commands.pipeline() as ReturnType<typeof commands.pipeline> & { keAddTo(key: string, by: number): typeof chain };
+    expect(await chain.keAddTo(count, 3).get(count).exec()).toEqual([[null, 10], [null, "10"]]);
+    // The script fails on a value that is not a number: the server's own error, and the gate stays open.
+    await v.commands.set(v.name("ke:test:value"), "not a number");
+    const failed = await failsAfter(() => commands.keAddTo(v.name("ke:test:value"), 1));
+    expect(failed.error).not.toBeInstanceOf(ValkeyUnavailable);
+    expect(failed.message).toMatch(/not an integer/);
+    expect(valkeyGateShut()).toBe(false);
+  });
+
   valkeyIt("a subscription hears what another connection publishes, and no longer after it is closed", async () => {
     const v = valkey();
     const other = open(provided.url, { db: 0, prefix: v.name("x").slice(0, -1) }); // another database: channels do not care
@@ -301,6 +338,91 @@ describe("Valkey client, Valkey away", () => {
         fake.refuse("");
         await until(() => v.available(), 2000, "the gate opens again");
       }
+    });
+
+    it("a pipeline with no answers: exec() waits the command timeout once, fails as unavailable and shuts the gate; the next is refused without being sent", async () => {
+      fake = await startFakeValkey();
+      setValkeyGateMs(60_000);
+      const v = open(fake.url);
+      await untilAvailable(v);
+      const key = v.name("ke:test:value");
+      fake.silence(true);
+      const first = await failsAfter(() => v.commands.pipeline().set(key, "x").incr(v.name("ke:test:count")).get(key).exec());
+      expect(first.error).toBeInstanceOf(ValkeyUnavailable);
+      expect(first.message).toMatch(/timed out/i);
+      // Three commands, one wait.
+      expect(first.ms).toBeGreaterThanOrEqual(COMMAND_TIMEOUT_MS - 50);
+      expect(first.ms).toBeLessThan(COMMAND_TIMEOUT_MS + 250);
+      expect(valkeyGateShut()).toBe(true);
+      const sentBefore = fake.received.length;
+      await refusedAtOnce(() => v.commands.pipeline().set(key, "y").exec(), 5);
+      await refusedAtOnce(() => v.commands.multi().set(key, "y").exec(), 5);
+      await refusedAtOnce(() => v.commands.get(key), 5);
+      expect(fake.received.length).toBe(sentBefore);
+    });
+
+    it("a pipeline or a transaction with a command refused for want of memory (OOM): unavailable, and the gate shuts, also when the other commands were answered", async () => {
+      fake = await startFakeValkey();
+      setValkeyGateMs(300);
+      const v = open(fake.url);
+      await untilAvailable(v);
+      const key = v.name("ke:test:value");
+      const OOM = "OOM command not allowed when used memory > 'maxmemory'.";
+
+      // Writes refused, reads answered: the pipeline is lost as a whole.
+      fake.refuse(OOM, ["SET"]);
+      const piped = await failsAfter(() => v.commands.pipeline().get(key).set(key, "x").get(key).exec());
+      expect(piped.error).toBeInstanceOf(ValkeyUnavailable);
+      expect(piped.message).toContain("OOM");
+      expect(piped.ms).toBeLessThan(AT_ONCE_MS);
+      expect(valkeyGateShut()).toBe(true);
+      await refusedAtOnce(() => v.commands.get(key), 3);
+      await until(() => v.available(), 2000, "the gate opens again"); // the probe is a PING, which is answered
+
+      // A transaction: the server takes MULTI, refuses the queued write and discards the lot at EXEC. What the
+      // caller gets names EXECABORT; that it was for want of memory is what shuts the gate.
+      const transaction = await failsAfter(() => v.commands.multi().set(key, "x").exec());
+      expect(transaction.error).toBeInstanceOf(ValkeyUnavailable);
+      expect(transaction.message).toContain("EXECABORT");
+      expect(valkeyGateShut()).toBe(true);
+      fake.refuse("");
+      await until(() => v.available(), 2000, "the gate opens again");
+      expect(await v.commands.multi().set(key, "x").exec()).toEqual([]); // the stand-in answers EXEC with nothing
+      expect(valkeyGateShut()).toBe(false);
+    });
+
+    it("a script named with defineCommand is behind the gate like any command: no answer shuts it, shut means refused without being sent", async () => {
+      fake = await startFakeValkey();
+      setValkeyGateMs(300);
+      const v = open(fake.url);
+      await untilAvailable(v);
+      const commands = v.commands as typeof v.commands & {
+        keTouch(key: string): Promise<unknown>;
+        keTouchBuffer(key: string): Promise<unknown>;
+      };
+      commands.defineCommand("keTouch", { numberOfKeys: 1, lua: "return redis.call('INCR', KEYS[1])" });
+      const key = v.name("ke:test:count");
+      expect(await commands.keTouch(key)).toBe("OK"); // the stand-in says OK to what it does not know
+
+      fake.refuse("LOADING Valkey is loading the dataset in memory");
+      const loading = await failsAfter(() => commands.keTouch(key));
+      expect(loading.error).toBeInstanceOf(ValkeyUnavailable);
+      expect(loading.message).toContain("LOADING");
+      expect(valkeyGateShut()).toBe(true);
+      const sentBefore = fake.received.length;
+      await refusedAtOnce(() => commands.keTouch(key), 5);
+      await refusedAtOnce(() => commands.keTouchBuffer(key), 5);
+      expect(fake.received.length).toBe(sentBefore);
+      fake.refuse("");
+      await until(() => v.available(), 2000, "the gate opens again");
+
+      fake.silence(true);
+      const silent = await failsAfter(() => commands.keTouch(key));
+      expect(silent.error).toBeInstanceOf(ValkeyUnavailable);
+      expect(silent.message).toMatch(/timed out/i);
+      expect(silent.ms).toBeLessThan(COMMAND_TIMEOUT_MS + 250);
+      expect(valkeyGateShut()).toBe(true);
+      await refusedAtOnce(() => commands.keTouch(key), 5);
     });
 
     it("is one for the process, has a time that can be set, and can be put back", async () => {

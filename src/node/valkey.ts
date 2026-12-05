@@ -48,7 +48,10 @@ export class ValkeyUnavailable extends Error {
 /** An answer of the server that is an ordinary error of one command (WRONGTYPE, BUSYGROUP ...) says Valkey is there. */
 function meansUnavailable(error: unknown): boolean {
   if ((error as Error | undefined)?.name !== "ReplyError") return true;
-  return /^(LOADING|OOM)\b/.test((error as Error).message);
+  if (/^(LOADING|OOM)\b/.test((error as Error).message)) return true;
+  // A transaction the server discarded (EXECABORT): the client hangs what the queued commands were answered on it.
+  const previous = (error as { previousErrors?: unknown }).previousErrors;
+  return Array.isArray(previous) && previous.some(meansUnavailable);
 }
 
 // The gate's state, one for the process. `shutUntil` is on performance.now(): real time that never jumps.
@@ -116,12 +119,25 @@ function throughGate<T>(connection: Redis, send: () => T): T {
 }
 
 /**
- * The request-path connection as the callers get it: the same object, with every command (and the exec() of a
- * pipeline or transaction) behind the gate. The client's own traffic (the handshake after a reconnect, the probe)
- * goes to the connection itself and is not held back.
+ * The request-path connection as the callers get it: the same object, with every command behind the gate, the
+ * exec() of a pipeline or transaction, and a script's command from the moment defineCommand() names it. The client's
+ * own traffic (the handshake after a reconnect, the probe) goes to the connection itself and is not held back.
+ *
+ * For whoever calls a pipeline or a script (10b on):
+ *   1. exec() of a pipeline rejects with ValkeyUnavailable as soon as one of its commands was lost (no answer in
+ *      time, connection gone, LOADING, OOM). The answers of the other commands are not handed over, though some of
+ *      them may have been applied: treat it as one command that timed out, and write what must not be half done as
+ *      a script or a transaction.
+ *   2. An error of one command that says Valkey is there (WRONGTYPE, BUSYGROUP ...) does not reject exec(): it is
+ *      in that command's [error, value], as the library gives it, and the gate stays open. Look at each pair.
+ *   3. Only the promise of exec() is behind the gate. exec(callback) still calls back with the library's own
+ *      answer, so do not pass a callback; and build the chain from `commands`, not from a connection kept aside.
+ *   4. A script must be named with defineCommand() on `commands` (not with the `scripts` option of the library, and
+ *      not on blocking()): only then are its method and its Buffer twin gated. The library sends EVALSHA and, on
+ *      NOSCRIPT, EVAL once more: that is one call here, one wait of COMMAND_TIMEOUT_MS at most for each of the two.
  */
 function gated(connection: Redis): Redis {
-  const names = new Set<string>(["call", "callBuffer", "sendCommand"]);
+  const names = new Set<string>(["call", "callBuffer", "send_command", "sendCommand"]);
   for (const name of connection.getBuiltinCommands()) names.add(name).add(`${name}Buffer`);
   return new Proxy(connection, {
     get(target, property) {
@@ -133,9 +149,24 @@ function gated(connection: Redis): Redis {
           const chain = method.apply(target, args) as { exec?: (...a: unknown[]) => unknown } | Promise<unknown>;
           if (chain && typeof (chain as { exec?: unknown }).exec === "function") {
             const exec = (chain as { exec: (...a: unknown[]) => unknown }).exec.bind(chain);
-            (chain as { exec: (...a: unknown[]) => unknown }).exec = (...a: unknown[]) => throughGate(target, () => exec(...a));
+            (chain as { exec: (...a: unknown[]) => unknown }).exec = (...a: unknown[]) =>
+              throughGate(target, () => (exec(...a) as Promise<unknown>).then((results) => {
+                // A pipeline does not reject: it answers with one [error, value] for each command. One command
+                // lost to a Valkey that cannot be used is the whole pipeline lost, and shuts the gate. A command
+                // the server refused for itself (WRONGTYPE ...) stays in the answer, for the caller to look at.
+                const lost = Array.isArray(results) ? results.find((r) => Array.isArray(r) && r[0] && meansUnavailable(r[0])) : undefined;
+                if (lost) throw (lost as unknown[])[0];
+                return results;
+              }));
           }
           return chain;
+        };
+      }
+      if (property === "defineCommand") {
+        // A script gets a method of its own name on the connection: from here on that one is a command too.
+        return (name: string, ...rest: unknown[]) => {
+          names.add(name).add(`${name}Buffer`);
+          return method.call(target, name, ...rest);
         };
       }
       if (!names.has(property)) return method.bind(target);
