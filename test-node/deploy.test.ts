@@ -552,7 +552,7 @@ describe("deploy/upgrade.sh --web", () => {
     const refusal = upgrade.indexOf('if [ -n "$web" ] && [ "$stop_first" = 1 ]; then');
     expect(refusal).toBeGreaterThan(upgrade.indexOf("legacy=1; stop_first=1"));
     // Nothing is started, stopped or moved before it: the first of those is further down.
-    for (const act of ["start_new\n", "compose stop", 'point "$new"', "write_upstream \"$new\"\n"]) {
+    for (const act of ["start_new\n", "compose stop", 'point "$new"', 'write_upstream "$new" || ']) {
       expect(upgrade.indexOf(act, upgrade.indexOf("\nold=$(live)"))).toBeGreaterThan(refusal);
     }
     const s = stage();
@@ -1040,7 +1040,7 @@ case "$*" in
     put app running caddy:2.11.9-alpine ;;
   "compose "*" up -d "*)
     # As docker does: the container is made anew, and it is the start that is refused.
-    among "\${REFUSE_START:-}" "$KE_TAG" && { put "$svc" created "keepessence-core:$KE_TAG"; refuse "failed to set up container networking"; }
+    among "\${REFUSE_START:-}" "$KE_TAG" && { put "$svc" created "keepessence-core:$KE_TAG"; [ -z "\${BLOCK_UPSTREAM_AT_REFUSAL:-}" ] || mkdir -p "$BLOCK_UPSTREAM_AT_REFUSAL"; refuse "failed to set up container networking"; }
     put "$svc" running "keepessence-core:$KE_TAG" ;;
   "compose "*" stop "*) [ -f "$S/$svc.state" ] && [ "$(cat "$S/$svc.state")" != created ] && put "$svc" exited ;;
   "compose "*" rm -f "*) rm -f "$S/$svc.state" "$S/$svc.image" ;;
@@ -1218,7 +1218,11 @@ describe("deploy/upgrade.sh --stop-first, when docker refuses the new one", () =
     ran.run(["--stop-first", "def5678"], { SILENT: "all", KE_UPGRADE_WAIT: "1" });
     expect([ran.state("core-green"), ran.acts().some((c) => c.includes(" rm "))]).toEqual(["exited", false]);
     const back = /\nback_on_the_old_one\(\) \{\n([\s\S]*?)\n\}\n/.exec(upgrade)![1]!;
-    expect(back.indexOf("until through_the_proxy; do")).toBeGreaterThan(back.indexOf('wait_until_it_answers "$old" "$until"'));
+    expect(back.indexOf('answers_through_the_proxy "$until"')).toBeGreaterThan(back.indexOf('wait_until_it_answers "$old" "$until"'));
+    // The image before, in the new colour's place, is asked the same way, after it answers in its container.
+    const image = /\nback_on_the_image_before\(\) \{\n([\s\S]*?)\n\}\n/.exec(upgrade)![1]!;
+    expect(image.indexOf('answers_through_the_proxy "$until"')).toBeGreaterThan(image.indexOf('wait_until_it_answers "$new" "$until"'));
+    expect(upgrade).toContain("answers_through_the_proxy() {\n  until through_the_proxy; do");
   });
 });
 
@@ -1332,12 +1336,105 @@ describe("deploy/upgrade.sh: the image before is the one the container has, and 
     expect(s.run(["--live"]).out).toBe("core-green\n");
   });
 
+  it.skipIf(!hasFlock)("the proxy's file cannot be written: the proxy is not taken to have moved, nothing that serves is stopped, and the end says so", () => {
+    // Two ways of not being written: deploy/proxy has no write permission (root writes all the same, so not as
+    // root), and the name of the copy is taken by a directory (which stops root too). A full disk is the second
+    // kind: the copy cannot be written whole, and the file is not replaced by it.
+    const ways: [string, (proxy: string) => void, (proxy: string) => void][] = [["a copy that cannot be made", (d) => mkdirSync(join(d, "upstream.new")), (d) => rmSync(join(d, "upstream.new"), { recursive: true })]];
+    if (process.getuid?.() !== 0) ways.push(["no write permission", (d) => chmodSync(d, 0o555), (d) => chmodSync(d, 0o755)]);
+    const WHY = /the proxy was not moved: \S+\/deploy\/proxy\/upstream could not be written \(is \S+\/deploy\/proxy writable by \S+\? is the disk full\? what failed is above\)/;
+    for (const [way, close, open] of ways) {
+      for (const args of [["def5678"], ["--stop-first", "def5678"]]) {
+        const s = upgradeStage("blue");
+        const proxy = s.envFile.replace(/\.env$/, "proxy");
+        const env = readFileSync(s.envFile, "utf8");
+        close(proxy);
+        const r = s.run(args);
+        const told = `${way}, ${args.join(" ")}`;
+        expect(r.status, told).toBe(1);
+        expect(r.err, told).toMatch(WHY);
+        expect(r.err, told).toContain(args.length === 1 ? "core-green is stopped again. core-blue (abc1234) served all along; nothing was changed" : "Nothing was stopped and nothing was changed: core-blue (abc1234) serves");
+        expect(r.out + r.err, told).not.toContain("done:");
+        // The old colour runs, the file names it, the proxy was asked nothing, deploy/.env is as it was.
+        expect([s.state("core-blue"), s.upstream(), readFileSync(s.envFile, "utf8")], told).toEqual(["running", "to core-blue:8801\n", env]);
+        expect(s.acts().filter((c) => c.includes("reload") || c.endsWith("stop core-blue")), told).toEqual([]);
+        expect(s.state("core-green"), told).toBe(args.length === 1 ? "exited" : "");
+        // With the file writable again the same command goes through.
+        open(proxy);
+        const again = s.run(args);
+        expect([again.status, s.upstream(), s.state("core-blue"), s.state("core-green")], told).toEqual([0, "to core-green:8801\n", "exited", "running"]);
+      }
+      // The move from the layout before the proxy: asked before app is stopped.
+      const l = upgradeStage("before");
+      const proxy = l.envFile.replace(/\.env$/, "proxy");
+      close(proxy);
+      const r = l.run(["def5678"]);
+      expect(r.status, way).toBe(1);
+      expect(r.err, way).toMatch(WHY);
+      expect(r.err, way).toContain("Nothing was stopped: app (keepessence-core:abc1234) serves as before");
+      expect([l.state("app"), l.image("app"), l.state("core-blue"), l.upstream()], way).toEqual(["running", "keepessence-core:abc1234", "", null]);
+      expect(l.acts().filter((c) => c.includes(" stop ")), way).toEqual([]);
+      open(proxy);
+    }
+  });
+
+  it.skipIf(!hasFlock)("the way back to the old colour, and the file cannot be written back: the end says that the proxy was not moved and that nothing serves", () => {
+    const s = upgradeStage("blue");
+    const proxy = s.envFile.replace(/\.env$/, "proxy");
+    // The copy's name is taken once the new colour is refused: the move there was written, the move back is not.
+    const r = s.run(["--stop-first", "def5678"], { REFUSE_START: "all", BLOCK_UPSTREAM_AT_REFUSAL: join(proxy, "upstream.new") });
+    expect(r.status).toBe(1);
+    expect(r.err).toMatch(/The proxy was sent back to core-blue, and core-blue answers, but the proxy was not moved: \S+ could not be written \([^)]*\) and is still on core-green\. NOTHING SERVES/);
+    expect([s.upstream(), s.run(["--live"]).out]).toEqual(["to core-green:8801\n", "core-green\n"]);
+    expect(s.acts().filter((c) => c.includes("reload")).length).toBe(1);
+  });
+
+  it.skipIf(!hasFlock)("a run killed between moving the proxy and starting the new colour: the same command again goes through, and the container that was made and never started is not left beside it", () => {
+    const s = upgradeStage("blue");
+    const root = s.envFile.replace(/deploy\/\.env$/, "");
+    // As the killed run left it: the proxy's file names green, green's container was made and not started, blue still runs.
+    writeFileSync(join(root, "deploy/proxy/upstream"), "to core-green:8801\n");
+    writeFileSync(join(root, "state/core-green.state"), "created\n");
+    writeFileSync(join(root, "state/core-green.image"), "keepessence-core:def5678\n");
+    const r = s.run(["--stop-first", "def5678"]);
+    expect(r.status).toBe(0);
+    expect(r.out).toContain("the proxy is on core-green, which is not running (created): nothing serves now");
+    expect([s.upstream(), s.state("core-blue"), s.image("core-blue"), s.state("core-green")]).toEqual(["to core-blue:8801\n", "running", "keepessence-core:def5678", ""]);
+    expect(s.acts().at(-1)).toBe("KE_TAG=def5678 compose rm -f core-green");
+    // A colour that ran and was stopped stays: it is the way back.
+    const t = upgradeStage("blue");
+    expect(t.run(["def5678"]).status).toBe(0);
+    expect([t.state("core-blue"), t.acts().some((c) => c.includes(" rm "))]).toEqual(["exited", false]);
+  });
+
+  it.skipIf(!hasFlock)("says that the image before took over and answers only after a request through the proxy was answered 200", () => {
+    const s = upgradeStage("blue");
+    const r = s.run(["--stop-first", "def5678"], { REFUSE_START: "def5678", PROXY_SILENT_FOR: "2" });
+    expect(r.status).toBe(1);
+    expect(r.err).toContain("core-green now runs the image that served before (abc1234) and answers");
+    expect(readFileSync(s.envFile.replace(/deploy\/\.env$/, "state/asked-through-the-proxy"), "utf8")).toBe("x\nx\nx\n");
+    // Never a 200 through the proxy: that is not "answers". The way back goes on to the old colour, and says what it found there.
+    const t = upgradeStage("blue");
+    const never = t.run(["--stop-first", "def5678"], { REFUSE_START: "def5678", PROXY_SILENT_FOR: "999", KE_UPGRADE_WAIT: "2" });
+    expect(never.status).toBe(1);
+    expect(never.err).not.toContain("now runs the image that served before");
+    expect(never.err).toContain("and on abc1234 it answers in its container, but no request through the proxy was answered 200 in time (see 'logs app'). The proxy was sent back to core-blue");
+    expect(never.err).toContain("NOTHING SERVES");
+  });
+
   it("the script's text: every move of the proxy is asked whether it worked, and none ends the script from inside", () => {
     const point = /\npoint\(\) \{\n([\s\S]*?)\n\}\n/.exec(upgrade)![1]!;
     expect(point).not.toContain("die ");
     expect(point).toContain('if [ -n "$on" ]; then write_upstream "$on"; else rm -f "$upstream"; fi');
     const moves = upgrade.split("\n").filter((l) => /(^|[\s(!])point "\$(new|old)"/.test(l) && !l.trim().startsWith("#"));
     expect(moves.map((l) => l.trim().replace(/ \|\| .*$/, " || …"))).toEqual(['point "$old" || …', 'point "$new" || …', 'if ! point "$new"; then', 'if ! point "$new"; then']);
+    // Each of them runs where the shell does not stop at a step that fails: the file's writing is asked too, at
+    // every call, and the writing itself is one chain that ends at the first step that fails.
+    const writes = upgrade.split("\n").filter((l) => /(^|[\s!;])write_upstream "\$/.test(l) && !l.trim().startsWith("#"));
+    expect(writes.map((l) => l.trim().replace(/( \|\| |; then ).*$/, "$1…"))).toEqual(['if ! write_upstream "$1"; then …', 'if [ -n "$on" ]; then …', 'write_upstream "$new" || …']);
+    expect(point).toContain('fi || proxy_why="$proxy_why; $upstream could not be put back either');
+    const write = /\nwrite_upstream\(\) \{\n([\s\S]*?)\n\}\n/.exec(upgrade)![1]!;
+    expect(write).toContain(`if printf 'to core-%s:8801\\n' "$1" > "$upstream.new" && chmod 644 "$upstream.new" && mv -f "$upstream.new" "$upstream" && [ "$(live)" = "$1" ]; then`);
   });
 });
 

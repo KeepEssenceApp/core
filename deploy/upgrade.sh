@@ -177,12 +177,20 @@ wait_until_it_answers() {
 }
 
 # Writes the proxy's file. The proxy runs as KE_UID and only has to read it; nothing in it is a secret.
+# It says whether the file now names that colour: every caller asks. (It is called where the shell does not end
+# the script at a step that fails, inside `if !` and `||`: a file that could not be written, deploy/proxy not
+# writable or the disk full, would otherwise pass for one that was, and the proxy would be told to read the old
+# one again and be taken to have moved.) The file keeps what it said until the new one is whole.
 write_upstream() {
-  chmod a+rx "$here/proxy"; chmod a+r "$here/proxy/Caddyfile"
-  printf 'to core-%s:8801\n' "$1" > "$upstream.new"
-  chmod 644 "$upstream.new"
-  mv "$upstream.new" "$upstream"
+  chmod a+rx "$here/proxy" || true
+  chmod a+r "$here/proxy/Caddyfile" || true
+  if printf 'to core-%s:8801\n' "$1" > "$upstream.new" && chmod 644 "$upstream.new" && mv -f "$upstream.new" "$upstream" && [ "$(live)" = "$1" ]; then
+    return 0
+  fi
+  rm -f "$upstream.new" 2> /dev/null || true
+  return 1
 }
+not_written() { echo "was not moved: $upstream could not be written (is $here/proxy writable by $(id -un)? is the disk full? what failed is above)"; }
 proxy_runs() { [ "$(state app)" = running ] && [[ "$(image_of app)" == caddy:* ]]; }
 # Moves the proxy: requests being answered stay where they are, new ones go to the colour named. When the proxy
 # does not take it (it refuses to load the file again, or it was not running and cannot be started), the file is
@@ -192,7 +200,8 @@ proxy_why=
 point() {
   local on
   on=$(live)
-  write_upstream "$1"
+  # Not written: not moved. The proxy is not asked to read anything, and the file says what it said.
+  if ! write_upstream "$1"; then proxy_why=$(not_written); return 1; fi
   if proxy_runs; then
     quiet compose exec -T app caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile && return 0
     proxy_why="did not take core-$1 as its upstream (see 'logs app')"
@@ -200,11 +209,20 @@ point() {
     compose up -d --no-deps app && return 0
     proxy_why="could not be started (what docker said is above)"
   fi
-  if [ -n "$on" ]; then write_upstream "$on"; else rm -f "$upstream"; fi
+  if [ -n "$on" ]; then write_upstream "$on"; else rm -f "$upstream"; fi || proxy_why="$proxy_why; $upstream could not be put back either and names core-$1, which the proxy is not on"
   return 1
 }
 through_the_proxy() {
   quiet compose exec -T app wget -q -O /dev/null -T 10 --header 'x-forwarded-proto: https' http://127.0.0.1:8801/v1/meta
+}
+# Answering in its container is not yet answering callers: the proxy may go on looking for a container for some
+# seconds after it is back (a name it could not resolve while the container was stopped). "Answers" is said, on
+# every way back, of a request through the proxy that was answered 200, asked until the shell's clock says $1.
+answers_through_the_proxy() {
+  until through_the_proxy; do
+    if [ "$SECONDS" -ge "$1" ]; then why="answers in its container, but no request through the proxy was answered 200 in time (see 'logs app')"; return 1; fi
+    sleep 1
+  done
 }
 
 # COMPOSE_PROFILES of deploy/.env with this colour in place of the other. What else is in it stays; `tunnel` is
@@ -309,12 +327,16 @@ start_new() { compose up -d --no-deps --force-recreate "core-$new"; }
 # request it holds stays with core-$new (moving the proxy again would answer it 502). So the image that served
 # before is started there, in core-$new: what is held is answered by it.
 back_on_the_image_before() {
+  local until
   why="has no container to say which image that was"
   [ -n "$before" ] || return 1
   why="is no longer on this machine"
   quiet docker image inspect "keepessence-core:$before" || return 1
   why="could not be started (what docker said is above)"
-  KE_TAG=$before compose up -d --no-deps --force-recreate "core-$new" && wait_until_it_answers "$new" $((SECONDS + wait_seconds))
+  KE_TAG=$before compose up -d --no-deps --force-recreate "core-$new" || return 1
+  until=$((SECONDS + wait_seconds))
+  wait_until_it_answers "$new" "$until" || return 1
+  answers_through_the_proxy "$until"
 }
 # Stop first, and core-$new serves on neither image. The proxy goes back to core-$old (the requests it held for
 # core-$new are answered 502 by that; the ones that arrive from then on are held for core-$old), and core-$old is
@@ -328,13 +350,7 @@ back_on_the_old_one() {
   until=$((SECONDS + wait_seconds))
   wait_until_it_answers "$old" "$until" || return 1
   [ "$moved" = 1 ] || { why="answers, but the proxy $proxy_why and is still on core-$new"; return 1; }
-  # Answering in its container is not yet answering callers: the proxy may go on looking for it for some seconds
-  # after it is back (a name it could not resolve while the container was stopped). "Answers" is said of a
-  # request through the proxy that was answered 200, asked until the same moment.
-  until through_the_proxy; do
-    if [ "$SECONDS" -ge "$until" ]; then why="answers in its container, but no request through the proxy was answered 200 in time (see 'logs app')"; return 1; fi
-    sleep 1
-  done
+  answers_through_the_proxy "$until"
 }
 # The move from the layout before the proxy, and the layout with the proxy does not come up. The application is
 # started again as `app`, as that layout had it: on the image `app` had, with the port of the host.
@@ -389,7 +405,7 @@ elif [ "$stop_first" = 1 ]; then
   can_be_made || die "docker would not make core-$new on $tag (what it said is above; a directory of deploy/.env that is not there reads \"bind source path does not exist\"). Nothing was stopped and nothing was changed${old:+: $old_says}"
   failed=
   if [ "$legacy" = 1 ]; then
-    write_upstream "$new"
+    write_upstream "$new" || { forget_unstarted; die "the proxy $(not_written). Nothing was stopped: app ($app_image) serves as before"; }
     proxy_can_be_made || { rm -f "$upstream"; forget_unstarted; die "the proxy could not be run on deploy/proxy/Caddyfile (what docker said is above). Nothing was stopped: app ($app_image) serves as before"; }
     say "the layout before the proxy (app is $app_image): stopping it, the proxy takes its place and holds requests, core-$new starts on $tag"
     # Nothing listens from here until the proxy is up, so this stop is not given the 40 s of the compose file: an
@@ -482,6 +498,11 @@ else
 fi
 
 through_the_proxy || die "the proxy is on core-$new, but a request through it was not answered 200: see 'logs app' and 'logs core-$new'"
+# A container of core-$old that was made and never started: a run that was killed after the proxy was moved to that
+# colour and before the colour was started left it, and this run took it for the colour the proxy was on. It never
+# ran, has no log and is no way back (the way back is a container that served): it is removed, like the new
+# colour's on the ways back, so that `ps -a` shows nothing that nothing accounts for.
+if [ -n "$old" ] && [ "$(state "core-$old")" = created ]; then quiet compose rm -f "core-$old" || true; fi
 
 # deploy/.env says what is true now: the tag, which colour `up`, `ps`, `stop` and `logs` mean, and, when this run
 # changed it, the web directory, with the one served before it.
