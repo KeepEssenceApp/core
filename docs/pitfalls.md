@@ -234,6 +234,9 @@
 - `requestUpload` 原来是「读一次，再按读到的分两条路写」（core#68 改了）：读不到行就 `INSERT`，读到未存的行就 `UPDATE`。读和写之间隔着 `await`，两条路都会落空。(1) 同一个新的 SHA-256 两个申请同时来（客户端超时重发一次就够），都读不到行，第二个 `INSERT` 撞 `UNIQUE (user_id, sha256)`，回 500。(2) 读到的行在改写之前被清掉（没传完的上传满一小时，或 complete 核对不过），`UPDATE` 改不到行，照旧回 `upload`，已超额时回 `over_quota`，带的都是一个已经没有的 `asset_id`：前一种往那个地址 PUT 是 401、complete 是 404；后一种拿这个 id 存条目是 400「没有这个附件」，客户端遇到 4xx 会把排着的那条删掉，本来该是条目存下、只告知图没存。
   现在写行只有一条语句：`INSERT ... ON CONFLICT (user_id, sha256) DO UPDATE ... RETURNING *`。没有行就新建；有未存的行就改成这次申请的大小、类型和状态；已存的行原样不动（每一列用 `CASE WHEN assets.status = 'stored'` 留住原值）。回应按这条语句返回的那一行定，所以回应里的 `asset_id` 一定是那一刻有的行。开头那次读只留作快路：已存就直接回，不写库。
 - 新写「没有就建、有就改」的地方：不要先读再分路写，也不要写完再读一次（那又是一个口子）；用一条带 `ON CONFLICT` 的语句，要用的行让它 `RETURNING` 回来。
+- 删条目时给附件减引用，原来按「先前读到的条目」减（core#69 改了）：`deleteItem` 和每小时清归档副本的 `cleanArchive` 都是先读条目，再在一批里删条目、另加一条 `refs - 1`。同一条目的两次删除都读到了它（同一个 `DELETE` 发了两遍，或者两轮清理撞在一起），后到的那一批删不到条目行，`refs - 1` 却照减：两个条目共用的附件 `refs` 从 2 掉到 0，附件的行和文件被删掉，另一个条目指着不存在的附件，下载 404，用量也扣掉了。
+  现在减引用在 `purgeItemStatements` 里面，排在删条目行的那一条前面：`UPDATE assets SET refs = MAX(0, refs - 1) WHERE user_id = ? AND id = (SELECT asset_id FROM items WHERE user_id = ? AND id = ?)`。减哪个附件按这一批执行时条目行里写的定；条目行已经不在，就什么都不减。两条路用的是同一个函数，以后别处要删条目也走它，不要在外面再补一条减引用。删完以后照旧各自调 `deleteIfUnreferenced`，它自己看 `refs`。
+  验证：`test/assets.test.ts` 里 #69 的三条。定了先后的两条（`DELETE` 两遍、清理两轮）在 `e4bc3e8` 上两套都不过；并排的那一条在 Workers 上不过、在 Node 上过。
 验证方式：本机自动测试（`test/assets.test.ts` 里 #58 的三条、#64 的四条和 #68 的七条，Workers 和 Node 两套都跑；#58 的三条在 `262f4e1` 上都不过；#64 定了先后的三条在 `9f0d602` 上不过，并排的那一条在 `main` 上也过，留作不变量；#68 定了先后的六条在 `407a4d3` 上两套都不过，并排的那一条在 Workers 上不过、在 Node 上过）。线上没有验过。
 
 **FTS5 的缺省分词不认中文**

@@ -317,7 +317,17 @@ export const updateItem: Handler = async (cx) => {
   return ok(await detail(cx, item.id));
 };
 
-/** Statements that remove an item and everything that hangs on it. Its digest line first keeps what the user had done with it. */
+/**
+ * Statements that remove an item and everything that hangs on it. Its digest line first keeps what the user had done with it.
+ *
+ * The item's reference to its file comes off here too, in the statement before the one that deletes the item's row:
+ * the file is the one that row names as the batch runs, so the reference comes off exactly when this batch is the
+ * one that removes the row. Whoever calls this has read the item earlier, and another removal of the same item (the
+ * same DELETE sent twice, or the hourly clean-up) may have run since: then there is no row any more, this batch
+ * deletes nothing, and it takes nothing off the file either. Taken off by what the caller had read, the reference
+ * of another item that shares the file went with it, and the file was removed from under that item (core#69).
+ * The caller still asks deleteIfUnreferenced about the file afterwards, which looks at `refs` itself.
+ */
 export function purgeItemStatements(env: Env, userId: string, itemId: string): D1PreparedStatement[] {
   return [
     keepHandledLines(env, "i.id = ?1 AND i.user_id = ?2", itemId, userId),
@@ -326,6 +336,11 @@ export function purgeItemStatements(env: Env, userId: string, itemId: string): D
     env.DB.prepare("DELETE FROM deep_read_queue WHERE user_id = ? AND item_id = ?").bind(userId, itemId),
     env.DB.prepare("DELETE FROM deep_dive_requests WHERE user_id = ? AND item_id = ?").bind(userId, itemId),
     env.DB.prepare("DELETE FROM submissions WHERE user_id = ? AND ref = ? AND kind <> 'digest'").bind(userId, itemId),
+    env.DB.prepare("UPDATE assets SET refs = MAX(0, refs - 1) WHERE user_id = ? AND id = (SELECT asset_id FROM items WHERE user_id = ? AND id = ?)").bind(
+      userId,
+      userId,
+      itemId,
+    ),
     env.DB.prepare("DELETE FROM items WHERE user_id = ? AND id = ?").bind(userId, itemId),
   ];
 }
@@ -335,9 +350,7 @@ export const deleteItem: Handler = async (cx) => {
   const item = await liveItem(cx.env, cx.user!.id, cx.path.id);
   if (!item) throw err("not_found");
   if ((cx.env.DELETE_COPIES_ON_USER_DELETE ?? "true") !== "false") {
-    const statements = purgeItemStatements(cx.env, cx.user!.id, item.id);
-    if (item.asset_id) statements.push(refStatement(cx.env, cx.user!.id, item.asset_id, -1));
-    await cx.env.DB.batch(statements);
+    await cx.env.DB.batch(purgeItemStatements(cx.env, cx.user!.id, item.id));
     if (item.asset_id) await deleteIfUnreferenced(cx.env, cx.user!.id, item.asset_id);
     // The row is gone, so the minute job could never find the job again: the runner is told now.
     if (item.fetch_job) {
