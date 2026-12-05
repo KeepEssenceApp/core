@@ -172,8 +172,8 @@ describe("K7 attachments: the storage quota sentence follows the kind of the ite
   const PDF = (extra = "synthetic") => new TextEncoder().encode(`%PDF-1.4\n% ${extra}\n%%EOF\n`);
   const SENTENCES = {
     saved: { zh: "已存入。", en: "Saved." },
-    image: { zh: "空间满了，放不下这张图片。删掉一些带图片或文件的，再存一次。", en: "Your storage is full and this image won’t fit. Delete some items with images or files, then save it again." },
-    file: { zh: "空间满了，放不下这个文件。删掉一些带图片或文件的，再存一次。", en: "Your storage is full and this file won’t fit. Delete some items with images or files, then save it again." },
+    image: { zh: "空间满了，放不下这张图片。删掉一些带图片或文件的条目，再存一次。", en: "Your storage is full and this image won’t fit. Delete some items with images or files, then save it again." },
+    file: { zh: "空间满了，放不下这个文件。删掉一些带图片或文件的条目，再存一次。", en: "Your storage is full and this file won’t fit. Delete some items with images or files, then save it again." },
   };
 
   async function saveAs(env: any, token: string, lang: "zh" | "en", body: Record<string, unknown>, key = idem()) {
