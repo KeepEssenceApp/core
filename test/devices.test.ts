@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { advance, DAY, MINUTE } from "../src/clock";
+import { advance, DAY, MINUTE, now } from "../src/clock";
 import { runHourly } from "../src/cron";
 import { call, connectDevice, db, loginCode, makeEnv, signIn, TZ } from "./helpers";
 
@@ -54,6 +54,62 @@ describe("K2 short codes", () => {
     expect((await call(env, "POST", `/v1/device-codes/${created.json.code}/approve`, { token: ann.token, body: {} })).status).toBe(410);
     expect((await call(env, "GET", `/v1/device-codes/${created.json.code}/request`, { token: ann.token })).status).toBe(410);
     expect((await call(env, "GET", `/v1/device-codes/${created.json.code}`, { token: created.json.poll_secret })).status).toBe(410);
+  });
+
+  it("core#111: a code the shortcut asks for with the save tier lasts 60 minutes; it can be approved in minute 11 and is gone in minute 61", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const shortcut = (tier: string, client = "shortcut") => call(env, "POST", "/v1/device-codes", { body: { device_name: "iPhone", client, requested_tier: tier } });
+    const t0 = now();
+    const a = await shortcut("save");
+    const b = await shortcut("save");
+    expect(a.json.expires_at).toBe(new Date(t0 + 60 * MINUTE).toISOString());
+    advance(10 * MINUTE + 1000);
+    const seen = await call(env, "GET", `/v1/device-codes/${a.json.code}/request`, { token: ann.token });
+    expect(seen.json).toMatchObject({ client: "shortcut", requested_tier: "save", expires_at: a.json.expires_at });
+    expect((await call(env, "GET", `/v1/device-codes/${a.json.code}`, { token: a.json.poll_secret })).json).toEqual({ status: "pending" });
+    // Still only what was asked for: it cannot be raised.
+    const raised = await call(env, "POST", `/v1/device-codes/${a.json.code}/approve`, { token: ann.token, body: { tier: "read" } });
+    expect(`${raised.status} ${raised.json.error?.code}`).toBe("400 bad_request");
+    const approved = await call(env, "POST", `/v1/device-codes/${a.json.code}/approve`, { token: ann.token, body: {} });
+    expect(`${approved.status} ${approved.json.tier}`).toBe("200 save");
+    expect((await call(env, "GET", `/v1/device-codes/${a.json.code}`, { token: a.json.poll_secret })).json.status).toBe("approved");
+
+    // The second code: alive one second before the hour is over, gone one second after.
+    advance(50 * MINUTE - 2000);
+    expect((await call(env, "GET", `/v1/device-codes/${b.json.code}/request`, { token: ann.token })).status).toBe(200);
+    advance(2000);
+    for (const r of [
+      await call(env, "GET", `/v1/device-codes/${b.json.code}/request`, { token: ann.token }),
+      await call(env, "POST", `/v1/device-codes/${b.json.code}/approve`, { token: ann.token, body: {} }),
+      await call(env, "POST", `/v1/device-codes/${b.json.code}/deny`, { token: ann.token }),
+      await call(env, "GET", `/v1/device-codes/${b.json.code}`, { token: b.json.poll_secret }),
+    ]) {
+      expect(`${r.status} ${r.json.error?.code}`).toBe("410 gone");
+    }
+  });
+
+  it("core#111: every other request keeps 10 minutes: the extension asking for save, and the shortcut asking for more than save", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const t0 = now();
+    const asks = [
+      { client: "extension", requested_tier: "save" },
+      { client: "share", requested_tier: "save" },
+      { client: "menubar", requested_tier: "save" },
+      { client: "shortcut", requested_tier: "read" },
+      { client: "shortcut", requested_tier: "manage" },
+    ];
+    const codes = [];
+    for (const body of asks) codes.push(await call(env, "POST", "/v1/device-codes", { body: { device_name: "Other", ...body } }));
+    for (const c of codes) expect(c.json.expires_at).toBe(new Date(t0 + 10 * MINUTE).toISOString());
+    advance(10 * MINUTE + 1000);
+    for (const [i, c] of codes.entries()) {
+      const seen = await call(env, "GET", `/v1/device-codes/${c.json.code}/request`, { token: ann.token });
+      const approved = await call(env, "POST", `/v1/device-codes/${c.json.code}/approve`, { token: ann.token, body: {} });
+      const polled = await call(env, "GET", `/v1/device-codes/${c.json.code}`, { token: c.json.poll_secret });
+      expect(`#${i} ${seen.status} ${approved.status} ${polled.status}`).toBe(`#${i} 410 410 410`);
+    }
   });
 
   it("core#111: reading, approving and denying codes are counted together, 30 per account in 10 minutes; the 31st is rate_limited", async () => {

@@ -48,7 +48,10 @@ export const createDeviceCode: Handler = async (cx) => {
   await rateLimit(cx.env, `device-code:${await ipKey(cx.env, cx.request)}`, num(cx.env.PUBLIC_RATE_PER_10_MIN, 30), 10 * MINUTE);
   const code = newCode();
   const pollSecret = "kp_" + randomToken(32);
-  const expires = now() + LIMITS.device_code_minutes * MINUTE;
+  // A first-time user of the shortcut signs in before approving, and that takes longer than a code lasts
+  // (core#111). Only this one request lasts longer: the shortcut asking for the save tier.
+  const longer = cx.body.client === "shortcut" && cx.body.requested_tier === "save";
+  const expires = now() + (longer ? LIMITS.device_code_shortcut_save_minutes : LIMITS.device_code_minutes) * MINUTE;
   await cx.env.DB.prepare(
     `INSERT INTO device_codes (code_hash, poll_secret_hash, device_name, client, requested_tier, status, expires_at, created_at)
      VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)`,

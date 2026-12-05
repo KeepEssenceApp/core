@@ -71,6 +71,7 @@ export const LIMITS = CONTRACT.limits as {
   claim_minutes: number;
   claim_max_items: number;
   device_code_minutes: number;
+  device_code_shortcut_save_minutes: number;
   login_code_minutes: number;
   login_code_max_attempts: number;
   device_idle_days: number;

@@ -65,6 +65,7 @@ x-limits:
   claim_minutes: 30
   claim_max_items: 10
   device_code_minutes: 10
+  device_code_shortcut_save_minutes: 60
   login_code_minutes: 10
   login_code_max_attempts: 5
   device_idle_days: 90
@@ -251,6 +252,11 @@ paths:
       tags: [devices]
       operationId: createDeviceCode
       summary: A client asks to be connected and gets a short code to show.
+      description: >
+        The code lasts `x-limits.device_code_minutes`. A code asked for by the `shortcut` client
+        with `requested_tier` `save` lasts `x-limits.device_code_shortcut_save_minutes` instead:
+        a first-time user signs in before approving, and that takes longer. `expires_at` says
+        which one applied.
       security: []
       requestBody:
         required: true

@@ -15,6 +15,7 @@ export const CONTRACT: Contract = {
     "claim_minutes": 30,
     "claim_max_items": 10,
     "device_code_minutes": 10,
+    "device_code_shortcut_save_minutes": 60,
     "login_code_minutes": 10,
     "login_code_max_attempts": 5,
     "device_idle_days": 90,
