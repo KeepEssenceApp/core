@@ -167,6 +167,23 @@ export const listQueue: Handler = async (cx) => {
   return ok({ entries: rows.results.map((q) => queueView(q, cx.user!, names)) });
 };
 
+/** The queue row of one item with what the list joins to it, or nothing when the item is not in this user's queue. */
+function queueRow(cx: Cx, itemId: string): Promise<QueueJoined | null> {
+  return cx.env.DB.prepare(`${QUEUE_SQL} AND q.item_id = ?`).bind(cx.user!.id, itemId).first<QueueJoined>();
+}
+
+/**
+ * One item's entry: the row the list would give, made by the same code, so `deep_read` is what it is now
+ * (a claim that ran out reads as waiting). The list stops at the 200 newest; this reads an entry wherever it
+ * stands. It only reads. PUT is no way to read: it adds an item that is not in the queue (core#46).
+ */
+export const getQueueEntry: Handler = async (cx) => {
+  const row = await queueRow(cx, cx.path.item_id);
+  // Never added, taken out, another user's, or no such item: one answer for all four, so it tells nothing more.
+  if (!row) throw err("not_found", "这一条不在深挖队列里。", "This item is not in the deep-dive queue.");
+  return ok(queueView(row, cx.user!, namesOf(await listAssistants(cx.env, cx.user!.id, true))));
+};
+
 export const addToQueue: Handler = async (cx) => {
   const item = await liveItem(cx.env, cx.user!.id, cx.path.item_id);
   if (!item) throw err("not_found");
@@ -176,7 +193,7 @@ export const addToQueue: Handler = async (cx) => {
     // While it is in the queue the item is not archived (never past its hard limit of one year).
     cx.env.DB.prepare("UPDATE items SET queue_holds = 1 WHERE id = ? AND user_id = ?").bind(item.id, cx.user!.id),
   ]);
-  const row = await cx.env.DB.prepare(`${QUEUE_SQL} AND q.item_id = ?`).bind(cx.user!.id, item.id).first<QueueJoined>();
+  const row = await queueRow(cx, item.id);
   return ok(queueView(row!, cx.user!, namesOf(await listAssistants(cx.env, cx.user!.id, true))));
 };
 
@@ -220,11 +237,15 @@ export const listNotes: Handler = async (cx) => {
   const limit: number = cx.query.limit ?? 20;
   const offset = decodeCursor(cx.query.cursor);
   const q = (cx.query.q ?? "").trim();
+  // With `item_id`, only the notes that came out of that item (core#45). The match is made among this user's
+  // own notes and the item is never looked up, so another user's item and an id that names nothing both give
+  // an empty list. A note keeps its item id after the item is gone, so its notes are still found.
+  const itemId: string | undefined = cx.query.item_id;
   const rows = q
-    ? await findNotes(cx.env, cx.user!.id, q, limit + 1, offset)
+    ? await findNotes(cx.env, cx.user!.id, q, limit + 1, offset, itemId)
     : (
-        await cx.env.DB.prepare("SELECT * FROM notes WHERE user_id = ? ORDER BY created_at DESC, id LIMIT ? OFFSET ?")
-          .bind(cx.user!.id, limit + 1, offset)
+        await cx.env.DB.prepare(`SELECT * FROM notes WHERE user_id = ?${itemId === undefined ? "" : " AND item_id = ?"} ORDER BY created_at DESC, id LIMIT ? OFFSET ?`)
+          .bind(cx.user!.id, ...(itemId === undefined ? [] : [itemId]), limit + 1, offset)
           .all<NoteRow>()
       ).results;
   return ok({ notes: rows.slice(0, limit).map(noteSummary), next_cursor: rows.length > limit ? encodeCursor(offset + limit) : null });
