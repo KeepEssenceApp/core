@@ -1189,6 +1189,15 @@ describe("deploy/upgrade.sh --stop-first, when docker refuses the new one", () =
     expect(r.status).toBe(1);
     expect(r.err).not.toContain("served all along");
     expect(r.err).toContain("core-blue was not running when this began and still is not: NOTHING SERVES, as before this run");
+    // The same when docker refuses to start the new one beside it.
+    const t = upgradeStage("blue");
+    writeFileSync(t.envFile.replace(/deploy\/\.env$/, "state/core-blue.state"), "exited\n");
+    const refused = t.run(["def5678"], { REFUSE_START: "def5678" });
+    expect(refused.status).toBe(1);
+    expect(refused.err).not.toContain("served all along");
+    expect(refused.err).toContain("core-green could not be started on def5678 (what docker said is above");
+    expect(refused.err).toContain("core-blue was not running when this began and still is not: NOTHING SERVES, as before this run");
+    expect(readFileSync(t.envFile, "utf8")).toBe("KE_TAG=abc1234\nKE_UID=10001\nCOMPOSE_PROFILES=blue\n");
   });
 });
 
