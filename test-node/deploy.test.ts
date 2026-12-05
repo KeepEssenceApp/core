@@ -544,7 +544,7 @@ describe("deploy/upgrade.sh --web", () => {
     const refusal = upgrade.indexOf('if [ -n "$web" ] && [ "$stop_first" = 1 ]; then');
     expect(refusal).toBeGreaterThan(upgrade.indexOf("legacy=1; stop_first=1"));
     // Nothing is started, stopped or moved before it: the first of those is further down.
-    for (const act of ["start_new\n", "compose stop", 'point "$new"', "write_upstream \"$new\"\n    #"]) {
+    for (const act of ["start_new\n", "compose stop", 'point "$new"', "write_upstream \"$new\"\n"]) {
       expect(upgrade.indexOf(act, upgrade.indexOf("\nold=$(live)"))).toBeGreaterThan(refusal);
     }
     const s = stage();
