@@ -43,7 +43,8 @@ export const requestUpload: Handler = async (cx) => {
     .bind(newId("fil"), user.id, sha256, r2Key(user.id, sha256), bytes, content_type, overQuota ? "over_quota" : "pending", now())
     .first<AssetRow>())!;
   if (asset.status === "stored") return ok({ asset_id: asset.id, status: "stored" });
-  // Over quota: nothing is uploaded. Saving with this id still works; the answer then says the image (or the file) was not stored.
+  // Over quota: nothing is uploaded, and this is still a 200 (clients already out repeat this step for as long as it
+  // fails). A save with this id is refused (saveItem): nothing is saved without its bytes.
   if (asset.status === "over_quota") return ok({ asset_id: asset.id, status: "over_quota" });
   const { url, expires } = await signedUploadUrl(cx.env, cx.origin, asset);
   return ok({ asset_id: asset.id, status: "upload", upload_url: url, expires_at: iso(expires) });

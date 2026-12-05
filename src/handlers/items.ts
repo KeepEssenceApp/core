@@ -33,6 +33,16 @@ import { likePattern } from "../services/work";
 /** What SQLite says, on D1 and on Node alike, when an item is written without an owner. */
 const NO_OWNER = "NOT NULL constraint failed: items.user_id";
 
+/**
+ * What a save hears when the storage quota had no room for its attachment (core#96): the item is not saved. One
+ * sentence for a picture, one for any other file (a PDF, a text file). The web page, the extension and the iOS app
+ * show the sentence after their own "Not saved: ", so neither opens with those words.
+ */
+const NO_ROOM = {
+  image: { zh: "空间满了，这张图片放不下。", en: "Storage is full: there is no room for this image." },
+  file: { zh: "空间满了，这个文件放不下。", en: "Storage is full: there is no room for this file." },
+};
+
 function saveResult(cx: Cx, status: "saved" | "duplicate", itemId: string, key: string, imageStored?: boolean) {
   return {
     status,
@@ -77,10 +87,16 @@ async function save(cx: Cx, answer: Answer): Promise<Result> {
     asset = await env.DB.prepare("SELECT * FROM assets WHERE id = ? AND user_id = ?").bind(b.asset_id, user.id).first<AssetRow>();
     if (!asset) throw err("bad_request", "没有这个附件。", "There is no such attachment.");
     if (asset.status === "pending") throw err("bad_request", "附件还没传完。", "The attachment was not uploaded completely.");
-    imageStored = asset.status === "stored";
+    // Over quota the bytes were never taken, and an item without them is not what was asked for (a picture saved
+    // with no words would be an empty item): nothing is saved, whatever else the request carries (core#96). Nothing
+    // has been written yet, and idempotent() gives the key back, so the same key saves once the bytes are stored.
+    // The code is `bad_request` and no other: the clients already out end a save on it, and would send the save
+    // again and again on another.
+    if (asset.status === "over_quota") throw err("bad_request", NO_ROOM[b.kind].zh, NO_ROOM[b.kind].en);
+    imageStored = true;
     // A text file is read here, once: its content is the item's body, so that triage and every
     // assistant get the text itself (QA #20). Images and PDFs stay files.
-    if (imageStored && isTextType(asset.content_type)) {
+    if (isTextType(asset.content_type)) {
       const fileText = await assetText(env, asset, bodyMaxChars(env));
       if (fileText) text = truncate(text ? `${text}\n\n${fileText}` : fileText, bodyMaxChars(env));
     }
@@ -94,10 +110,8 @@ async function save(cx: Cx, answer: Answer): Promise<Result> {
   const fetchNeeded = b.kind === "link" && (!text || !clientTitle);
   const source = cx.device!.client + (b.entry ? "/" + b.entry.replace(/[^\w.-]/g, "").slice(0, 40) : "");
   const days = LIMITS.item_expiry_default_days;
-  // Over quota the item is in and its bytes are not. The sentence names what was not stored by the item's kind: a picture is
-  // "the image", anything else (a PDF, a text file) is "the file". `image_stored` stays the one flag for both.
-  const skippedKey = b.kind === "image" ? "saved_image_skipped_quota" : "saved_file_skipped_quota";
-  const saved = ok(saveResult(cx, "saved", id, imageStored === false ? skippedKey : "saved", imageStored), 201);
+  // `image_stored` is there for an image and for a file, and is true: an item is only saved with its bytes.
+  const saved = ok(saveResult(cx, "saved", id, "saved", imageStored), 201);
   // The file's row was read above, and since then the file may have been removed (the last item that held it was
   // deleted, or the hourly job took a file nothing referred to). The item must not be written with a file that is
   // gone, and neither must its tag, its count, the key's answer or the reference. So an item that comes with a file
@@ -123,8 +137,7 @@ async function save(cx: Cx, answer: Answer): Promise<Result> {
       text || null,
       imageStored ? asset!.id : null,
       source,
-      // An image whose bytes were refused for quota has nothing to read.
-      imageStored === false && !text ? 1 : 0,
+      0,
       fetchNeeded ? "pending" : "none",
       days,
       t + days * DAY,

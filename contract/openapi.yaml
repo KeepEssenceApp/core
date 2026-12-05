@@ -117,10 +117,12 @@ x-shared-rules:
   save_messages:
     description: >
       The one sentence a saving client shows. The core returns the key and the text. When the
-      storage quota leaves no room for the bytes of an attachment, the item is still saved and the
-      core picks the key by the kind of the item: `saved_image_skipped_quota` for an image,
-      `saved_file_skipped_quota` for any other file (a PDF, a text file). `image_stored` is `false`
-      for both.
+      storage quota leaves no room for the bytes of an attachment, nothing is saved and no key of
+      this list is returned: `POST /v1/items` answers 400 `bad_request`, and the `message` of that
+      answer is the reason. The core no longer returns `saved_image_skipped_quota` and
+      `saved_file_skipped_quota`. The two keys stay in this list, with their sentences unchanged,
+      for clients released while the core still returned them, and are removed once none of those
+      is in use.
     saved: { zh: "已存入。", en: "Saved." }
     duplicate: { zh: "之前存过了，没有重复存。", en: "Already saved. Nothing was added." }
     saved_image_skipped_quota: { zh: "已存入。图片没存入：超出存储配额。", en: "Saved. The image was not stored: storage quota exceeded." }
@@ -485,6 +487,16 @@ paths:
         item still exists is swallowed: the answer says `duplicate` and nothing is added. The same
         holds for a text saved again with the same words (differences in spacing do not count).
         A client that cannot read an image's bytes may save its address as a `link` instead.
+
+        An `image` or a `file` whose `asset_id` was answered `over_quota` (the storage quota has no
+        room for its bytes) is not saved, whatever else the request carries. The answer is 400 with
+        the code `bad_request`, and nothing is written: no item, no tag, no count of a save. The
+        refusal is not kept under the `Idempotency-Key`: the same key sent again is handled as a
+        new save, and goes through once the bytes are stored. The `message` says that the image was
+        not saved because the storage quota has no room for it, or, for any other file (a PDF, a
+        text file), that the file was not; the kind of the item picks which of the two. The code is
+        `bad_request` and no other: clients already released take this code as the end of a save,
+        and would send the save again on another.
       x-tier: save
       parameters:
         - { $ref: "#/components/parameters/IdempotencyKey" }
@@ -858,9 +870,12 @@ paths:
       description: |
         `upload_url` is always on the core's own origin and carries its own signature, so the
         upload needs no credential and no extra host permission. On `over_quota` nothing is
-        uploaded; the client still saves the item with the returned `asset_id`, and the core
-        answers `saved_image_skipped_quota` for an image or `saved_file_skipped_quota` for any
-        other file.
+        uploaded and nothing can be saved with the returned `asset_id`. A client may end the save
+        here and tell the user that the storage quota has no room for the image or the file; one
+        that still sends `POST /v1/items` with this `asset_id` gets 400 `bad_request` with the
+        core's sentence, and nothing is written. `over_quota` stays a 200 answer with this
+        `status` and is never an error: clients already released repeat this step for as long as
+        it fails. The same bytes asked for again once there is room are answered `upload`.
       x-tier: save
       requestBody:
         required: true
@@ -1935,7 +1950,7 @@ components:
         item_id: { type: string }
         message_key: { type: string, description: A key of `x-shared-rules.save_messages`. }
         message: { type: string }
-        image_stored: { type: boolean }
+        image_stored: { type: boolean, description: "Present for an `image` or a `file`, and then `true`. `false` was the answer of a save whose bytes did not fit the storage quota; such a save is now refused and `false` is no longer returned." }
 
     Analysis:
       type: object

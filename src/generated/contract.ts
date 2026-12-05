@@ -70,7 +70,7 @@ export const CONTRACT: Contract = {
       ]
     },
     "save_messages": {
-      "description": "The one sentence a saving client shows. The core returns the key and the text. When the storage quota leaves no room for the bytes of an attachment, the item is still saved and the core picks the key by the kind of the item: `saved_image_skipped_quota` for an image, `saved_file_skipped_quota` for any other file (a PDF, a text file). `image_stored` is `false` for both.\n",
+      "description": "The one sentence a saving client shows. The core returns the key and the text. When the storage quota leaves no room for the bytes of an attachment, nothing is saved and no key of this list is returned: `POST /v1/items` answers 400 `bad_request`, and the `message` of that answer is the reason. The core no longer returns `saved_image_skipped_quota` and `saved_file_skipped_quota`. The two keys stay in this list, with their sentences unchanged, for clients released while the core still returned them, and are removed once none of those is in use.\n",
       "saved": {
         "zh": "已存入。",
         "en": "Saved."
