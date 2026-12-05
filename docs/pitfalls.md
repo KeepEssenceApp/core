@@ -283,7 +283,7 @@
 `POST /v1/items` 回 400 时的 `error.message`，网页、扩展、iOS App 都当成「没存入：{reason}」里的原因显示。所以这些句子（`src/handlers/items.ts` 的 `REFUSED`、`NO_ROOM`，`src/errors.ts` 里 `too_large` 的缺省句）不以「没存入」开头，用存东西的人的话说怎么了、接下来怎么办。字是给定的（QA #155），要换先问定字的人，不在这里改。
 - 四句各在什么时候回：网址过不了 `new URL`（比如端口大于 65535）回 `address`，同一个地址再存还是它；附件行不在了回 `gone`（上传和存入之间被清走，或者客户端给了一个不存在的 `asset_id`），客户端再存一次会重新申请上传；附件行还是 `pending` 回 `pending`，传完之后同一把键再存就收下；申请上传时 `bytes` 超过上限回 413 `too_large`。
 - `too_large` 那句只改 core，用户看到的不变。网页对任何文件（`src/save.ts`，自己的 `inbox.too_large`）、扩展和 iOS App 对图片（`why_image_large`、`share.image_too_large`）都在问 core 之前先量过大小，说的是自己的句子；iPhone 快捷指令收到 `too_large` 也说自己写好的那句，不读 core 的。要看到 core 这句，只能直接调接口（`POST /v1/assets`，`bytes` 比上限大 1），或者用自己写的客户端。
-- 句子里的「3 MB」是把契约的 `x-limits.asset_max_bytes`（3,145,728 字节）按 1,048,576 字节一份折出来的数，写死在句子里。上限改了，`test/refusal-sentences.test.ts` 会不过，到时候连句子一起改。网页和 iOS App 自己的句子写的是「3 MiB」。
+- 句子里的「3 MB」是把契约的 `x-limits.asset_max_bytes`（3,145,728 字节）按 1,048,576 字节一份折出来的数，写死在句子里。上限改了，`test/refusal-sentences.test.ts` 会不过，到时候连句子一起改。单位是定下来的：用户看得到的句子写「3 MB」，契约、代码和单子里照旧写 3 MiB，算法不变（QA #87，评论 7434855320）。网页和 iOS App 自己的句子原来写「3 MiB」，随各自下一次改字换成 MB。
 验证方式：本机自动测试（`test/refusal-sentences.test.ts` 5 条，Workers 和 Node 两套都跑；在 `13fa3de` 的 `src/` 上有 4 条不过）。「自家的客户端显示不到」是读各端 `main` 的代码得出的（web `035a59a`、extension `802c718`、ios `3539365`），没有在各端上跑；iOS App 存图片以外的文件时量不量大小，没有读。线上没有验过。
 
 ## 设计上要记住的
