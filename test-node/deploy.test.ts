@@ -1050,6 +1050,9 @@ case "$*" in
     [ "$(cat "$S/$2.state" 2> /dev/null)" = running ] || exit 1
     image=$(cat "$S/$2.image")
     among "\${SILENT:-}" "\${image#keepessence-core:}" && exit 1 ;;
+  "compose "*" exec -T app wget "*)
+    echo x >> "$S/asked-through-the-proxy"
+    [ "$(wc -l < "$S/asked-through-the-proxy")" -gt "\${PROXY_SILENT_FOR:-0}" ] || exit 1 ;;
   "compose "*" run --rm --no-deps -T app caddy validate "*) [ -z "\${REFUSE_PROXY_CHECK:-}" ] || refuse "pull access denied for caddy" ;;
 esac
 exit 0
@@ -1190,7 +1193,26 @@ describe("deploy/upgrade.sh --stop-first, when docker refuses the new one", () =
     expect(s.upstream()).toBe("to core-green:8801\n");
   });
 
-  it("a colour the proxy is on that is not running is not said to serve, by either way of upgrading", () => {
+  it("says that the old colour is started again and answers only after a request through the proxy was answered 200", () => {
+    // The proxy does not answer the first two times it is asked (it is still looking for the colour that was stopped).
+    const s = upgradeStage("blue");
+    const r = s.run(["--stop-first", "def5678"], { REFUSE_START: "all", PROXY_SILENT_FOR: "2" });
+    expect(r.status).toBe(1);
+    expect(r.err).toContain("The proxy is back on core-blue, which is started again as it was and answers");
+    expect(readFileSync(s.envFile.replace(/deploy\/\.env$/, "state/asked-through-the-proxy"), "utf8")).toBe("x\nx\nx\n");
+    // And when it never does within the wait: that is not "answers".
+    const t = upgradeStage("blue");
+    const never = t.run(["--stop-first", "def5678"], { REFUSE_START: "all", PROXY_SILENT_FOR: "999", KE_UPGRADE_WAIT: "2" });
+    expect(never.status).toBe(1);
+    expect(never.err).not.toContain("started again as it was and answers");
+    expect(never.err).toContain("The proxy was sent back to core-blue, and core-blue answers in its container, but no request through the proxy was answered 200 in time (see 'logs app'). NOTHING SERVES");
+    const back = /\nback_on_the_old_one\(\) \{\n([\s\S]*?)\n\}\n/.exec(upgrade)![1]!;
+    expect(back.indexOf("until through_the_proxy; do")).toBeGreaterThan(back.indexOf('wait_until_it_answers "$old" "$until"'));
+  });
+});
+
+describe("deploy/upgrade.sh, either way of upgrading, when the colour the proxy is on was not running", () => {
+  it("it is not said to serve: not at the start, and not at the end when the new one does not come up beside it (the overlap)", () => {
     for (const args of [["--stop-first", "def5678"], ["def5678"]]) {
       const s = upgradeStage("blue");
       writeFileSync(s.envFile.replace(/deploy\/\.env$/, "state/core-blue.state"), "exited\n");

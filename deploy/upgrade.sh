@@ -321,11 +321,19 @@ back_on_the_image_before() {
 # started again: the container it was, on the image and the directories it had.
 back_on_the_old_one() {
   quiet compose stop "core-$new" || true
-  local moved=1
+  local moved=1 until
   point "$old" || moved=0
   quiet compose start "core-$old" || { why="could not be started again"; return 1; }
-  wait_until_it_answers "$old" $((SECONDS + wait_seconds)) || return 1
+  until=$((SECONDS + wait_seconds))
+  wait_until_it_answers "$old" "$until" || return 1
   [ "$moved" = 1 ] || { why="answers, but the proxy $proxy_why and is still on core-$new"; return 1; }
+  # Answering in its container is not yet answering callers: the proxy may go on looking for it for some seconds
+  # after it is back (a name it could not resolve while the container was stopped). "Answers" is said of a
+  # request through the proxy that was answered 200, asked until the same moment.
+  until through_the_proxy; do
+    if [ "$SECONDS" -ge "$until" ]; then why="answers in its container, but no request through the proxy was answered 200 in time (see 'logs app')"; return 1; fi
+    sleep 1
+  done
 }
 # The move from the layout before the proxy, and the layout with the proxy does not come up. The application is
 # started again as `app`, as that layout had it: on the image `app` had, with the port of the host.
