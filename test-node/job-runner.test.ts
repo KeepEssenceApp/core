@@ -1,6 +1,7 @@
 // The worker of a process (src/node/job-runner.ts): how much it takes, when it writes, and how it stops. With the
 // tests' own kinds and handlers: none is registered in the server yet. One run of one job is tested on both runtimes
 // in test/job-runner.test.ts; a real process that is stopped or killed, in test-node/job-runner-process.test.ts.
+import { appendFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { advance, MINUTE, now, SECOND } from "../src/clock";
 import type { NodeD1Database } from "../src/node/d1";
@@ -246,6 +247,30 @@ describe("a worker with nothing to do writes nothing", () => {
     expect(looked.mock.calls.length).toBeGreaterThan(20);
     expect(commits() - committed).toBe(0);
     expect(g.started).toEqual([]);
+  });
+
+  it("a look over thousands of rows that wait behind their accounts' limits is short, and writes nothing", async () => {
+    const ann = (await signIn(env, "ann@example.com")).userId;
+    const bob = (await signIn(env, "bob@example.com")).userId;
+    for (const [user, n] of [[ann, 6000], [bob, 3000]] as const) {
+      for (let from = 0; from < n; from += 500) await queue("t.page", Array.from({ length: 500 }, (_, i) => ({ userId: user, ref: `${user}-${from + i}` })));
+    }
+    const g = gated();
+    const w = worker(g.handlers);
+    await w.look();
+    // Four of each account are held, 8,992 wait, and the lane has room for eight more: every look goes through them.
+    expect(w.running("ingest")).toBe(8);
+    const committed = commits();
+    const times: number[] = [];
+    for (let i = 0; i < 5; i++) {
+      const started = performance.now();
+      await w.look();
+      times.push(performance.now() - started);
+    }
+    expect(commits() - committed).toBe(0);
+    expect(g.started.length).toBe(8);
+    if (process.env.KE_MEASURE) appendFileSync(process.env.KE_MEASURE, `a look over 8,992 rows waiting behind their accounts' limits: ${times.map((t) => t.toFixed(1)).join(", ")} ms\n`);
+    expect(Math.max(...times)).toBeLessThan(1000);
   });
 
   it("and when there is something, the look that finds it is the one commit", async () => {
