@@ -336,9 +336,15 @@ describe("K7 attachments: a removal and another request at the same time", () =>
   });
 
   // What another request does between a request's read of a row and its write. `step` runs once, when the request
-  // has read one row with exactly the statement `read` and before it does anything else.
+  // has read (one row, or all the rows) with exactly the statement `read` and before it does anything else.
   function afterFirst(env: Env, read: string, step: () => Promise<unknown>): Env {
     let todo: (() => Promise<unknown>) | undefined = step;
+    const then = async <T>(got: T): Promise<T> => {
+      const next = todo;
+      todo = undefined;
+      if (next) await next();
+      return got;
+    };
     return {
       ...env,
       DB: {
@@ -350,13 +356,8 @@ describe("K7 attachments: a removal and another request at the same time", () =>
             bind: (...values: unknown[]) => {
               const bound = statement.bind(...values);
               return {
-                first: async () => {
-                  const row = await bound.first();
-                  const next = todo;
-                  todo = undefined;
-                  if (next) await next();
-                  return row;
-                },
+                first: async () => then(await bound.first()),
+                all: async () => then(await bound.all()),
               };
             },
           };
@@ -472,6 +473,89 @@ describe("K7 attachments: a removal and another request at the same time", () =>
     }
     expect(await fileless(env)).toEqual([]);
     expect((await db(env, "SELECT storage_bytes FROM users WHERE id = ?", ann.userId))[0].storage_bytes).toBe(kept);
+  });
+
+  // #69: an item's reference to its file comes off in the batch that removes the item, and only when that batch
+  // finds the item. Two items are saved with one file; one of them is removed twice at the same moment.
+  // `whileDeleting`: `step` runs once, when a DELETE has read the item and before it writes anything.
+  // `whileCleaning`: the same for the hourly clean-up, when it has read the archived copies that are due.
+  const whileDeleting = (env: Env, step: () => Promise<unknown>) => afterFirst(env, "SELECT * FROM items WHERE id = ? AND user_id = ? AND archived_at IS NULL", step);
+  const whileCleaning = (env: Env, step: () => Promise<unknown>) =>
+    afterFirst(env, "SELECT id, user_id, asset_id FROM items WHERE archived_at IS NOT NULL AND archived_at <= ? LIMIT 20", step);
+  const remove = (env: Env, token: string, itemId: string) => call(env, "DELETE", `/v1/items/${itemId}`, { token });
+  async function shared(env: Env, token: string, bytes: Uint8Array) {
+    const file = await upload(env, token, bytes);
+    const goes = await saveWith(env, token, file.id);
+    const stays = await saveWith(env, token, file.id);
+    expect([goes.status, stays.status]).toEqual([201, 201]);
+    expect(await db(env, "SELECT refs FROM assets WHERE id = ?", file.id)).toEqual([{ refs: 2 }]);
+    return { fileId: file.id, goes: goes.json.item_id as string, stays: stays.json.item_id as string };
+  }
+  /** The file is there for the item that stays: one reference, the row, the object, and a download that works. */
+  async function stillHeld(env: Env, ann: { token: string; userId: string }, bytes: Uint8Array, fileId: string, stays: string) {
+    expect(await db(env, "SELECT refs, status FROM assets WHERE id = ?", fileId)).toEqual([{ refs: 1, status: "stored" }]);
+    expect(await env.FILES.get(`u/${ann.userId}/${await sha(bytes)}`)).not.toBeNull();
+    expect((await call(env, "GET", `/v1/items/${stays}`, { token: ann.token })).json.asset_id).toBe(fileId);
+    const dl = await call(env, "GET", `/v1/assets/${fileId}`, { token: ann.token });
+    expect((await call(env, "GET", dl.json.download_url)).status).toBe(200);
+    expect(await fileless(env)).toEqual([]);
+  }
+
+  it("K7 attachments: an item deleted twice at the same moment takes one reference off its file, and the other item keeps the file", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const bytes = PNG();
+    const { fileId, goes, stays } = await shared(env, ann.token, bytes);
+    // Both deletes have read the item; the second one is through before the first one writes.
+    let second: any;
+    const first = await remove(
+      whileDeleting(env, async () => {
+        second = await remove(env, ann.token, goes);
+      }),
+      ann.token,
+      goes,
+    );
+    expect([first.status, second.status]).toEqual([204, 204]);
+    expect(await db(env, "SELECT id FROM items WHERE user_id = ?", ann.userId)).toEqual([{ id: stays }]);
+    await stillHeld(env, ann, bytes, fileId, stays);
+    expect((await db(env, "SELECT storage_bytes FROM users WHERE id = ?", ann.userId))[0].storage_bytes).toBe(bytes.byteLength);
+    // Deleted in its turn, the other item takes the file with it, and its bytes come off once.
+    expect((await remove(env, ann.token, stays)).status).toBe(204);
+    expect(await db(env, "SELECT id FROM assets")).toEqual([]);
+    expect(await env.FILES.get(`u/${ann.userId}/${await sha(bytes)}`)).toBeNull();
+    expect((await db(env, "SELECT storage_bytes FROM users WHERE id = ?", ann.userId))[0].storage_bytes).toBe(0);
+  });
+
+  it("K7 attachments: the hourly clean-up run twice at the same moment takes one reference off the file of a copy it removes", async () => {
+    const env = makeEnv({ DELETE_COPIES_ON_USER_DELETE: "false", ARCHIVE_RETENTION_DAYS: "1" });
+    const ann = await signIn(env);
+    const bytes = PNG();
+    const { fileId, goes, stays } = await shared(env, ann.token, bytes);
+    // Deleted by the user, the copy is kept out of sight, and it keeps its reference.
+    expect((await remove(env, ann.token, goes)).status).toBe(204);
+    expect(await db(env, "SELECT refs FROM assets WHERE id = ?", fileId)).toEqual([{ refs: 2 }]);
+    advance(25 * HOUR);
+    // Two runs have read the copy as due; the second one is through before the first one writes.
+    await runHourly(whileCleaning(env, () => runHourly(env)));
+    expect(await db(env, "SELECT id FROM items WHERE user_id = ?", ann.userId)).toEqual([{ id: stays }]);
+    await stillHeld(env, ann, bytes, fileId, stays);
+  });
+
+  it("K7 attachments: two deletes of one item side by side take one reference off its file, whichever is first", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    for (let round = 0; round < 8; round++) {
+      const bytes = PNG([round, 6, 9]);
+      const { fileId, goes, stays } = await shared(env, ann.token, bytes);
+      const [one, two] = await Promise.all([remove(env, ann.token, goes), remove(env, ann.token, goes)]);
+      // One of them removed it; the other did so too, or read the item after it was gone and says so.
+      expect([
+        [204, 204],
+        [204, 404],
+      ]).toContainEqual([one.status, two.status].sort());
+      expect(await db(env, "SELECT id FROM items WHERE asset_id = ?", fileId)).toEqual([{ id: stays }]);
+      await stillHeld(env, ann, bytes, fileId, stays);
+    }
   });
 
   it("K7 attachments: the same file uploaded again between the row going and the object going keeps its object", async () => {
