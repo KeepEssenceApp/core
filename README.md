@@ -1,7 +1,7 @@
 # KeepEssence core
 
-KeepEssence 的核心（服务器）。部署在 Cloudflare 上，你可以用自己的账号部署一套。
-The KeepEssence server: self-hostable on your own Cloudflare account.
+KeepEssence 的核心（服务器）：Node、SQLite、本地文件，用 Docker Compose 部署在一台 Linux 机器上，前面接 Cloudflare 隧道。你可以自己部署一套，自托管说明正在重写。<!-- 等说明写好后换成链接 -->不再支持在 Cloudflare 的 Workers、D1、R2 上自托管。
+The KeepEssence server: Node, SQLite and local files, deployed with Docker Compose on one Linux machine behind a Cloudflare Tunnel. You can run your own; the self-hosting guide is being rewritten.<!-- link once it is ready --> Self-hosting on Cloudflare Workers, D1 and R2 is no longer supported.
 
 状态：1.x，内测中，部署在 keepessence.app。本地自动测试全过（见下面「测试」）；线上验过登录、存入、内置助手的初筛和解读、每日摘要、短码接入、助手经 MCP 接入。验收标准和逐条结果见 [spec 的验收标准](https://github.com/KeepEssenceApp/spec/blob/main/product/acceptance.md)。
 
@@ -9,13 +9,13 @@ The KeepEssence server: self-hostable on your own Cloudflare account.
 
 | 部分 | 用什么 | 职责 |
 |---|---|---|
-| HTTP API | Workers | 客户端的接口：存入、读、管理 |
-| MCP 端点 | Workers | 助手取活、交回；REST 与 MCP 工具一一对应 |
-| 授权 | Workers | 邮箱验证码登录、客户端的短码接入、助手的 OAuth；自己运行、只能粘贴固定请求头的助手另有接入凭据这条备选的路 |
-| 内置助手 | Workers + Cron | 分派助手做初筛；工作助手出四项解读和每日摘要。它们走和外部助手同一套接口 |
-| 定时任务 | Cron Triggers | 每分钟：补抓网页、初筛、解读、每日摘要、通知。每小时：过期归档、清理 |
-| 数据 | D1 | 条目、解读、每日摘要、笔记、设备、授权、认领、用量 |
-| 附件 | R2 | 图片与文件，地址由核心自己签发，带期限 |
+| HTTP API | Node（Hono） | 客户端的接口：存入、读、管理 |
+| MCP 端点 | Node | 助手取活、交回；REST 与 MCP 工具一一对应 |
+| 授权 | Node | 邮箱验证码登录、客户端的短码接入、助手的 OAuth；自己运行、只能粘贴固定请求头的助手另有接入凭据这条备选的路 |
+| 内置助手 | Node + 进程里的定时器 | 分派助手做初筛；工作助手出四项解读和每日摘要。它们走和外部助手同一套接口 |
+| 定时任务 | 进程里的定时器（`CRON=0` 关掉） | 每分钟：补抓网页、初筛、解读、每日摘要、通知。每小时：过期归档、清理 |
+| 数据 | SQLite（数据目录里的 `core.sqlite`） | 条目、解读、每日摘要、笔记、设备、授权、认领、用量 |
+| 附件 | 本地文件目录（数据目录下的 `files/`） | 图片与文件，地址由核心自己签发，带期限 |
 
 ## 先读
 
@@ -38,7 +38,7 @@ The KeepEssence server: self-hostable on your own Cloudflare account.
 | `src/mcp.ts` | MCP 端点 |
 | `src/cron.ts` | 定时任务 |
 | `src/clock.ts` | 唯一的时间来源，测试靠拨它来验过期、21:00、合并通知 |
-| `migrations/` | D1 的表 |
+| `migrations/` | 数据库的表。启动时按文件名补跑还没跑过的，记在 `d1_migrations` 表里 |
 | `test/` | 自动测试，名字以验收条目开头，例如 `K9 claims: two assistants cannot hold the same item` |
 | `docs/admin-api.md` | 管理接口的定义（不在契约里） |
 | `docs/pitfalls.md` | 踩过的坑 |
@@ -100,9 +100,9 @@ curl -X POST $B/v1/items -H "Authorization: Bearer <上一步的 credential>" \
 
 - **不看内容。** 这些接口只返回数量、时间、设备和助手的名称，不返回任何条目、解读、每日摘要、笔记的标题或正文。有一条测试专门往内容里放标记，再查所有管理接口的返回里有没有它。
 - **停用**之后，这个账户的设备和助手的凭据一律 401，不能登录也取不到验证码，内置助手和定时任务跳过它，它的助手认领着的活当场放回。数据原样留着，恢复之后不用重新登录。
-- **删除**不能恢复：数据库里每张带 `user_id` 的表（从表结构里现查，不靠手写的清单）、R2 里 `u/{user_id}/` 下的文件、邀请，一并删掉。
+- **删除**不能恢复：数据库里每张带 `user_id` 的表（从表结构里现查，不靠手写的清单）、文件目录里 `u/{user_id}/` 下的文件、邀请，一并删掉。
 - 每个动作都记在 `admin_audit` 表里，记录里不放验证码和凭据。
-- 概览里的版本号缺省是 `package.json` 里的版本；想让它显示实际发布的版本，在 `wrangler.toml` 的 `[vars]` 里加 `CORE_VERSION`。
+- 概览里的版本号缺省是 `package.json` 里的版本。用 Docker Compose 部署时，`deploy/docker-compose.yml` 把 `CORE_VERSION` 设成部署的那个提交（`deploy/.env` 里的 `KE_TAG`），概览里显示的就是它。
 
 本地不会自动跑定时任务。要手动触发一次：
 
@@ -132,7 +132,7 @@ ALLOW_HTTP=1 SIGNING_KEY=... ADMIN_SECRET=... npm run start:node   # http://127.
 
 ### 同一个域名下的网页和接口
 
-线上 `keepessence.app` 整个域名归核心。核心自己答的路径之外，其余请求在 Workers 上经 `WEB` 绑定转给 `keepessence-web`：一个没有代码、只有静态文件的 Worker（web 仓库的 `wrangler.toml`：`[assets] directory = "./dist"`、`not_found_handling = "single-page-application"`，其余都是平台的缺省值，没有 `_headers` 和 `_redirects`）。在 Node 上设 `WEB_DIR=<web 仓库构建出的 dist 目录>`，这些请求改由 `src/node/web.ts` 从这个目录回答，规则照平台的静态文件服务（workers-sdk 的 `asset-worker`）逐条实现；`src/index.ts` 一行没改，它看到的仍是一个 `WEB`。
+`keepessence.app` 整个域名归核心。核心自己答的路径之外，其余请求由核心从网页目录直接回答：设 `WEB_DIR=<web 仓库构建出的 dist 目录>`，由 `src/node/web.ts` 从这个目录回答。规则逐条照 V1 时的做法实现：V1 在 Workers 上经 `WEB` 绑定把这些请求转给 `keepessence-web`，一个没有代码、只有静态文件的 Worker（web 仓库的 `wrangler.toml`：`[assets] directory = "./dist"`、`not_found_handling = "single-page-application"`，其余都是平台的缺省值，没有 `_headers` 和 `_redirects`），也就是平台的静态文件服务（workers-sdk 的 `asset-worker`）。`src/index.ts` 一行没改，它看到的仍是一个 `WEB`。
 
 **哪些路径归谁**（判断在 `src/index.ts`，两边共用；顺序就是表里的顺序）
 
@@ -322,7 +322,7 @@ npm run typecheck   # 类型检查
 
 ## 部署
 
-用 Docker Compose 部署在一台 Linux 机器上，前面接 Cloudflare 隧道；宿主机上只需要 Docker（带 compose 插件）和 git，不用装 Node。给自己部署的人的说明正在重写。<!-- 等说明写好后换成链接 -->
+用 Docker Compose 部署在一台 Linux 机器上，前面接 Cloudflare 隧道；宿主机上只需要 Docker（带 compose 插件），不用装 Node。给自己部署的人的说明正在重写。<!-- 等说明写好后换成链接 -->
 
 不再支持部署到 Cloudflare 的 Workers、D1、R2。
 
@@ -330,9 +330,9 @@ npm run typecheck   # 类型检查
 
 ### 可以调的数
 
-都在 `wrangler.toml` 的 `[vars]` 里，改完重新部署。
+都是环境变量。用 Docker Compose 部署时写在 `deploy/app.env` 里，改完跑一次 `deploy/upgrade.sh`（不带参数）让应用重读；`restart` 不会重读 env 文件。
 
-| 名字 | 缺省 | 是什么 |
+| 名字 | 样例 `app.env` 里的值 | 是什么 |
 |---|---|---|
 | `TRIAGE_BATCH`、`TRIAGE_USERS_PER_RUN` | 5、2 | 分派助手每分钟每个用户初筛几条、一次照顾几个用户 |
 | `ANALYSIS_BATCH`、`ANALYSIS_USERS_PER_RUN` | 3、1 | 工作助手每分钟每个用户解读几条、一次照顾几个用户 |
@@ -344,9 +344,11 @@ npm run typecheck   # 类型检查
 | `DELETE_COPIES_ON_USER_DELETE` | true | 用户删除条目时是否连数据一起删。`false` 则只是藏起来，之后按下一项清理 |
 | `ARCHIVE_RETENTION_DAYS` | 空 | 空：到期的条目一直留着（用户看不见）。N：到期满 N 天后清掉 |
 
+代码里的缺省和它不全一样，不写就用代码的缺省，所以这一段要整段留在 `app.env` 里。
+
 寿命、认领期限、大小上限这些数字在契约的 `x-limits` 里，不在这里改。
 
-Workers 免费档每次调用只有很少的 CPU 时间和 50 次数据库查询。上表的缺省值是按这个限制估的，没有在线上的免费档实测过；用户多了以后升到付费档，再把每分钟的条数调大。
+上表的数是当初按 Cloudflare Workers 免费档的限制（每次调用很少的 CPU 时间、50 次数据库查询）估的，没有在线上实测过；现在样例 `app.env` 沿用同样的值。
 
 ## 参与
 
