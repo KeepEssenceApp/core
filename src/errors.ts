@@ -27,7 +27,9 @@ export const DEFAULT_TEXTS: Record<ErrorCode, Text> = {
   not_found: { zh: "没有这个东西。", en: "There is no such thing." },
   conflict: { zh: "这个请求和当前状态冲突。", en: "The request conflicts with the current state." },
   gone: { zh: "它已经不在了。", en: "It is no longer available." },
-  too_large: { zh: "文件超过了允许的大小。", en: "The upload is larger than allowed." },
+  // Every `too_large` is one file over the contract's `asset_max_bytes`, and the sentence names that limit: when the
+  // limit changes, the number here changes with it (test/refusal-sentences.test.ts holds the two together).
+  too_large: { zh: "这个文件太大了，最大能存 3 MB。", en: "This file is too large. Files can be up to 3 MB." },
   unsupported_type: { zh: "文件头和允许的类型不符。", en: "The file header does not match an allowed type." },
   rate_limited: { zh: "请求太多，请稍后再试。", en: "Too many requests. Try again later." },
   not_invited: { zh: "这个邮箱不在邀请名单里。", en: "This email is not on the invitation list." },

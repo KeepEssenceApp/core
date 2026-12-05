@@ -139,7 +139,7 @@ describe("K7 attachments", () => {
     // A title and a text come with the picture: the save is refused whole (core#96).
     const refused = await call(env, "POST", "/v1/items", { token: ann.token, body: { kind: "image", asset_id: up.json.asset_id, text: "Caption of the picture.", title: "A picture" }, idem: idem() });
     expect(refused.status).toBe(400);
-    expect(refused.json).toEqual({ error: { code: "bad_request", message: "Your storage is full and this image won’t fit. Delete a few items with images or files, then save it again." } });
+    expect(refused.json).toEqual({ error: { code: "bad_request", message: "Your storage is full and this image won’t fit. Delete some items with images or files, then save it again." } });
     expect(await db(env, "SELECT id FROM items")).toHaveLength(0);
     expect(await db(env, "SELECT item_id FROM item_tags")).toHaveLength(0);
     expect(await db(env, "SELECT saved FROM daily_counts WHERE saved > 0")).toHaveLength(0);
@@ -172,8 +172,8 @@ describe("K7 attachments: the storage quota sentence follows the kind of the ite
   const PDF = (extra = "synthetic") => new TextEncoder().encode(`%PDF-1.4\n% ${extra}\n%%EOF\n`);
   const SENTENCES = {
     saved: { zh: "已存入。", en: "Saved." },
-    image: { zh: "空间满了，放不下这张图片。删掉几条带图片或文件的，再存一次。", en: "Your storage is full and this image won’t fit. Delete a few items with images or files, then save it again." },
-    file: { zh: "空间满了，放不下这个文件。删掉几条带图片或文件的，再存一次。", en: "Your storage is full and this file won’t fit. Delete a few items with images or files, then save it again." },
+    image: { zh: "空间满了，放不下这张图片。删掉一些带图片或文件的条目，再存一次。", en: "Your storage is full and this image won’t fit. Delete some items with images or files, then save it again." },
+    file: { zh: "空间满了，放不下这个文件。删掉一些带图片或文件的条目，再存一次。", en: "Your storage is full and this file won’t fit. Delete some items with images or files, then save it again." },
   };
 
   async function saveAs(env: any, token: string, lang: "zh" | "en", body: Record<string, unknown>, key = idem()) {
@@ -482,7 +482,7 @@ describe("K7 attachments: a removal and another request at the same time", () =>
     // What the hourly job does to a stored file nothing has referred to for a day.
     const refused = await saveWith(whileSaving(env, () => deleteIfUnreferenced(env, ann.userId, file.id)), ann.token, file.id, key);
     expect(refused.status).toBe(400);
-    expect(refused.json.error).toMatchObject({ code: "bad_request", message: "There is no such attachment." });
+    expect(refused.json.error).toMatchObject({ code: "bad_request", message: "It didn’t come through. Just save it again." });
     // Nothing of the save is there: no item, no tag, no count, and no answer under the key.
     expect(await written(env, ann.userId)).toEqual({ items: 0, tags: 0, counted: 0, keys: 0 });
     expect(await db(env, "SELECT id FROM assets")).toEqual([]);
@@ -518,7 +518,7 @@ describe("K7 attachments: a removal and another request at the same time", () =>
     // The save has read the row with one reference; the item that holds it is deleted, and the file goes with it.
     const second = await saveWith(whileSaving(env, () => call(env, "DELETE", `/v1/items/${first.json.item_id}`, { token: ann.token })), ann.token, file.id);
     expect(second.status).toBe(400);
-    expect(second.json.error).toMatchObject({ code: "bad_request", message: "There is no such attachment." });
+    expect(second.json.error).toMatchObject({ code: "bad_request", message: "It didn’t come through. Just save it again." });
     expect(await db(env, "SELECT id FROM items")).toEqual([]);
     expect(await db(env, "SELECT id FROM assets")).toEqual([]);
     expect((await env.FILES.list()).objects).toHaveLength(0);
@@ -986,7 +986,7 @@ describe("K7 attachments: a removal and another request at the same time", () =>
     // A client that saves with the id it was given is refused for the quota, not told that there is no such file.
     const refused = await saveWith(env, ann.token, again.json.asset_id);
     expect(refused.status).toBe(400);
-    expect(refused.json).toEqual({ error: { code: "bad_request", message: "Your storage is full and this image won’t fit. Delete a few items with images or files, then save it again." } });
+    expect(refused.json).toEqual({ error: { code: "bad_request", message: "Your storage is full and this image won’t fit. Delete some items with images or files, then save it again." } });
     expect(await db(env, "SELECT id FROM items")).toHaveLength(0);
     expect(await counted(env, ann.userId)).toBe(used);
   });
