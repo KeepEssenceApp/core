@@ -335,9 +335,9 @@ describe("K7 attachments: a removal and another request at the same time", () =>
     expect((await db(env, "SELECT storage_bytes FROM users WHERE id = ?", ann.userId))[0].storage_bytes).toBe(0);
   });
 
-  // #57: the other way round. An item is saved with a file only while the file is stored at the moment the item is
-  // written. `step` runs once, when the save has read the file's row and before it writes anything.
-  function whileSaving(env: Env, step: () => Promise<unknown>): Env {
+  // What another request does between a request's read of a row and its write. `step` runs once, when the request
+  // has read one row with exactly the statement `read` and before it does anything else.
+  function afterFirst(env: Env, read: string, step: () => Promise<unknown>): Env {
     let todo: (() => Promise<unknown>) | undefined = step;
     return {
       ...env,
@@ -345,7 +345,7 @@ describe("K7 attachments: a removal and another request at the same time", () =>
         batch: (statements: any[]) => env.DB.batch(statements),
         prepare: (sql: string) => {
           const statement = env.DB.prepare(sql);
-          if (sql !== "SELECT * FROM assets WHERE id = ? AND user_id = ?") return statement;
+          if (sql !== read) return statement;
           return {
             bind: (...values: unknown[]) => {
               const bound = statement.bind(...values);
@@ -364,6 +364,10 @@ describe("K7 attachments: a removal and another request at the same time", () =>
       },
     } as unknown as Env;
   }
+
+  // #57: the other way round. An item is saved with a file only while the file is stored at the moment the item is
+  // written. `step` runs once, when the save has read the file's row and before it writes anything.
+  const whileSaving = (env: Env, step: () => Promise<unknown>) => afterFirst(env, "SELECT * FROM assets WHERE id = ? AND user_id = ?", step);
   const saveWith = (env: Env, token: string, assetId: string, key = idem()) =>
     call(env, "POST", "/v1/items", { token, body: { kind: "image", asset_id: assetId, title: "A picture" }, idem: key });
   /** Items whose file has no row. */
@@ -569,5 +573,261 @@ describe("K7 attachments: a removal and another request at the same time", () =>
     expect((await complete(env, ann.token, id)).status).toBe(204);
     expect(await db(env, "SELECT status, bytes, content_type FROM assets WHERE id = ?", id)).toEqual([{ status: "stored", bytes: bytes.byteLength, content_type: "image/png" }]);
     expect(await counted(env, ann.userId)).toBe(bytes.byteLength);
+  });
+
+  // #64: asking to upload a file again does not undo a complete. `step` runs once, when the ask has read the file's
+  // row as not stored and before it rewrites the row.
+  const whileAsking = (env: Env, step: () => Promise<unknown>) => afterFirst(env, "SELECT * FROM assets WHERE user_id = ? AND sha256 = ?", step);
+  const stored = async (env: Env, id: string) => db(env, "SELECT status, bytes, content_type FROM assets WHERE id = ?", id);
+
+  it("K7 attachments: a file completed while it is being asked for again stays stored and is counted once", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const bytes = PNG();
+    const id = await announced(env, ann.token, bytes);
+    // A client that asks again after a timeout: the second ask has read the row as pending when the first is completed.
+    let done: any;
+    const again = await ask(
+      whileAsking(env, async () => {
+        done = await complete(env, ann.token, id);
+      }),
+      ann.token,
+      bytes,
+    );
+    expect(done.status).toBe(204);
+    expect(again.status).toBe(200);
+    expect(again.json).toEqual({ asset_id: id, status: "stored" });
+    expect(await stored(env, id)).toEqual([{ status: "stored", bytes: bytes.byteLength, content_type: "image/png" }]);
+    expect(await counted(env, ann.userId)).toBe(bytes.byteLength);
+    // The file is there to read at once, and a complete sent again adds nothing.
+    const dl = await call(env, "GET", `/v1/assets/${id}`, { token: ann.token });
+    expect(dl.status).toBe(200);
+    expect((await call(env, "GET", dl.json.download_url)).status).toBe(200);
+    expect((await complete(env, ann.token, id)).status).toBe(204);
+    expect(await counted(env, ann.userId)).toBe(bytes.byteLength);
+  });
+
+  it("K7 attachments: a file completed while it is being asked for again as another size and type keeps what was checked", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const bytes = PNG();
+    const id = await announced(env, ann.token, bytes);
+    const again = await ask(whileAsking(env, () => complete(env, ann.token, id)), ann.token, bytes, "image/jpeg", 1);
+    expect(again.json).toEqual({ asset_id: id, status: "stored" });
+    expect(await stored(env, id)).toEqual([{ status: "stored", bytes: bytes.byteLength, content_type: "image/png" }]);
+    expect(await counted(env, ann.userId)).toBe(bytes.byteLength);
+    // What was counted comes off when the file goes.
+    await deleteIfUnreferenced(env, ann.userId, id);
+    expect(await db(env, "SELECT id FROM assets WHERE id = ?", id)).toEqual([]);
+    expect(await counted(env, ann.userId)).toBe(0);
+  });
+
+  it("K7 attachments: a file completed while it is being asked for again over quota stays stored, and an item is saved with it", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const bytes = PNG();
+    const id = await announced(env, ann.token, bytes);
+    // Since the first ask other files have filled the quota to 5 bytes short of it: the second ask is over quota.
+    const used = 1024 * 1024 * 1024 - 5;
+    await env.DB.prepare("UPDATE users SET storage_bytes = ? WHERE id = ?").bind(used, ann.userId).run();
+    const again = await ask(whileAsking(env, () => complete(env, ann.token, id)), ann.token, bytes);
+    expect(again.json).toEqual({ asset_id: id, status: "stored" });
+    expect(await stored(env, id)).toEqual([{ status: "stored", bytes: bytes.byteLength, content_type: "image/png" }]);
+    expect(await counted(env, ann.userId)).toBe(used + bytes.byteLength);
+    const saved = await saveWith(env, ann.token, id);
+    expect(saved.status).toBe(201);
+    expect(saved.json).toMatchObject({ status: "saved", message_key: "saved", image_stored: true });
+    expect((await call(env, "GET", `/v1/items/${saved.json.item_id}`, { token: ann.token })).json.asset_id).toBe(id);
+  });
+
+  it("K7 attachments: an ask and a complete of one file side by side leave it stored and counted once, whichever is first", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    let total = 0;
+    for (let round = 0; round < 8; round++) {
+      const bytes = PNG([round, 6, 4]);
+      const id = await announced(env, ann.token, bytes);
+      const [again, done] = await Promise.all([ask(env, ann.token, bytes), complete(env, ann.token, id)]);
+      expect(done.status).toBe(204);
+      expect(again.json.asset_id).toBe(id);
+      // The client does what the answer says: nothing more for a stored file, the upload and a complete otherwise.
+      if (again.json.status !== "stored") {
+        expect(again.json.status).toBe("upload");
+        const put = await call(env, "PUT", again.json.upload_url, { raw: bytes, headers: { "content-type": "image/png" } });
+        expect([204, 409]).toContain(put.status);
+        expect((await complete(env, ann.token, id)).status).toBe(204);
+      }
+      total += bytes.byteLength;
+      expect(await stored(env, id)).toEqual([{ status: "stored", bytes: bytes.byteLength, content_type: "image/png" }]);
+      expect(await counted(env, ann.userId)).toBe(total);
+    }
+  });
+
+  // #68: an ask writes the file's row with one statement that looks at the row as it is at that moment, and answers
+  // with the row as that statement left it. So two asks for one new file share one row, and an ask whose row went
+  // away after it was read gets a row that is there. `whileAsking` places the other request after the ask's read,
+  // whatever that read found.
+  const rows = (env: Env, userId: string) => db(env, "SELECT id, status FROM assets WHERE user_id = ?", userId);
+  const put = (env: Env, url: string, bytes: Uint8Array) => call(env, "PUT", url, { raw: bytes, headers: { "content-type": "image/png" } });
+  const QUOTA = 1024 * 1024 * 1024;
+
+  it("K7 attachments: a new file asked for twice at the same time is answered both times and has one row", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const bytes = PNG();
+    // A client that asks again after a timeout, or two clients saving one picture: the second ask has read that
+    // there is no row when the first one writes it.
+    let first: any;
+    const second = await ask(
+      whileAsking(env, async () => {
+        first = await ask(env, ann.token, bytes);
+      }),
+      ann.token,
+      bytes,
+    );
+    expect([first.status, second.status]).toEqual([200, 200]);
+    expect([first.json.status, second.json.status]).toEqual(["upload", "upload"]);
+    expect(second.json.asset_id).toBe(first.json.asset_id);
+    expect(await rows(env, ann.userId)).toEqual([{ id: first.json.asset_id, status: "pending" }]);
+    expect(await counted(env, ann.userId)).toBe(0);
+    // Both addresses take the bytes, and the file is counted once.
+    expect((await put(env, first.json.upload_url, bytes)).status).toBe(204);
+    expect((await put(env, second.json.upload_url, bytes)).status).toBe(204);
+    expect((await complete(env, ann.token, first.json.asset_id)).status).toBe(204);
+    expect(await stored(env, first.json.asset_id)).toEqual([{ status: "stored", bytes: bytes.byteLength, content_type: "image/png" }]);
+    expect(await counted(env, ann.userId)).toBe(bytes.byteLength);
+  });
+
+  it("K7 attachments: a new file uploaded and completed while it is being asked for is answered as stored and keeps what was checked", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const bytes = PNG();
+    // The ask has read that there is no row; before it writes, another request asks, uploads and completes the same
+    // bytes. The ask itself names another size and type.
+    let id = "";
+    const again = await ask(
+      whileAsking(env, async () => {
+        id = (await upload(env, ann.token, bytes)).id;
+      }),
+      ann.token,
+      bytes,
+      "image/jpeg",
+      1,
+    );
+    expect(again.status).toBe(200);
+    expect(again.json).toEqual({ asset_id: id, status: "stored" });
+    expect(await rows(env, ann.userId)).toEqual([{ id, status: "stored" }]);
+    expect(await stored(env, id)).toEqual([{ status: "stored", bytes: bytes.byteLength, content_type: "image/png" }]);
+    expect(await counted(env, ann.userId)).toBe(bytes.byteLength);
+  });
+
+  it("K7 attachments: over quota, a new file asked for twice at the same time has one row, and an item is saved without it", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const bytes = PNG();
+    const used = QUOTA - 5;
+    await env.DB.prepare("UPDATE users SET storage_bytes = ? WHERE id = ?").bind(used, ann.userId).run();
+    let first: any;
+    const second = await ask(
+      whileAsking(env, async () => {
+        first = await ask(env, ann.token, bytes);
+      }),
+      ann.token,
+      bytes,
+    );
+    expect([first.status, second.status]).toEqual([200, 200]);
+    expect(first.json).toEqual({ asset_id: first.json.asset_id, status: "over_quota" });
+    expect(second.json).toEqual({ asset_id: first.json.asset_id, status: "over_quota" });
+    expect(await rows(env, ann.userId)).toEqual([{ id: first.json.asset_id, status: "over_quota" }]);
+    const saved = await saveWith(env, ann.token, second.json.asset_id);
+    expect(saved.status).toBe(201);
+    expect(saved.json).toMatchObject({ status: "saved", message_key: "saved_image_skipped_quota", image_stored: false });
+    expect(await counted(env, ann.userId)).toBe(used);
+    expect((await env.FILES.list()).objects).toHaveLength(0);
+  });
+
+  it("K7 attachments: a file whose unfinished upload is cleared while it is being asked for again gets a row that is there", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const bytes = PNG();
+    const old = (await ask(env, ann.token, bytes)).json.asset_id;
+    // What the hourly job does to an upload not finished within an hour, placed after the ask has read the row as
+    // pending and before it writes.
+    const again = await ask(whileAsking(env, () => deleteIfUnreferenced(env, ann.userId, old)), ann.token, bytes);
+    expect(again.status).toBe(200);
+    expect(again.json.status).toBe("upload");
+    expect(await rows(env, ann.userId)).toEqual([{ id: again.json.asset_id, status: "pending" }]);
+    expect(again.json.asset_id).not.toBe(old);
+    // The address it was given works and the file completes: nothing has to be asked a third time.
+    expect((await put(env, again.json.upload_url, bytes)).status).toBe(204);
+    expect((await complete(env, ann.token, again.json.asset_id)).status).toBe(204);
+    expect(await stored(env, again.json.asset_id)).toEqual([{ status: "stored", bytes: bytes.byteLength, content_type: "image/png" }]);
+    expect(await counted(env, ann.userId)).toBe(bytes.byteLength);
+  });
+
+  it("K7 attachments: a file whose upload a complete has refused and removed while it is being asked for again gets a row that is there", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const bytes = PNG();
+    // Announced as a PNG of this size, but what arrived at the address has another content: the complete refuses it
+    // and removes the row. That complete is placed after the second ask has read the row.
+    const first = await ask(env, ann.token, bytes);
+    expect((await put(env, first.json.upload_url, PNG([9, 9, 9]))).status).toBe(204);
+    let refused: any;
+    const again = await ask(
+      whileAsking(env, async () => {
+        refused = await complete(env, ann.token, first.json.asset_id);
+      }),
+      ann.token,
+      bytes,
+    );
+    expect(refused.status).toBe(409);
+    expect(again.status).toBe(200);
+    expect(again.json.status).toBe("upload");
+    expect(await rows(env, ann.userId)).toEqual([{ id: again.json.asset_id, status: "pending" }]);
+    expect((await put(env, again.json.upload_url, bytes)).status).toBe(204);
+    expect((await complete(env, ann.token, again.json.asset_id)).status).toBe(204);
+    expect(await counted(env, ann.userId)).toBe(bytes.byteLength);
+  });
+
+  it("K7 attachments: over quota, a file whose row is cleared while it is being asked for again is named by a row that is there, and an item is saved without it", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const bytes = PNG();
+    // The first ask fitted and was never uploaded. Since then other files have filled the quota to 5 bytes short of
+    // it, so the second ask is over quota; the row it has read is cleared before it writes.
+    const old = (await ask(env, ann.token, bytes)).json.asset_id;
+    const used = QUOTA - 5;
+    await env.DB.prepare("UPDATE users SET storage_bytes = ? WHERE id = ?").bind(used, ann.userId).run();
+    const again = await ask(whileAsking(env, () => deleteIfUnreferenced(env, ann.userId, old)), ann.token, bytes);
+    expect(again.status).toBe(200);
+    expect(again.json).toEqual({ asset_id: again.json.asset_id, status: "over_quota" });
+    expect(await rows(env, ann.userId)).toEqual([{ id: again.json.asset_id, status: "over_quota" }]);
+    expect(again.json.asset_id).not.toBe(old);
+    // The client saves the item with the id it was given: the item is saved and told the image was not stored.
+    const saved = await saveWith(env, ann.token, again.json.asset_id);
+    expect(saved.status).toBe(201);
+    expect(saved.json).toMatchObject({ status: "saved", message_key: "saved_image_skipped_quota", image_stored: false });
+    expect((await call(env, "GET", `/v1/items/${saved.json.item_id}`, { token: ann.token })).json.asset_id).toBeNull();
+    expect(await counted(env, ann.userId)).toBe(used);
+  });
+
+  it("K7 attachments: two asks for one new file side by side share one row, whichever is first", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    let total = 0;
+    for (let round = 0; round < 8; round++) {
+      const bytes = PNG([round, 6, 8]);
+      const [one, two] = await Promise.all([ask(env, ann.token, bytes), ask(env, ann.token, bytes)]);
+      expect([one.status, two.status]).toEqual([200, 200]);
+      expect([one.json.status, two.json.status]).toEqual(["upload", "upload"]);
+      expect(two.json.asset_id).toBe(one.json.asset_id);
+      expect(await db(env, "SELECT id, status FROM assets WHERE user_id = ? AND sha256 = ?", ann.userId, await sha(bytes))).toEqual([{ id: one.json.asset_id, status: "pending" }]);
+      expect(await counted(env, ann.userId)).toBe(total);
+      expect((await put(env, two.json.upload_url, bytes)).status).toBe(204);
+      expect((await complete(env, ann.token, one.json.asset_id)).status).toBe(204);
+      total += bytes.byteLength;
+      expect(await counted(env, ann.userId)).toBe(total);
+    }
   });
 });

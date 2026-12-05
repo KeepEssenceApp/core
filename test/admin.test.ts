@@ -43,7 +43,7 @@ describe("admin guard", () => {
   it("admin guard: every admin route refuses a missing or wrong secret with 401, and answers 404 when no secret is configured", async () => {
     const env = makeEnv();
     const off = makeEnv({ ADMIN_SECRET: undefined });
-    expect(ADMIN_ROUTES.length).toBe(19);
+    expect(ADMIN_ROUTES.length).toBe(21);
     for (const route of ADMIN_ROUTES) {
       const path = route.path.replace("{id}", "usr_x").replace("{device_id}", "dev_x");
       const body = route.method === "GET" ? undefined : { email: "a@b.co" };
@@ -207,6 +207,10 @@ describe("admin overview", () => {
     // Half of a pair is not "configured".
     const half = await admin(makeEnv({ RESEND_API_KEY: "k", VAPID_PUBLIC_KEY: "p" }), "GET", "/admin/overview");
     expect(half.json.config).toMatchObject({ mail_configured: false, push_configured: false });
+    // The web app's version is there only when the server knows it (Node, from the web directory's version.json).
+    expect(full.json.config).not.toHaveProperty("web_version");
+    const withWeb = await admin(makeEnv({ WEB_VERSION: "1.12.15" }), "GET", "/admin/overview");
+    expect(withWeb.json.config.web_version).toBe("1.12.15");
   });
 });
 
@@ -644,7 +648,7 @@ describe("admin: no content", () => {
     // Feedback is left out on purpose: it is what a user wrote to the operator, and it is the one
     // list that shows a user's own words. It holds nothing of an item, analysis, digest or note.
     const gets = ADMIN_ROUTES.filter((r) => r.method === "GET" && r.path !== "/admin/feedback").map((r) => r.path.replace("{id}", ann.userId));
-    expect(gets.sort()).toEqual(["/admin/audit", "/admin/fetch", "/admin/invites", "/admin/overview", "/admin/usage", "/admin/users", `/admin/users/${ann.userId}`]);
+    expect(gets.sort()).toEqual(["/admin/assistants/settings", "/admin/audit", "/admin/fetch", "/admin/invites", "/admin/overview", "/admin/usage", "/admin/users", `/admin/users/${ann.userId}`]);
     for (const path of [...gets, "/admin/users?q=ann&status=active&limit=200", "/admin/usage?days=90", "/admin/audit?limit=200"]) {
       keep(await admin(env, "GET", path), 200);
     }
