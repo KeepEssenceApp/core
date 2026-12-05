@@ -297,12 +297,15 @@ export const getStatus: Handler = async (cx) => {
   const user = cx.user!;
   const t = now();
   const local = localParts(t, user.timezone);
-  const [working, saved, waiting, digest, analysed] = await cx.env.DB.batch<any>([
+  const [working, saved, waiting, digest, analysed, ever] = await cx.env.DB.batch<any>([
     cx.env.DB.prepare("SELECT DISTINCT assistant_id FROM claims WHERE user_id = ? AND status = 'active' AND expires_at > ?").bind(user.id, t),
     cx.env.DB.prepare("SELECT COALESCE(SUM(saved), 0) AS n FROM daily_counts WHERE user_id = ? AND day = ?").bind(user.id, local.day),
     cx.env.DB.prepare("SELECT COUNT(*) AS n, MIN(CASE WHEN pinned = 0 THEN expires_at END) AS oldest FROM items WHERE user_id = ? AND archived_at IS NULL AND analysed_at IS NULL").bind(user.id),
     cx.env.DB.prepare("SELECT 1 AS x FROM digests WHERE user_id = ? AND day = ? AND status = 'done'").bind(user.id, local.day),
     cx.env.DB.prepare("SELECT COUNT(*) AS n FROM items WHERE user_id = ? AND archived_at IS NULL AND analysed_at IS NOT NULL AND digest_day IS NULL").bind(user.id),
+    // Whether this user has ever saved anything. The day's count is written with each save and is never lowered (a deletion,
+    // an expiry, a new month leave it), so one day with a save is the proof; the items themselves may all be gone.
+    cx.env.DB.prepare("SELECT EXISTS (SELECT 1 FROM daily_counts WHERE user_id = ? AND saved > 0) AS x").bind(user.id),
   ]);
   const busy = new Set(working.results.map((r: any) => r.assistant_id));
   const assistants = (await listAssistants(cx.env, user.id)).filter((a) => a.built_in !== "dispatch");
@@ -322,6 +325,7 @@ export const getStatus: Handler = async (cx) => {
       last_seen_at: iso(a.last_seen_at),
     })),
     saved_today: saved.results[0]?.n ?? 0,
+    ever_saved: !!ever.results[0]?.x,
     waiting: waiting.results[0]?.n ?? 0,
     oldest_waiting_deleted_on: oldest ? localDay(oldest, user.timezone) : null,
     no_digest_reason: reason,

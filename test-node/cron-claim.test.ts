@@ -15,7 +15,15 @@ const T0 = Date.UTC(2026, 11, 4, 11, 0, 0, 50); // the start of an hour, 50 ms i
 
 let dir: string;
 let file: string;
-const open = () => new NodeD1Database(file);
+// What is tested here is who gets the claim, not that a commit reaches the disk: these connections (and the two
+// processes below) turn `synchronous` off for themselves, so that the thousands of commits take the same time on a
+// disk as in memory. The server's own setting is tested in durability.test.ts.
+const UNSYNCED = "PRAGMA synchronous = OFF";
+const open = () => {
+  const db = new NodeD1Database(file);
+  db.execute(UNSYNCED, []);
+  return db;
+};
 const d1 = (db: NodeD1Database) => db as unknown as D1Database;
 const state = (db: NodeD1Database) =>
   db.execute<{ key: string; value: string }>("SELECT key, value FROM core_state ORDER BY key", []).results;
@@ -139,6 +147,7 @@ describe("two servers on one database", () => {
             import { NodeD1Database } from "./d1";
             const [file, startAt, steps, t0] = [process.argv[2]!, Number(process.argv[3]), Number(process.argv[4]), Number(process.argv[5])];
             const db = new NodeD1Database(file);
+            db.execute(${JSON.stringify(UNSYNCED)}, []);
             const note = (kind: string, slot: string) => async () => { db.execute("INSERT INTO ran (kind, slot, pid) VALUES (?, ?, ?)", [kind, slot, process.pid]); };
             let asked = 0;
             for (let i = 0; i < steps; i++) {

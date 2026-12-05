@@ -18,34 +18,33 @@ import {
 export const requestUpload: Handler = async (cx) => {
   const { sha256, bytes, content_type } = cx.body as { sha256: string; bytes: number; content_type: string };
   const user = cx.user!;
-  let asset = await cx.env.DB.prepare("SELECT * FROM assets WHERE user_id = ? AND sha256 = ?").bind(user.id, sha256).first<AssetRow>();
-  if (asset?.status === "stored") return ok({ asset_id: asset.id, status: "stored" });
+  // The usual case of a file that is there already: answered from this read, nothing is written.
+  const read = await cx.env.DB.prepare("SELECT * FROM assets WHERE user_id = ? AND sha256 = ?").bind(user.id, sha256).first<AssetRow>();
+  if (read?.status === "stored") return ok({ asset_id: read.id, status: "stored" });
   const overQuota = user.storage_bytes + bytes > LIMITS.storage_quota_bytes;
-  if (!asset) {
-    asset = {
-      id: newId("fil"),
-      user_id: user.id,
-      sha256,
-      r2_key: r2Key(user.id, sha256),
-      bytes,
-      content_type,
-      refs: 0,
-      status: overQuota ? "over_quota" : "pending",
-      created_at: now(),
-    };
-    await cx.env.DB.prepare("INSERT INTO assets (id, user_id, sha256, r2_key, bytes, content_type, refs, status, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)")
-      .bind(asset.id, user.id, sha256, asset.r2_key, bytes, content_type, asset.status, asset.created_at)
-      .run();
-  } else {
-    asset.bytes = bytes;
-    asset.content_type = content_type;
-    asset.status = overQuota ? "over_quota" : "pending";
-    await cx.env.DB.prepare("UPDATE assets SET bytes = ?, content_type = ?, status = ?, created_at = ? WHERE id = ? AND user_id = ?")
-      .bind(bytes, content_type, asset.status, now(), asset.id, user.id)
-      .run();
-  }
+  // What was read may be gone or different by now: another ask for the same bytes may have made the row, a complete
+  // may have stored it, the hourly job or a refused complete may have removed it. So the row is written by one
+  // statement that looks at it as it is at that moment, and the answer is the row as that statement left it:
+  //   - no row: a new one (two asks for one new file at once share it; the second finds the first one's row);
+  //   - a row that is not stored: the same row, with the size, the type and the status asked for now;
+  //   - a stored row: left as it is. Its bytes are counted and items may point at it, so turning it back to
+  //     "pending" (or to "over_quota") would count the same bytes again at the next complete and hide the file
+  //     meanwhile.
+  // The id in the answer is therefore always the id of a row that is there.
+  const asset = (await cx.env.DB.prepare(
+    `INSERT INTO assets (id, user_id, sha256, r2_key, bytes, content_type, refs, status, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)
+     ON CONFLICT (user_id, sha256) DO UPDATE SET
+       bytes = CASE WHEN assets.status = 'stored' THEN assets.bytes ELSE excluded.bytes END,
+       content_type = CASE WHEN assets.status = 'stored' THEN assets.content_type ELSE excluded.content_type END,
+       status = CASE WHEN assets.status = 'stored' THEN assets.status ELSE excluded.status END,
+       created_at = CASE WHEN assets.status = 'stored' THEN assets.created_at ELSE excluded.created_at END
+     RETURNING *`,
+  )
+    .bind(newId("fil"), user.id, sha256, r2Key(user.id, sha256), bytes, content_type, overQuota ? "over_quota" : "pending", now())
+    .first<AssetRow>())!;
+  if (asset.status === "stored") return ok({ asset_id: asset.id, status: "stored" });
   // Over quota: nothing is uploaded. Saving with this id still works; the answer then says the image (or the file) was not stored.
-  if (overQuota) return ok({ asset_id: asset.id, status: "over_quota" });
+  if (asset.status === "over_quota") return ok({ asset_id: asset.id, status: "over_quota" });
   const { url, expires } = await signedUploadUrl(cx.env, cx.origin, asset);
   return ok({ asset_id: asset.id, status: "upload", upload_url: url, expires_at: iso(expires) });
 };
@@ -69,11 +68,24 @@ export const completeUpload: Handler = async (cx) => {
   if (bytes.byteLength !== asset.bytes) throw await discard(err("conflict", "收到的大小和申请时说的不一样。", "The size received differs from the size announced."));
   if ((await sha256Hex(bytes)) !== asset.sha256) throw await discard(err("conflict", "收到的内容和申请时给的 SHA-256 不一致。", "The bytes received do not match the SHA-256 announced."));
   if (!headerMatches(bytes, asset.content_type)) throw await discard(err("unsupported_type"));
-  await cx.env.DB.batch([
-    cx.env.DB.prepare("UPDATE assets SET status = 'stored' WHERE id = ? AND user_id = ? AND status = 'pending'").bind(asset.id, user.id),
-    cx.env.DB.prepare("UPDATE users SET storage_bytes = storage_bytes + ? WHERE id = ?").bind(asset.bytes, user.id),
+  // The row was read before the file was fetched and hashed, and it may have changed since: completed by another
+  // request, removed, or announced again as something else. Both statements look at it as it is now, in one batch:
+  // the bytes are those of a row that is still pending and still what was checked above, and nothing when there is
+  // no such row (the second statement then marks nothing either). So of two completes of one file only the one that
+  // turns the row to "stored" counts it, and a row that is gone is not counted at all.
+  const checked = "id = ? AND user_id = ? AND status = 'pending' AND bytes = ? AND content_type = ?";
+  const row = [asset.id, user.id, asset.bytes, asset.content_type];
+  const [, marked] = await cx.env.DB.batch([
+    cx.env.DB.prepare(`UPDATE users SET storage_bytes = storage_bytes + COALESCE((SELECT bytes FROM assets WHERE ${checked}), 0) WHERE id = ?`).bind(...row, user.id),
+    cx.env.DB.prepare(`UPDATE assets SET status = 'stored' WHERE ${checked}`).bind(...row),
   ]);
-  return NO_CONTENT;
+  if (marked.meta.changes) return NO_CONTENT;
+  // Nothing was marked, so nothing was counted. The answer follows what the row is now.
+  const current = await cx.env.DB.prepare("SELECT status FROM assets WHERE id = ? AND user_id = ?").bind(asset.id, user.id).first<Pick<AssetRow, "status">>();
+  if (!current) throw err("not_found");
+  if (current.status === "stored") return NO_CONTENT;
+  if (current.status === "over_quota") throw err("conflict", "超出存储配额，这个文件没有上传。", "Storage quota exceeded; this file was not uploaded.");
+  throw err("conflict", "这个文件在核对期间被重新申请了上传，请再完成一次。", "This file was announced again while it was being checked; complete it again.");
 };
 
 export const getAsset: Handler = async (cx) => {

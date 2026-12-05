@@ -1,7 +1,7 @@
 // Backup and restore of the data directory (src/node/backup.ts), and the SQLite side of it in src/node/d1.ts.
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -158,6 +158,23 @@ describe("backup", () => {
     expect(existsSync(join(data, "files", "backups"))).toBe(false);
   });
 
+  it("does not go inside the files directory by a symbolic link either", async () => {
+    seed().close();
+    const link = join(root, "link-to-files");
+    symlinkSync(join(data, "files"), link);
+    // The backups by the link, the files by their own path; and the other way round.
+    await expect(backupData({ ...options(), into: join(link, "backups") })).rejects.toThrow(/inside the files directory/);
+    await expect(backupData({ ...options(), into: join(link, "a", "b") })).rejects.toThrow(/inside the files directory/);
+    await expect(backupData({ ...options(), files: link, into: join(data, "files", "backups") })).rejects.toThrow(/inside the files directory/);
+    expect(tree(join(data, "files"))).toEqual([".tmp/"]);
+    // A link to somewhere else is no reason to refuse.
+    const elsewhere = join(root, "elsewhere");
+    mkdirSync(elsewhere);
+    symlinkSync(elsewhere, join(root, "link-to-elsewhere"));
+    const { dir } = await backupData({ ...options(), into: join(root, "link-to-elsewhere", "backups") });
+    expect(readdirSync(join(elsewhere, "backups"))).toEqual([dir.slice(dir.lastIndexOf("/") + 1)]);
+  });
+
   it("does not take the place of a backup of the same second", async () => {
     seed().close();
     const now = new Date("2026-12-04T03:15:00Z");
@@ -264,6 +281,24 @@ describe("restore", () => {
     put(KEY, "attachment");
     return backupData(options());
   }
+
+  it("does not restore into the backup, or from inside the files of the data directory, by a symbolic link either", async () => {
+    const { dir } = await taken();
+    const before = tree(dir);
+    // A data directory that is not there yet, inside the backup: by a link to the backup.
+    const link = join(root, "link-to-backup");
+    symlinkSync(dir, link);
+    await expect(restoreData({ from: dir, dataDir: join(link, "new") })).rejects.toThrow(/inside one another/);
+    await expect(restoreData({ from: link, dataDir: join(dir, "new") })).rejects.toThrow(/inside one another/);
+    expect(tree(dir)).toEqual(before);
+    // A backup that lies in the files of the data directory, named by a link to them.
+    const kept = join(data, "files", "kept");
+    cpSync(dir, kept, { recursive: true });
+    const files = join(root, "link-to-files");
+    symlinkSync(join(data, "files"), files);
+    await expect(restoreData({ from: join(files, "kept"), dataDir: data, force: true })).rejects.toThrow(/inside one another/);
+    expect(tree(kept)).toEqual(before);
+  });
 
   it("makes a data directory the service's own database class opens, with the same rows and files", async () => {
     const { dir, manifest } = await taken();

@@ -12,7 +12,8 @@
 //   CRON            "0" turns the scheduled work off (default: on)
 //   WEB_DIR         the built web app (the `dist` of the web repository). Set: every request that is not the core's
 //                   own is answered from it, as the WEB binding does on Workers (web.ts). Not set: those requests
-//                   answer 404, as on Workers without the binding. Read once at start.
+//                   answer 404, as on Workers without the binding. Read once at start. A version.json in it
+//                   names the version of the web app: it is in the line logged at start and in /admin/overview.
 //   TRUSTED_PROXY   "1" when the only way in is a reverse proxy that sets cf-connecting-ip (a Cloudflare tunnel).
 //                   Then the caller's address is that header, and the peer of the connection when it is missing.
 //                   Otherwise it is always the peer: a client could name any address and slip past the rate limits.
@@ -62,9 +63,17 @@ closeToOthers(dataDir, database);
 const db = new NodeD1Database(database);
 const applied = applyMigrations(db, readMigrations(resolve(process.env.MIGRATIONS_DIR || "migrations")));
 if (applied.length > 0) console.log(`migrations applied: ${applied.join(", ")}`);
+// Read back from the connection the requests are served on, not repeated from the code that set it.
+const durability = db.durability();
+console.log(`database ${database}: journal_mode ${durability.journalMode}, synchronous ${durability.synchronous}`);
 
 const env: Env = { DB: db as unknown as D1Database, FILES: openFiles(process.env.FILES_DIR || join(dataDir, "files")) };
-if (process.env.WEB_DIR) env.WEB = openWeb(resolve(process.env.WEB_DIR));
+if (process.env.WEB_DIR) {
+  const web = openWeb(resolve(process.env.WEB_DIR));
+  env.WEB = web;
+  // Not a setting: read from the directory, never from the environment.
+  if (web.version !== undefined) env.WEB_VERSION = web.version;
+}
 for (const name of SETTINGS) {
   const value = process.env[name];
   if (value !== undefined) env[name] = value;

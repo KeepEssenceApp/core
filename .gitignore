@@ -9,3 +9,6 @@ data/
 deploy/*.env
 deploy/proxy/upstream
 deploy/.upgrade.lock
+deploy/.web.lock
+deploy/.web-fetch.*
+deploy/.env.upgrade-new

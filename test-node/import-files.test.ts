@@ -298,6 +298,36 @@ describe("import files: what stops it", () => {
     await expect(importFiles(source, join(source, "u"), dbPath)).rejects.toThrow(/inside one another/);
     await expect(importFiles(join(source), dirname(source), dbPath)).rejects.toThrow(/inside one another/);
   });
+
+  // Whatever the temporary directory of the machine is: here the path goes through a link on purpose (on macOS
+  // the default temporary directory is one already, /var -> /private/var).
+  it("the two directories inside one another, when a path to them goes through a symbolic link", async () => {
+    const { source, target, dbPath } = setup({}, []);
+    const link = join(dirname(source), "link-to-r2");
+    symlinkSync(source, link);
+    // The file directory is not there yet, and lies inside the copy: by the link, and the copy by the link.
+    await expect(importFiles(source, join(link, "u"), dbPath)).rejects.toThrow(/inside one another/);
+    await expect(importFiles(source, join(link, "a", "b"), dbPath)).rejects.toThrow(/inside one another/);
+    await expect(importFiles(source, link, dbPath)).rejects.toThrow(/must not be the same directory/);
+    // The copy named through a link above it, and the copy inside a file directory that is a link.
+    const outer = join(dirname(source), "link-to-case");
+    symlinkSync(dirname(source), outer);
+    await expect(importFiles(join(outer, "r2"), join(source, "u"), dbPath)).rejects.toThrow(/inside one another/);
+    await expect(importFiles(source, outer, dbPath)).rejects.toThrow(/inside one another/);
+    // A link that leads nowhere is followed to where it points: a file directory made there would be in the copy.
+    const dangling = join(dirname(source), "link-to-nowhere");
+    symlinkSync(join(source, "later"), dangling);
+    await expect(importFiles(source, dangling, dbPath)).rejects.toThrow(/inside one another/);
+    expect(readdirSync(source)).toEqual([]);
+
+    // Not inside one another: a link beside the copy that leads to a separate directory is used as before.
+    const elsewhere = join(dirname(source), "elsewhere");
+    mkdirSync(elsewhere);
+    const side = join(dirname(source), "link-to-elsewhere");
+    symlinkSync(elsewhere, side);
+    const report = await importFiles(source, join(side, "files"), dbPath);
+    expect(report.found).toBe(0);
+  });
 });
 
 describe("import files: the command line", () => {

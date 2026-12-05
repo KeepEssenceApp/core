@@ -144,9 +144,18 @@ export class NodeD1Database {
   #open(): DatabaseSync {
     const db = new DatabaseSync(this.#path, { enableForeignKeyConstraints: true, enableDoubleQuotedStringLiterals: true });
     if (this.#path !== ":memory:") {
-      db.exec("PRAGMA journal_mode = WAL");
-      db.exec("PRAGMA synchronous = NORMAL");
+      // First, before anything that takes a lock: without it `journal_mode` below does not wait, and a process that
+      // opens the file while another one is opening or closing it (two servers side by side in an upgrade) fails
+      // with "database is locked" (test-node/durability.test.ts).
       db.exec("PRAGMA busy_timeout = 5000");
+      db.exec("PRAGMA journal_mode = WAL");
+      // FULL: the log is synced to the disk at every commit, so a commit that was answered is still there after a
+      // power cut or a crash of the machine. With NORMAL the log is synced only at a checkpoint: safe when the
+      // process is killed, but the last commits can be rolled back when the machine goes down, and those are saves
+      // that were answered 201. The setting belongs to the connection, not to the file: every connection that
+      // writes says it for itself (the driver's own default is FULL as well, which is what the tools that open the
+      // file directly, like settleDatabase below, write with).
+      db.exec("PRAGMA synchronous = FULL");
     }
     this.#cache.clear();
     this.#counters = db.prepare("SELECT total_changes() AS total, last_insert_rowid() AS rowid");
@@ -163,6 +172,12 @@ export class NodeD1Database {
 
   close(): void {
     this.#db.close();
+  }
+
+  /** How this connection writes, as SQLite reports it: the journal mode, and `synchronous` as its number (2 is FULL). */
+  durability(): { journalMode: string; synchronous: number } {
+    const one = (sql: string) => Object.values(this.#db.prepare(sql).get() ?? {})[0];
+    return { journalMode: String(one("PRAGMA journal_mode")), synchronous: Number(one("PRAGMA synchronous")) };
   }
 
   prepare(sql: string): NodeD1Statement {
