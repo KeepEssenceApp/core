@@ -6,7 +6,7 @@ import { DAY, MINUTE, now } from "./clock";
 import { analyseForUser, digestForUser, dispatchForUser, modelConfigured } from "./builtin";
 import { LIMITS, num, type Env } from "./env";
 import { purgeItemStatements } from "./handlers/items";
-import { cleanAssets, deleteIfUnreferenced, refStatement } from "./services/assets";
+import { cleanAssets, deleteIfUnreferenced } from "./services/assets";
 import { keepHandledLines } from "./services/digests";
 import { loadFetchSettings } from "./services/fetchers";
 import { fetchItemContent, WAITING_STATES } from "./services/items";
@@ -174,9 +174,9 @@ async function cleanArchive(env: Env): Promise<void> {
     .bind(now() - days * DAY)
     .all<{ id: string; user_id: string; asset_id: string | null }>();
   for (const item of rows.results) {
-    const statements = purgeItemStatements(env, item.user_id, item.id);
-    if (item.asset_id) statements.push(refStatement(env, item.user_id, item.asset_id, -1));
-    await env.DB.batch(statements);
+    // The item's reference to its file comes off in the same batch, and only when that batch still finds the item
+    // (purgeItemStatements): the rows above were read a moment ago, and another run may have removed one since.
+    await env.DB.batch(purgeItemStatements(env, item.user_id, item.id));
     if (item.asset_id) await deleteIfUnreferenced(env, item.user_id, item.asset_id);
   }
 }

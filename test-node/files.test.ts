@@ -15,7 +15,7 @@ void r2;
 // What a delete running at the same time does to a write, made to happen at a chosen moment: while a test has set
 // one of the two, the driver's mkdir and rename go through here. (The driver imports them by name from a built-in
 // module; syncBuiltinESMExports is what makes a replacement visible to such an import.)
-const meanwhile = { mkdirFails: 0, beforeRename: undefined as ((to: string) => void) | undefined };
+const meanwhile = { mkdirFails: 0, renameFails: 0, renameFailsWith: "EINVAL", beforeRename: undefined as ((to: string) => void) | undefined };
 const real = { mkdir: fsPromises.mkdir, rename: fsPromises.rename };
 fsPromises.mkdir = (async (...args: Parameters<typeof real.mkdir>) => {
   if (meanwhile.mkdirFails > 0) {
@@ -29,6 +29,11 @@ fsPromises.rename = (async (from, to) => {
   const hook = meanwhile.beforeRename;
   meanwhile.beforeRename = undefined;
   hook?.(String(to));
+  if (meanwhile.renameFails > 0) {
+    meanwhile.renameFails--;
+    const code = meanwhile.renameFailsWith;
+    throw Object.assign(new Error(`${code}: rename '${String(from)}' -> '${String(to)}'`), { code, syscall: "rename" });
+  }
   return real.rename(from, to);
 }) as typeof real.rename;
 syncBuiltinESMExports();
@@ -69,6 +74,8 @@ beforeEach(() => {
 });
 afterEach(() => {
   meanwhile.mkdirFails = 0;
+  meanwhile.renameFails = 0;
+  meanwhile.renameFailsWith = "EINVAL";
   meanwhile.beforeRename = undefined;
   rmSync(box, { recursive: true, force: true });
 });
@@ -174,6 +181,27 @@ describe("local file driver: write and read", () => {
     await expect(put("u/usr_B/k")).rejects.toThrow("ENOENT");
     expect(meanwhile.mkdirFails).toBe(95);
     expect(tree(root)).toEqual([".tmp/", "u/", "u/usr_A/", "u/usr_A/k"]);
+  });
+
+  it("a rename answered EINVAL (what macOS was seen to say when the directory went away) is tried again like ENOENT; another error is not", async () => {
+    meanwhile.renameFails = 3;
+    await put("u/usr_A/k", "landed");
+    expect(meanwhile.renameFails).toBe(0);
+    expect(text(await (await files.get("u/usr_A/k"))!.arrayBuffer())).toBe("landed");
+
+    // It never gets through: five attempts, then the error itself, and nothing left in the temporary directory.
+    meanwhile.renameFails = 100;
+    await expect(put("u/usr_B/k")).rejects.toThrow("EINVAL");
+    expect(meanwhile.renameFails).toBe(95);
+
+    // An error that does not mean "the directory went away" fails the write at once.
+    meanwhile.renameFails = 100;
+    meanwhile.renameFailsWith = "EACCES";
+    await expect(put("u/usr_C/k")).rejects.toThrow("EACCES");
+    expect(meanwhile.renameFails).toBe(99);
+    meanwhile.renameFails = 0;
+    expect(tree(root).filter((name) => !name.startsWith("u/usr_B") && !name.startsWith("u/usr_C"))).toEqual([".tmp/", "u/", "u/usr_A/", "u/usr_A/k"]);
+    expect(readdirSync(join(root, ".tmp"))).toEqual([]);
   });
 
   it("writes and deletes in one directory at the same time do not lose a write", async () => {

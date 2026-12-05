@@ -213,7 +213,7 @@ export async function db(env: Env, sql: string, ...binds: unknown[]): Promise<an
 
 export { sha256Hex };
 
-import { advance, HOUR, MINUTE } from "../src/clock";
+import { advance, HOUR, MINUTE, now } from "../src/clock";
 import { runMinute } from "../src/cron";
 
 /** Ann with a connected scheduled assistant that is the default for analysis, digest and deep read. */
@@ -356,7 +356,8 @@ export async function fillEmptyTables(env: any, tables: string[], userId: string
   const filled: string[] = [];
   for (const table of tables) {
     if ((await db(env, `SELECT COUNT(*) AS n FROM "${table}" WHERE user_id = ?`, userId))[0].n > 0) continue;
-    const columns = await db(env, `PRAGMA table_info("${table}")`);
+    // An integer primary key is left to the table: the same number for two accounts would collide (jobs.id).
+    const columns = (await db(env, `PRAGMA table_info("${table}")`)).filter((c: any) => !(c.pk && /INT/i.test(c.type)));
     const values = columns.map((c: any) => (c.name === "user_id" ? userId : /INT/i.test(c.type) ? 1 : `fill-${userId}-${table}-${c.name}`));
     await db(env, `INSERT INTO "${table}" (${columns.map((c: any) => `"${c.name}"`).join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`, ...values);
     filled.push(table);
@@ -364,3 +365,49 @@ export async function fillEmptyTables(env: any, tables: string[], userId: string
   return filled;
 }
 
+
+// ---------------------------------------------------------------- jobs (src/services/jobs.ts)
+
+import { doneStatement, failStatements, holderWrite, laterStatement, takeJobs, type JobKinds, type Lane, type Lease } from "../src/services/jobs";
+
+/** What a test's handler answers: nothing (done), writes to go into the batch that finishes the job, or "come back in so long". */
+export type TestJobResult = void | { writes: D1PreparedStatement[] } | { later: number };
+export type TestJobHandlers = Record<string, (lease: Lease, env: Env) => Promise<TestJobResult> | TestJobResult>;
+
+/**
+ * Does the jobs that are due, straight from the table (no Valkey), until none is left: takes them lane by lane as a
+ * worker named `holder`, calls the test's handler for the kind, and finishes, puts off or fails the row by what it
+ * answers or throws. Jobs that become due later stay: move the clock and call it again. Returns the jobs it ran, in order.
+ */
+export async function runDueJobs(
+  env: Env,
+  kinds: JobKinds,
+  handlers: TestJobHandlers,
+  opts: { holder?: string; leaseMs?: number; limit?: number; perUser?: number; rounds?: number } = {},
+): Promise<Lease[]> {
+  const lanes = [...new Set(Object.values(kinds).map((k) => k.lane))] as Lane[];
+  const ran: Lease[] = [];
+  for (let round = 0; round < (opts.rounds ?? 100); round++) {
+    let taken = 0;
+    for (const lane of lanes) {
+      const leases = await takeJobs(env, { lane, holder: opts.holder ?? "test-worker", leaseMs: opts.leaseMs ?? 60_000, limit: opts.limit ?? 16, perUser: opts.perUser ?? 4 }, kinds);
+      taken += leases.length;
+      for (const lease of leases) {
+        ran.push(lease);
+        const handler = handlers[lease.kind];
+        if (!handler) throw new Error(`no test handler for the job kind ${lease.kind}`);
+        let result: TestJobResult;
+        try {
+          result = await handler(lease, env);
+        } catch (e) {
+          await holderWrite(env, lease, "fail", failStatements(env, lease, e, kinds));
+          continue;
+        }
+        if (result && "later" in result) await holderWrite(env, lease, "later", [laterStatement(env, lease, now() + result.later)]);
+        else await holderWrite(env, lease, "done", [...(result ? result.writes : []), doneStatement(env, lease)]);
+      }
+    }
+    if (taken === 0) return ran;
+  }
+  throw new Error("jobs were still due after " + (opts.rounds ?? 100) + " rounds");
+}

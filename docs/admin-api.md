@@ -43,8 +43,10 @@ items that are not archived. `waiting` leaves out the items of suspended account
 them). `cron` is when each job last finished (`null`: never since this was deployed).
 
 `config`: `models` is what each kind of job uses: `{ "triage": { "model", "effort" }, "worker": { "model", "effort" } }`
-(`worker` is the analysis and the daily digest; the values come from `LLM_MODEL_TRIAGE` / `LLM_MODEL_WORKER`, else
-`LLM_MODEL`, else the defaults, and `LLM_EFFORT_TRIAGE` / `LLM_EFFORT_WORKER`). `model` is one string for what read it
+(`worker` is the analysis and the daily digest). It is the pair in force in the process that answers: the runtime
+setting when there is one (see "The built-in assistants' numbers, models and efforts"; a change made through another
+process shows here within 30 seconds), else `LLM_MODEL_TRIAGE` / `LLM_MODEL_WORKER`, else `LLM_MODEL`, else the
+defaults, and `LLM_EFFORT_TRIAGE` / `LLM_EFFORT_WORKER`. `model` is one string for what read it
 before: the model's name when both jobs use the same one, otherwise both named
 (`claude-haiku-5-5 (triage), claude-sonnet-5-5 (analysis, digest)`). `model_configured` is true when `LLM_API_KEY` is set,
 `mail_configured` when both `RESEND_API_KEY` and `EMAIL_FROM` are, `push_configured` when both
@@ -190,9 +192,9 @@ were not (no speech, too long, not to be had, the runner did not know the job, o
 The way that read the page (`jina`, …) is counted as before, so one saved video post is in two rows.
 The settings, keys included, are stored in D1 (`core_state`, key `fetch.settings`).
 
-### The built-in assistants' numbers
+### The built-in assistants' numbers, models and efforts
 
-Five numbers of the built-in assistants can be changed while the server runs. Each is read in this
+Five numbers of the built-in assistants can be changed while the server runs (and the model and effort of each kind of job: further down). Each is read in this
 order: the runtime setting, then the environment variable, then the default in the code. With no
 runtime setting stored, every number is what the environment and the code give.
 
@@ -216,9 +218,9 @@ runtime setting stored, every number is what the environment and the code give.
   variable that is set to something that is not a number is not used, so the source is then
   `default`. `without_runtime` is what the number would be with the runtime setting taken away.
   Read from the database on every call.
-- `PUT /admin/assistants/settings` with any of the five names → 200 with the same body as the GET.
+- `PUT /admin/assistants/settings` with any of the names the GET lists → 200 with the same body as the GET.
   A whole number inside the range sets the runtime setting; `null` takes it away; a name left out
-  is kept. A value outside its range, not a whole number, or a name that is not one of the five →
+  is kept. A value outside its range, not a whole number, or a name the GET does not list →
   400, and nothing of that request is stored. Recorded as `assistants.settings` (target
   `assistants`) with what changed, for example `analysis_batch 3 -> 4; triage_batch 6 -> unset`; a
   request that changes nothing is not recorded. Two saves at the same moment are both kept: a save
@@ -226,10 +228,47 @@ runtime setting stored, every number is what the environment and the code give.
   again and applies itself to that, once. If that happens twice → 409 `conflict`, nothing of the
   request is stored or recorded; send it again.
 
-The process that handles the PUT uses the new numbers at once. Every process remembers what it read
+The names: `triage_batch`, `analysis_batch`, `analysis_budget_ms`, `analysis_per_user_per_day`,
+`digest_per_user_per_day` (each has an environment variable of the same name in capitals), and the
+numbers of the lanes of the jobs table, which have no environment variable (their `source` is
+`runtime` or `default`): `jobs_ingest_limit` (16) and `jobs_ingest_per_user` (4), `jobs_reader_limit`
+(2, at most 6) and `jobs_reader_per_user` (1), `jobs_deliver_limit` (8). A `…_limit` is how many jobs
+of the lane one process runs at a time; a `…_per_user` is how many jobs of one account are held at a
+time in the lane. They only matter when the worker runs (`JOBS=1`), and no kind of job exists yet.
+
+Which model each kind of job asks for, and how hard it thinks, are four more names of the same two
+routes, read in the same order (runtime setting, environment, default in the code):
+
+| name | without a runtime setting | a runtime setting is |
+|---|---|---|
+| `llm_model_triage` | `LLM_MODEL_TRIAGE`, else `LLM_MODEL`, else `claude-haiku-5-5` | a model's name: 1 to 200 visible ASCII characters, no space, stored and sent exactly as written |
+| `llm_effort_triage` | `LLM_EFFORT_TRIAGE`, else `low` | `low`, `medium` or `high` |
+| `llm_model_worker` | `LLM_MODEL_WORKER`, else `LLM_MODEL`, else `claude-sonnet-5-5` | as above (`worker` is the analysis and the daily digest) |
+| `llm_effort_worker` | `LLM_EFFORT_WORKER`, else `medium` | `low`, `medium` or `high` |
+
+- In the GET each of them is `{ "value", "source", "without_runtime", "default" }` with `"max_length": 200` for a
+  model and `"options": ["low", "medium", "high"]` for an effort, in place of `min` and `max`.
+- **A model or an effort is tried before it is stored.** For each kind of job (`triage`, `worker`) that the PUT
+  sets a new model or effort for, the core sends one request to the gateway with the model and the effort that
+  job would use after the save, made-up content, the job's own time limit (10 s for `triage`, 25 s for `worker`)
+  and the same credential. Only an answer a job could use lets the save through. A gateway that refuses the
+  `effort` field and answers when asked again without it passes, as it does for a job. The trial writes no usage
+  record. Setting only the effort is tried too; a kind of job the PUT does not touch is not.
+- The trial passed → 200, and the body has one more field next to `settings`:
+  `"trials": { "worker": { "model": "…", "effort": "medium", "ok": true, "effort_refused": false } }`
+  (one entry per kind that was tried; absent when nothing was). The audit entry ends with
+  `trial worker <model>/<effort> passed`.
+- The trial did not pass (an error status, no answer in time, an answer with no text, no `LLM_API_KEY`) → 400
+  `bad_request`; the message names the model, the effort and what the trial gave (`model answered 400`,
+  `no reply within 25000 ms`, …). Nothing of the request is stored, the numbers in it included, and the settings
+  stay as they were. It is recorded all the same, as `assistants.settings` with a detail that starts with
+  `nothing stored`, because the core asked the gateway on the operator's word.
+- `null` takes a runtime model or effort away **without a trial**: going back to what the environment says stays
+  possible while the gateway does not answer.
+
+The process that handles the PUT uses the new settings at once. Every process remembers what it read
 for 30 seconds, so another process on the same database (the other colour during an upgrade) follows
-within 30 seconds. The model, its effort, the credential and the gateway address are not here: they
-stay in the environment. The settings are one row of `core_state` (key `assistants.settings`); they
+within 30 seconds. The credential and the gateway address are not here: they stay in the environment. The settings are one row of `core_state` (key `assistants.settings`); they
 are in the backup with the rest of the database.
 
 ### Videos (#103)

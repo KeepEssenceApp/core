@@ -26,6 +26,11 @@ const HOUR_MS = 60 * 60 * 1000;
 const PLACE_ATTEMPTS = 5;
 
 const code = (e: unknown) => (e as NodeJS.ErrnoException | null)?.code;
+// The directory a write was about to be placed in went away under it (a delete left it empty and removed it).
+// Linux says ENOENT of that, to mkdir and to rename alike. macOS was seen once to answer the rename EINVAL in the
+// same race (a test run there, 2026-12-05; not reproduced, and not seen on Linux), so that one is taken for it too.
+const dirWentAway = (e: unknown) =>
+  code(e) === "ENOENT" || (code(e) === "EINVAL" && (e as NodeJS.ErrnoException | null)?.syscall === "rename");
 const show = (s: unknown) => JSON.stringify(typeof s === "string" ? s.slice(0, 80) : String(s));
 
 async function syncDir(dir: string): Promise<void> {
@@ -146,7 +151,7 @@ export class LocalFiles implements FileStore {
           await rename(tmp, path);
           break;
         } catch (e) {
-          if (code(e) !== "ENOENT" || attempt === PLACE_ATTEMPTS) throw e;
+          if (!dirWentAway(e) || attempt === PLACE_ATTEMPTS) throw e;
         }
       }
       // The new name is durable once its directory is synced; a directory made here, once its parent is too.

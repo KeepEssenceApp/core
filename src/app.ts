@@ -18,6 +18,7 @@ import { ADMIN_ROUTES, runAdmin } from "./handlers/admin";
 import { getMeta, requestLoginCode, signIn } from "./handlers/signin";
 import { handleMcp } from "./mcp";
 import { authAssistant, authDevice, bearerOf, tierAllows } from "./services/accounts";
+import { noteCode, noteDevice, noteRoute, noteRoutePaths } from "./services/request-log";
 import type { Cx, Handler, Result } from "./types";
 import { assertValid, coerce } from "./validate";
 
@@ -113,15 +114,23 @@ export function honoPath(path: string): string {
   return path.replace(/\{(\w+)\}\.svg/g, ":$1{[^/]+\\.svg}").replace(/\{(\w+)\}/g, ":$1");
 }
 
+// The log writes the fixed words of these paths too, for a request no route took (services/request-log.ts).
+noteRoutePaths(EXTRA_ROUTES.map((route) => route.path));
+
 function respond(result: Result | Response): Response {
   if (result instanceof Response) return result;
   if (result.body === undefined) return new Response(null, { status: result.status, headers: result.headers });
   return Response.json(result.body, { status: result.status, headers: result.headers });
 }
 
-export function errorResponse(e: unknown, lang: Lang): Response {
-  if (e instanceof ApiError) return Response.json(e.body(lang), { status: e.status, headers: e.headers });
+/** The answer for an error, and its code noted for the log's line of this request (services/request-log.ts). */
+export function errorResponse(e: unknown, lang: Lang, request: Request): Response {
+  if (e instanceof ApiError) {
+    noteCode(request, e.code);
+    return Response.json(e.body(lang), { status: e.status, headers: e.headers });
+  }
   console.error("unhandled", e);
+  noteCode(request, "server_error");
   return Response.json(err("server_error").body(lang), { status: 500 });
 }
 
@@ -163,6 +172,7 @@ async function run(op: ContractOperation, handler: Handler, env: Env, request: R
     // Who is calling, and may they.
     if (op.auth === "device") {
       const { device, user } = await authDevice(env, cx.bearer ?? null);
+      noteDevice(request, device);
       cx.device = device;
       cx.user = user;
       if (!header) cx.lang = lang = user.lang;
@@ -197,7 +207,7 @@ async function run(op: ContractOperation, handler: Handler, env: Env, request: R
     if (op.body && op.operationId !== "assistantEndpoint") assertValid(cx.body, op.body, op.operationId === "submitResult" ? "invalid_result" : "bad_request");
     return respond(await handler(cx));
   } catch (e) {
-    return errorResponse(e, lang);
+    return errorResponse(e, lang, request);
   }
 }
 
@@ -207,6 +217,7 @@ export function buildApp(): Hono<{ Bindings: Env }> {
     const handler = HANDLERS[op.operationId];
     if (!handler) continue; // the route test fails loudly when a handler is missing
     app.on(op.method, honoPath(op.path), (c) => {
+      noteRoute(c.req.raw, op.path);
       let exec: ExecutionContext | undefined;
       try {
         exec = c.executionCtx as ExecutionContext;
@@ -216,41 +227,47 @@ export function buildApp(): Hono<{ Bindings: Env }> {
       return run(op, handler, c.env, c.req.raw, c.req.param() as Record<string, string>, exec);
     });
   }
-  const guarded = (fn: (env: Env, request: Request, id: string) => Promise<Response>) => async (c: any) => {
+  const guarded = (route: string, fn: (env: Env, request: Request, id: string) => Promise<Response>) => async (c: any) => {
+    noteRoute(c.req.raw, route);
     try {
       return await fn(c.env, c.req.raw, c.req.param("id") ?? "");
     } catch (e) {
       // Do not leave an unread upload hanging.
       if (c.req.raw.body && !c.req.raw.body.locked) await c.req.raw.body.cancel().catch(() => {});
-      return errorResponse(e, pickLang(c.req.header("accept-language")));
+      return errorResponse(e, pickLang(c.req.header("accept-language")), c.req.raw);
     }
   };
-  app.put("/v1/uploads/:id", guarded(handleUpload));
-  app.get("/v1/downloads/:id", guarded(handleDownload));
+  app.put("/v1/uploads/:id", guarded("/v1/uploads/{id}", handleUpload));
+  app.get("/v1/downloads/:id", guarded("/v1/downloads/{id}", handleDownload));
   for (const route of ADMIN_ROUTES) {
     app.on(route.method, honoPath(route.path), async (c) => {
+      noteRoute(c.req.raw, route.path);
       try {
         return await runAdmin(route, c.env, c.req.raw, c.req.param() as Record<string, string>);
       } catch (e) {
-        return errorResponse(e, pickLang(c.req.header("accept-language")));
+        return errorResponse(e, pickLang(c.req.header("accept-language")), c.req.raw);
       }
     });
   }
 
-  const known = CONTRACT.operations.map((op) => ({ method: op.method, match: new RegExp("^" + op.path.replace(/\{\w+\}/g, "[^/]+").replace(/\./g, "\\.") + "$") }));
+  const known = CONTRACT.operations.map((op) => ({ method: op.method, path: op.path, match: new RegExp("^" + op.path.replace(/\{\w+\}/g, "[^/]+").replace(/\./g, "\\.") + "$") }));
   app.notFound((c) => {
     const lang = pickLang(c.req.header("accept-language"));
     const path = new URL(c.req.url).pathname;
-    const allowed = known.filter((k) => k.match.test(path)).map((k) => k.method);
+    const routes = known.filter((k) => k.match.test(path));
+    const allowed = routes.map((k) => k.method);
     if (allowed.length > 0) {
-      // The path exists, the method does not (for example GET on the assistant endpoint).
+      // The path exists, the method does not (for example GET on the assistant endpoint). The log has the route's
+      // own path, with its parameters by name: what stands in their place is not written.
+      noteRoute(c.req.raw, routes[0]!.path);
+      noteCode(c.req.raw, "bad_request");
       return Response.json(err("bad_request", "这个地址不支持这种请求方法。", "This address does not support this method.").body(lang), {
         status: 405,
         headers: { allow: [...new Set(allowed)].join(", ") },
       });
     }
-    return Response.json(err("not_found").body(lang), { status: 404 });
+    return errorResponse(err("not_found"), lang, c.req.raw);
   });
-  app.onError((e, c) => errorResponse(e, pickLang(c.req.header("accept-language"))));
+  app.onError((e, c) => errorResponse(e, pickLang(c.req.header("accept-language")), c.req.raw));
   return app;
 }

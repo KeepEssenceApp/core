@@ -9,7 +9,13 @@
 //                   at every start, and the database file 0600 (data-dir.ts). A `.restore-…` in it, left by a restore
 //                   that is running or stopped half way, stops the start (exit status 1).
 //   MIGRATIONS_DIR  default ./migrations; applied at start
-//   CRON            "0" turns the scheduled work off (default: on)
+//   CRON            "0" turns the scheduled work off (default: on), and the worker of the jobs table with it,
+//                   whatever ROLE and JOBS say
+//   ROLE            all (the default), api or worker. api: answers requests, and runs neither the scheduled work
+//                   nor the worker. worker: runs those two and listens on no port. Any other value stops the start.
+//   STOP_JOBS_MS    default 5000: how long, after SIGTERM or SIGINT, the jobs the worker is running have to end.
+//                   Those left then are given back, to be done by the next process. Always less than
+//                   STOP_REQUESTS_MS: set to that or more, half of STOP_REQUESTS_MS is used, and a line says so.
 //   WEB_DIR         the built web app (the `dist` of the web repository). Set: every request that is not the core's
 //                   own is answered from it, as the WEB binding does on Workers (web.ts). Not set: those requests
 //                   answer 404, as on Workers without the binding. Read once at start. A version.json in it
@@ -27,11 +33,14 @@ import { serve, type HttpBindings } from "@hono/node-server";
 import { runHourly, runMinute } from "../cron";
 import type { Env } from "../env";
 import { handle } from "../index";
+import { jobsOn } from "../services/job-runner";
+import { flushRequestCounts } from "../services/request-log";
 import { tickWork } from "./cron-claim";
 import { NodeD1Database } from "./d1";
 import { closeToOthers, unfinishedRestore } from "./data-dir";
 import { openFiles } from "./files";
 import { applyMigrations, readMigrations } from "./migrate";
+import { JobRunner } from "./job-runner";
 import { incoming } from "./request";
 import { openWeb } from "./web";
 
@@ -46,8 +55,14 @@ const SETTINGS = [
   "DIGEST_PER_USER_PER_DAY", "BODY_MAX_CHARS", "SAVE_RATE_PER_MINUTE", "PUBLIC_RATE_PER_10_MIN",
   "DELETE_COPIES_ON_USER_DELETE", "ARCHIVE_RETENTION_DAYS", "PAGE_FETCH_TIMEOUT_MS", "CORE_VERSION", "LLM_API_KEY",
   "ADMIN_SECRET", "SIGNING_KEY", "VAPID_PRIVATE_KEY", "VAPID_PUBLIC_KEY", "RESEND_API_KEY", "FEEDBACK_GITHUB_REPO",
-  "FEEDBACK_GITHUB_TOKEN", "EMAIL_FROM",
+  "FEEDBACK_GITHUB_TOKEN", "EMAIL_FROM", "JOBS",
 ] as const satisfies readonly (keyof Env)[];
+
+const role = process.env.ROLE || "all";
+if (role !== "all" && role !== "api" && role !== "worker") {
+  console.error(`ROLE is "${role}": it has to be all, api or worker`);
+  process.exit(1);
+}
 
 const dataDir = resolve(process.env.DATA_DIR || "data");
 const database = process.env.DB_PATH || join(dataDir, "core.sqlite");
@@ -99,7 +114,7 @@ function lastOnItsConnection(response: ServerResponse): void {
   if (!response.headersSent) response.setHeader("Connection", "close");
 }
 
-const server = serve(
+const server = role === "worker" ? undefined : (serve(
   {
     fetch: (request, bindings) => {
       const { incoming: message, outgoing } = bindings as Partial<HttpBindings>;
@@ -116,20 +131,32 @@ const server = serve(
     overrideGlobalObjects: false,
   },
   (info) => console.log(`keepessence core listening on http://${info.address}:${info.port} (data in ${dataDir})`),
-) as Server;
+) as Server);
 
 // Workers' cron triggers: "* * * * *" and "0 * * * *". One timer, set to the start of each minute.
 // Another server process on the same database (the other one of an upgrade) has the same timer: each claims the
 // minute, and the hour, before running its work, and only the one that got the claim runs it (cron-claim.ts).
 let timer: NodeJS.Timeout | undefined;
 function tick(): void {
+  // The 401s and 429s of the minute that is over, in one line (services/request-log.ts).
+  flushRequestCounts();
   for (const started of tickWork(env.DB, Date.now(), { minute: () => runMinute(env), hourly: () => runHourly(env) })) keep(started);
   schedule();
 }
 function schedule(): void {
   timer = setTimeout(tick, 60_000 - (Date.now() % 60_000) + 50);
 }
-if (process.env.CRON !== "0") schedule();
+// The scheduled work and the worker go together: both are background work, and both are what CRON=0 and ROLE=api
+// turn off (a rehearsal on a copy of the live data sets CRON=0 so that nothing goes out with the live credentials).
+const backgroundWork = process.env.CRON !== "0" && role !== "api";
+if (backgroundWork) schedule();
+const jobs = backgroundWork && jobsOn(env) ? new JobRunner(env) : undefined;
+jobs?.start();
+if (!server) {
+  console.log(`keepessence core worker: no port (ROLE=worker), scheduled work ${backgroundWork ? "on" : "off"}, jobs ${jobs ? "on" : "off"} (data in ${dataDir})`);
+  // With CRON=0 nothing else keeps the process alive: it stays, idle, until it is told to stop.
+  if (!backgroundWork) setInterval(() => {}, 60_000);
+}
 
 // SIGTERM (`docker stop`, an upgrade) and SIGINT. In order:
 //   1. No new connection is accepted, and the connections nobody is using are closed.
@@ -140,23 +167,40 @@ if (process.env.CRON !== "0") schedule();
 //   4. After STOP_REQUESTS_MS (default 10 s) the requests still being answered are cut off.
 //   5. The background work is waited for (model calls, the scheduled work that had started), the database is
 //      closed, exit status 0. Whoever stops the process decides how long that may take (compose: stop_grace_period).
+// The worker of the jobs table stops beside 1 to 4, from the same moment: it takes nothing more, what it is running
+// has STOP_JOBS_MS to end, and what is left then is given back (job-runner.ts). That is over before 4 is, so the
+// jobs never make a stop longer; step 5 does not wait for a job's handler.
 const asked = Number(process.env.STOP_REQUESTS_MS || NaN);
 const stopRequestsMs = Number.isFinite(asked) && asked >= 0 ? asked : 10_000;
+const askedJobs = Number(process.env.STOP_JOBS_MS || NaN);
+let stopJobsMs = Number.isFinite(askedJobs) && askedJobs >= 0 ? askedJobs : 5000;
+if (stopJobsMs >= stopRequestsMs && stopRequestsMs > 0) {
+  const half = Math.floor(stopRequestsMs / 2);
+  if (process.env.STOP_JOBS_MS) console.log(`STOP_JOBS_MS (${stopJobsMs}) is not less than STOP_REQUESTS_MS (${stopRequestsMs}): ${half} is used`);
+  stopJobsMs = half;
+} else if (stopRequestsMs === 0) {
+  stopJobsMs = 0;
+}
 async function stop(signal: string): Promise<void> {
   if (stopping) return;
   stopping = true;
   console.log(`${signal}: stopping`);
   clearTimeout(timer);
-  const closed = new Promise<void>((done) => server.close(() => done()));
-  for (const response of answering) lastOnItsConnection(response);
-  const idle = setInterval(() => server.closeIdleConnections(), 100);
-  const cut = setTimeout(() => {
-    console.log(`${answering.size} request(s) still being answered after ${stopRequestsMs} ms: their connections are closed`);
-    server.closeAllConnections();
-  }, stopRequestsMs);
-  await closed;
-  clearInterval(idle);
-  clearTimeout(cut);
+  const jobsStopped = jobs?.stop(stopJobsMs);
+  if (server) {
+    const closed = new Promise<void>((done) => server.close(() => done()));
+    for (const response of answering) lastOnItsConnection(response);
+    const idle = setInterval(() => server.closeIdleConnections(), 100);
+    const cut = setTimeout(() => {
+      console.log(`${answering.size} request(s) still being answered after ${stopRequestsMs} ms: their connections are closed`);
+      server.closeAllConnections();
+    }, stopRequestsMs);
+    await closed;
+    clearInterval(idle);
+    clearTimeout(cut);
+  }
+  flushRequestCounts(true); // what was counted in the minute that will not end here
+  await jobsStopped;
   await Promise.allSettled([...background]);
   db.close();
   process.exit(0);

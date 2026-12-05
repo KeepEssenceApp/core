@@ -3,7 +3,7 @@
 import { describe, expect, it } from "vitest";
 import { advance, MINUTE } from "../src/clock";
 import { runMinute } from "../src/cron";
-import { setting, SETTING_NAMES, SETTINGS, SETTINGS_KEY } from "../src/services/settings";
+import { setting, SETTING_NAMES, SETTINGS, SETTINGS_KEY, TEXT_SETTING_NAMES } from "../src/services/settings";
 import { ADMIN, builtinModel, call, db, LLM, makeEnv, saveText, signIn } from "./helpers";
 
 const PATH = "/admin/assistants/settings";
@@ -11,6 +11,8 @@ const PATH = "/admin/assistants/settings";
 const NONE = { TRIAGE_BATCH: undefined, ANALYSIS_BATCH: undefined, ANALYSIS_BUDGET_MS: undefined, ANALYSIS_PER_USER_PER_DAY: undefined, DIGEST_PER_USER_PER_DAY: undefined };
 const admin = (env: any, method: string, body?: unknown) => call(env, method, PATH, { token: ADMIN, ...(body === undefined ? {} : { body }) });
 const values = async (env: any) => Object.fromEntries(await Promise.all(SETTING_NAMES.map(async (n) => [n, await setting(env, n)])));
+/** The numbers of the lanes of the jobs table: no environment variable gives them, so they are these in both tests below. */
+const LANES = { jobs_ingest_limit: 16, jobs_ingest_per_user: 4, jobs_reader_limit: 2, jobs_reader_per_user: 1, jobs_deliver_limit: 8 };
 const analyses = async (env: any) => (await db(env, "SELECT COUNT(*) AS n FROM analyses"))[0].n as number;
 const stored = async (env: any) => (await db(env, "SELECT value FROM core_state WHERE key = ?", SETTINGS_KEY))[0]?.value as string | undefined;
 const audit = async (env: any) => db(env, "SELECT action, target, detail, source FROM admin_audit WHERE action = 'assistants.settings' ORDER BY seq");
@@ -26,9 +28,9 @@ async function withTexts(extra: Record<string, unknown>, n = 9) {
 describe("assistant settings: where a number comes from", () => {
   it("nothing set: every number is the default in the code, and one minute analyses two items as before", async () => {
     const env = await withTexts(NONE);
-    expect(await values(env)).toEqual({ triage_batch: 5, analysis_batch: 2, analysis_budget_ms: 40_000, analysis_per_user_per_day: 200, digest_per_user_per_day: 1 });
+    expect(await values(env)).toEqual({ triage_batch: 5, analysis_batch: 2, analysis_budget_ms: 40_000, analysis_per_user_per_day: 200, digest_per_user_per_day: 1, ...LANES });
     const view = (await admin(env, "GET")).json;
-    expect(Object.keys(view.settings)).toEqual(SETTING_NAMES);
+    expect(Object.keys(view.settings)).toEqual([...SETTING_NAMES, ...TEXT_SETTING_NAMES]);
     for (const name of SETTING_NAMES) {
       expect(view.settings[name]).toEqual({ value: SETTINGS[name].fallback, source: "default", without_runtime: SETTINGS[name].fallback, default: SETTINGS[name].fallback, min: SETTINGS[name].min, max: SETTINGS[name].max });
     }
@@ -40,7 +42,7 @@ describe("assistant settings: where a number comes from", () => {
 
   it("the environment variable applies when no runtime setting does, as it is read today (any finite number)", async () => {
     const env = await withTexts({ ...NONE, TRIAGE_BATCH: "10", ANALYSIS_BATCH: "3", ANALYSIS_BUDGET_MS: "700", ANALYSIS_PER_USER_PER_DAY: "x", DIGEST_PER_USER_PER_DAY: " " });
-    expect(await values(env)).toEqual({ triage_batch: 10, analysis_batch: 3, analysis_budget_ms: 700, analysis_per_user_per_day: 200, digest_per_user_per_day: 1 });
+    expect(await values(env)).toEqual({ triage_batch: 10, analysis_batch: 3, analysis_budget_ms: 700, analysis_per_user_per_day: 200, digest_per_user_per_day: 1, ...LANES });
     const view = (await admin(env, "GET")).json.settings;
     expect(view.analysis_batch).toMatchObject({ value: 3, source: "env", without_runtime: 3, default: 2 });
     expect(view.analysis_budget_ms).toMatchObject({ value: 700, source: "env" });
@@ -97,7 +99,7 @@ describe("assistant settings: changing them", () => {
       { analysis_per_user_per_day: -1 },
       { digest_per_user_per_day: 11 },
       { triage_users_per_run: 2 },
-      { llm_model_worker: "x" },
+      { llm_model: "x" },
       { triage_batch: 9, analysis_batch: 99 }, // one good, one bad: neither is stored
     ]) {
       const r = await admin(env, "PUT", body);
@@ -222,6 +224,78 @@ describe("assistant settings: two saves at the same moment", () => {
     expect((await admin(env, "PUT", { analysis_batch: 4 })).status).toBe(200);
     expect(JSON.parse((await stored(env))!)).toEqual({ analysis_batch: 4 });
     expect((await audit(env)).map((e) => e.detail)).toEqual(["analysis_batch unset -> 4"]);
+  });
+});
+
+/**
+ * `env` with a database whose first read of the settings row gets its answer and then waits for `release`: a read
+ * that is still on its way while something else happens. Later reads are not held.
+ */
+function withFirstReadHeld(env: any) {
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  let reached!: () => void;
+  const read = new Promise<void>((r) => (reached = r));
+  let first = true;
+  const statement = (inner: any): any =>
+    new Proxy(inner, {
+      get(target, property) {
+        const value = Reflect.get(target, property, target);
+        if (typeof value !== "function") return value;
+        if (property === "bind") return (...args: unknown[]) => statement(target.bind(...args));
+        if (property !== "first" || !first) return value.bind(target);
+        first = false;
+        return async (...args: unknown[]) => {
+          const row = await target.first(...args);
+          reached();
+          await held;
+          return row;
+        };
+      },
+    });
+  const DB = new Proxy(env.DB, {
+    get(target, property) {
+      const value = Reflect.get(target, property, target);
+      if (typeof value !== "function") return value;
+      if (property !== "prepare") return value.bind(target);
+      return (sql: string) => (/SELECT value FROM core_state/.test(sql) ? statement(target.prepare(sql)) : target.prepare(sql));
+    },
+  });
+  return { env: { ...env, DB }, read, release };
+}
+
+describe("assistant settings: a save while a read is on its way", () => {
+  it("the read that comes back with the row from before the save does not put the old numbers back in memory", async () => {
+    const base = makeEnv(NONE);
+    expect((await admin(base, "PUT", { analysis_batch: 4 })).status).toBe(200);
+    // In this order: the read gets the row (4) and is held; the save stores 7 and remembers it; the read comes back.
+    const { env, read, release } = withFirstReadHeld(base);
+    const onItsWay = setting(env, "analysis_batch");
+    await read;
+    expect((await admin(env, "PUT", { analysis_batch: 7, triage_batch: 9 })).status).toBe(200);
+    release();
+    // The read itself answers with what was saved meanwhile, and so does every read after it, without waiting for
+    // what this process remembers to run out.
+    expect(await onItsWay).toBe(7);
+    expect(await values(env)).toMatchObject({ analysis_batch: 7, triage_batch: 9 });
+    expect((await admin(env, "GET")).json.settings).toMatchObject({ analysis_batch: { value: 7, source: "runtime" }, triage_batch: { value: 9, source: "runtime" } });
+    advance(MINUTE);
+    expect(await values(env)).toMatchObject({ analysis_batch: 7, triage_batch: 9 });
+  });
+
+  it("with no save in between, the read is kept as before: the database is not asked again inside the half minute", async () => {
+    const base = makeEnv(NONE);
+    expect((await admin(base, "PUT", { analysis_batch: 4 })).status).toBe(200);
+    const { env, read, release } = withFirstReadHeld(base);
+    const onItsWay = setting(env, "analysis_batch");
+    await read;
+    release();
+    expect(await onItsWay).toBe(4);
+    // Changed behind this process's back (another process): not seen until what is remembered runs out.
+    await db(base, "UPDATE core_state SET value = ? WHERE key = ?", JSON.stringify({ analysis_batch: 6 }), SETTINGS_KEY);
+    expect(await setting(env, "analysis_batch")).toBe(4);
+    advance(MINUTE);
+    expect(await setting(env, "analysis_batch")).toBe(6);
   });
 });
 
