@@ -537,7 +537,8 @@ describe("a site that refuses the download is left alone for a while", () => {
   });
 
   it("is kept by the site's name alone: nothing of the address stays, and the log says that it began but not for what", async () => {
-    const s = setup({ cooldownMs: HOURS }, refusing());
+    // The job's clock is the test's, so `ms` is a number the test knows: nothing here is read off the real clock.
+    const s = setup({ cooldownMs: HOURS, now: clock().now }, refusing());
     const a = await s.jobs.start(page, "other", idle);
     assert.ok(a.state === "reading");
     await finished(s, a.job);
@@ -545,6 +546,11 @@ describe("a site that refuses the download is left alone for a while", () => {
     for (const never of ["BV1xx411c7mD", "bilibili"]) assert.ok(!kept.includes(never), never);
     const lines = s.logs.map((l) => JSON.parse(l));
     assert.ok(lines.some((l) => l.result === "video_cooldown" && l.platform === "other" && l.ms === 0));
-    for (const never of ["BV1xx411c7mD", "bilibili", "567"]) assert.ok(!s.logs.join("\n").includes(never), never);
+    // `at` is the real time of the line, and its digits are any digits (".567Z" once in a thousand): it is held to
+    // being a time and nothing else, and what must never be written is looked for in every other field.
+    for (const l of lines) assert.match(l.at, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+    const said = lines.map(({ at, ...rest }) => JSON.stringify(rest)).join("\n");
+    assert.deepEqual(lines.map((l) => l.ms), [0, 0]);
+    for (const never of ["BV1xx411c7mD", "bilibili", "567"]) assert.ok(!said.includes(never), never);
   });
 });
