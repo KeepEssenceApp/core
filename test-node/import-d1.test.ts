@@ -788,9 +788,10 @@ describe("import: with every migration file the repository has today", () => {
       expect(schema(out)).toEqual(schema(fresh));
       expect(query(out, "SELECT name FROM d1_migrations ORDER BY id").map((r) => r.name)).toEqual(TODAY.map((m) => m.name));
     }
-    // The rows are the export's: a table made by a later file is there and empty.
+    // The rows are the export's: a table made by a later file is there and empty, and so are the columns one adds.
     expect(sql.rows.items).toBe(6);
     expect(sql.rows.jobs).toBe(0);
+    expect(query(a.out, "SELECT name FROM pragma_table_info('usage_records')").map((r) => r.name)).toEqual(expect.arrayContaining(["duration_ms", "waited_ms", "outcome", "attempt"]));
     // The command line reads ./migrations when it is given no directory.
     const c = place(D1);
     const lines: string[] = [];

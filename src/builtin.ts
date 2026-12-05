@@ -5,11 +5,11 @@ import { now } from "./clock";
 import { LIMITS, type Env } from "./env";
 import type { Lang } from "./errors";
 import { builtinActor, getUser } from "./services/accounts";
-import { askModel, callModel, extractJson, modelConfigured, type ContentBlock, type ModelBudget } from "./services/model";
+import { askModel, callModel, extractJson, modelConfigured, type ContentBlock, type ModelBudget, type SentRequest } from "./services/model";
 import { digestDue } from "./services/digests";
 import { setting } from "./services/settings";
 import { builtinCorrection, fallbackSummary } from "./services/digestcheck";
-import { ANALYSIS_MAX_ATTEMPTS, capLeft, claimWork, digestCallsSpent, getContext, getDigestContext, getRules, noteAnalysisFailure, recordUnsubmittedUsage, recordUnusedUsage, releaseClaim, submitResults, type UsageInput } from "./services/work";
+import { ANALYSIS_MAX_ATTEMPTS, analysisAttempts, capLeft, claimWork, digestCallsSpent, getContext, getDigestContext, getRules, noteAnalysisFailure, recordUnansweredRequests, recordUnsubmittedUsage, recordUnusedUsage, releaseClaim, submitResults, type UnansweredRequest, type UsageInput } from "./services/work";
 import type { AssistantActor, UserRow } from "./types";
 import { shorten, truncate } from "./util";
 
@@ -19,6 +19,16 @@ const VERDICTS = ["worth_deep_dive", "good_to_know", "skippable"];
 async function seen(env: Env, actor: AssistantActor): Promise<void> {
   await env.DB.prepare("UPDATE assistants SET last_seen_at = ? WHERE id = ? AND user_id = ?").bind(now(), actor.assistantId, actor.userId).run();
 }
+
+/** How long the answered requests took together, or nothing when none was answered (the column then stays empty: nothing was measured). */
+const answeredMs = (sent: SentRequest[]): { duration_ms?: number } => {
+  const answered = sent.filter((s) => s.answered);
+  return answered.length > 0 ? { duration_ms: answered.reduce((n, s) => n + s.durationMs, 0) } : {};
+};
+
+/** Writing the rows of the requests that got no answer never stops the work they were sent for. */
+const noteUnanswered = (env: Env, actor: AssistantActor, claimId: string, kind: "triage" | "analysis" | "digest", requests: UnansweredRequest[]): Promise<void> =>
+  recordUnansweredRequests(env, actor, claimId, kind, requests).catch((e) => console.error(`${kind}: requests without an answer not recorded`, e));
 
 function str(value: unknown, max: number): string | undefined {
   return typeof value === "string" && value.trim() ? shorten(value.replace(/\s+/g, " ").trim(), max) : undefined;
@@ -38,8 +48,10 @@ export async function dispatchForUser(env: Env, userId: string): Promise<number>
     const contexts = await Promise.all(claim.work.map((w) => getContext(env, actor, w.ref, "triage", "")));
     const candidates = rules.assistants.filter((a) => a.steps.includes("analysis")).map((a) => a.name);
     const hasRules = rules.rules.trim().length > 0;
+    const sent: SentRequest[] = [];
     const reply = await callModel(env, {
       role: "triage",
+      onSent: (s) => sent.push(s),
       timeoutMs: 10_000,
       maxTokens: 1500,
       system:
@@ -56,6 +68,11 @@ export async function dispatchForUser(env: Env, userId: string): Promise<number>
         items: contexts.map((c) => ({ item_id: c.item.id, kind: c.item.kind, title: c.item.title, site: c.item.site, opening: c.item.opening })),
       }),
     });
+    // Each request that was sent is counted once: the one whose answer is used is the call of the hand-in below, every
+    // other is a row of its own (the one a gateway refused for the `effort` field; with no usable answer, all of them: the
+    // items go back and are sorted again, or get the core's defaults).
+    const counted = reply ? sent.filter((s) => s.answered).pop() : undefined;
+    await noteUnanswered(env, actor, claim.claim_id, "triage", sent.filter((s) => s !== counted).map((s) => ({ model: s.model, durationMs: s.durationMs, outcome: "retry", attempt: 1 })));
     if (!reply) {
       // No answer in time: put the items back. The core gives them defaults after 10 minutes.
       await releaseClaim(env, actor, claim.claim_id);
@@ -73,7 +90,7 @@ export async function dispatchForUser(env: Env, userId: string): Promise<number>
       if (x && hasRules && rules.expiry_options.includes(x.expiry_days)) result.expiry_days = x.expiry_days;
       return result;
     });
-    const usage: UsageInput = { model: reply.model, input_tokens: reply.inputTokens, output_tokens: reply.outputTokens, calls: 1 };
+    const usage: UsageInput = { model: reply.model, input_tokens: reply.inputTokens, output_tokens: reply.outputTokens, calls: 1, ...(counted ? { duration_ms: counted.durationMs } : {}) };
     const { outcomes } = await submitResults(env, actor, claim.claim_id, results, usage, rules.lang as Lang);
     return outcomes.filter((o) => o.accepted).length;
   } catch (e) {
@@ -257,7 +274,7 @@ export function shownText(body: string | null | undefined, recognized: string | 
   return { content: truncate(author, CONTENT_CHARS - room), recognized_text: truncate(recognized, room) };
 }
 
-async function analyseOne(env: Env, actor: AssistantActor, itemId: string, rules: Awaited<ReturnType<typeof getRules>>, origin: string): Promise<Analysed> {
+async function analyseOne(env: Env, actor: AssistantActor, itemId: string, rules: Awaited<ReturnType<typeof getRules>>, origin: string, sent: SentRequest[]): Promise<Analysed> {
   const ctx = await getContext(env, actor, itemId, "analysis", origin);
   if (ctx.item.content_unavailable) return unavailable(itemId);
   // The item's own words are its title, its text and what was recognized from its video: not the owner's rules, not a related item.
@@ -304,7 +321,7 @@ async function analyseOne(env: Env, actor: AssistantActor, itemId: string, rules
   };
   let noEffort = false;
   const ask = async (correction?: string) => {
-    const r = await callModel(env, { role: "worker", timeoutMs: 25_000, budget, noEffort, maxTokens: 2000, system: ANALYSIS_SYSTEM(target), content: contentFor(correction), onFailure: (reason) => (why = reason), onUnusedReply: paid });
+    const r = await callModel(env, { role: "worker", timeoutMs: 25_000, budget, noEffort, maxTokens: 2000, system: ANALYSIS_SYSTEM(target), content: contentFor(correction), onFailure: (reason) => (why = reason), onUnusedReply: paid, onSent: (s) => sent.push(s) });
     if (r) {
       paid(r);
       if (r.effortRefused) noEffort = true;
@@ -378,9 +395,13 @@ export async function analyseForUser(env: Env, userId: string, origin: string): 
   await seen(env, actor);
   try {
     const rules = await getRules(env, actor, "analysis");
+    // Every request sent for each item, in the order of the claim: kept here, so that what an item sent is known even when its analysis threw.
+    const sentFor: SentRequest[][] = claim.work.map(() => []);
     const tried = await Promise.all(
-      claim.work.map((w) => analyseOne(env, actor, w.ref, rules, origin).catch((e): Analysed => ({ failure: `error: ${e instanceof Error ? e.message : String(e)}` }))),
+      claim.work.map((w, i) => analyseOne(env, actor, w.ref, rules, origin, sentFor[i]).catch((e): Analysed => ({ failure: `error: ${e instanceof Error ? e.message : String(e)}` }))),
     );
+    /** For each item that failed: which attempt this was, and whether it took the item to its limit. */
+    const failedAt = new Map<number, { attempt: number; last: boolean }>();
     const done: { result: Record<string, unknown>; usage: Spent | null }[] = [];
     for (const [i, outcome] of tried.entries()) {
       if ("result" in outcome) {
@@ -396,6 +417,7 @@ export async function analyseForUser(env: Env, userId: string, origin: string): 
       const outage = /(^| )(5\d\d|429)$|^no reply within|^request failed/.test(outcome.failure);
       const limit = outage ? ANALYSIS_MAX_ATTEMPTS * 20 : ANALYSIS_MAX_ATTEMPTS;
       const last = attempts >= limit;
+      failedAt.set(i, { attempt: attempts, last });
       console.warn(`analysis of ${itemId} failed (attempt ${attempts} of ${limit}): ${outcome.failure}${last ? "; handed in as unreadable" : ""}`);
       if (last) done.push({ result: { kind: "analysis", item_id: itemId, unavailable: true, summary: COULD_NOT_READ[rules.lang as Lang] ?? COULD_NOT_READ.en }, usage: null });
     }
@@ -407,7 +429,25 @@ export async function analyseForUser(env: Env, userId: string, origin: string): 
       input_tokens: spent.reduce((n, u) => n + u.input, 0),
       output_tokens: spent.reduce((n, u) => n + u.output, 0),
       calls: spent.reduce((n, u) => n + u.calls, 0),
+      ...answeredMs(sentFor.flat()),
     };
+    // A request that got no answer is a row of its own (the answered ones are the calls above). It says which attempt
+    // at its item it was: the number the failure was counted as, or, for an item that was analysed all the same (the
+    // gateway refused the `effort` field once, a correction that did not come back), one more than the item's failures.
+    const unanswered = sentFor.map((sent) => sent.filter((s) => !s.answered));
+    const analysedAll = unanswered.flatMap((sent, i) => (sent.length > 0 && !failedAt.has(i) ? [claim.work[i].ref] : []));
+    const failures = analysedAll.length > 0 ? await analysisAttempts(env, actor, analysedAll) : new Map<string, number>();
+    await noteUnanswered(
+      env,
+      actor,
+      claim.claim_id,
+      "analysis",
+      unanswered.flatMap((sent, i) => {
+        const failed = failedAt.get(i);
+        const attempt = failed ? failed.attempt : (failures.get(claim.work[i].ref) ?? 0) + 1;
+        return sent.map((s): UnansweredRequest => ({ model: s.model, durationMs: s.durationMs, outcome: failed?.last ? "failed" : "retry", attempt }));
+      }),
+    );
     let accepted = 0;
     if (done.length > 0) {
       const { outcomes } = await submitResults(env, actor, claim.claim_id, done.map((d) => d.result), usage, user.lang);
@@ -462,11 +502,13 @@ export async function digestForUser(env: Env, user: UserRow): Promise<boolean> {
   let outputTokens = 0;
   let calls = 0;
   let model: string | undefined;
+  /** Every request sent for this digest in this run, with which ask of the digest's it was. */
+  const sent: (SentRequest & { ask: number })[] = [];
   /** What the answers cost, when no hand-in carries it. */
   const recordSpent = async () => {
     if (paid || calls === 0) return;
     paid = true;
-    await recordUnusedUsage(env, actor, claim.claim_id!, { model, input_tokens: inputTokens, output_tokens: outputTokens, calls }).catch((e) => console.error("digest usage not recorded", e));
+    await recordUnusedUsage(env, actor, claim.claim_id!, { model, input_tokens: inputTokens, output_tokens: outputTokens, calls, ...answeredMs(sent) }).catch((e) => console.error("digest usage not recorded", e));
   };
   try {
     const day = claim.work[0].ref;
@@ -496,6 +538,8 @@ export async function digestForUser(env: Env, user: UserRow): Promise<boolean> {
         maxTokens: 4000,
         system: DIGEST_SYSTEM(targetOf(ctx)),
         content: JSON.stringify({ ...ctx, total: ctx.analyses.length, ...(correction ? { correction } : {}) }),
+        // Which ask of the digest's two this is, over every run: the ones already answered, plus this run's.
+        onSent: (s) => sent.push({ ...s, ask: DIGEST_ASKS - asksLeft + ask }),
       });
       // An answer that was paid for is on record and spends one of the digest's two, whether or not its text can be used
       // (an empty answer or a refusal that carries its usage was paid for too). A call that got no answer costs nothing and
@@ -597,7 +641,7 @@ export async function digestForUser(env: Env, user: UserRow): Promise<boolean> {
       used.add(w.item_id);
       worth.push({ item_id: w.item_id, line });
     }
-    const usage: UsageInput = { model, input_tokens: inputTokens, output_tokens: outputTokens, calls };
+    const usage: UsageInput = { model, input_tokens: inputTokens, output_tokens: outputTokens, calls, ...answeredMs(sent) };
     const { outcomes } = await submitResults(env, actor, claim.claim_id, [{ kind: "digest", day, summary, worth: worth.slice(0, 50), question }], usage, user.lang);
     paid = true; // the hand-in recorded it
     return outcomes[0]?.accepted === true;
@@ -606,6 +650,10 @@ export async function digestForUser(env: Env, user: UserRow): Promise<boolean> {
     await recordSpent();
     await releaseClaim(env, actor, claim.claim_id).catch(() => {});
     return false;
+  } finally {
+    // A request that got no answer is a row of its own, however this run ended. A digest is asked for again by a later
+    // run, and no failure takes it to a limit: always "retry".
+    await noteUnanswered(env, actor, claim.claim_id!, "digest", sent.filter((s) => !s.answered).map((s) => ({ model: s.model, durationMs: s.durationMs, outcome: "retry", attempt: s.ask })));
   }
 }
 

@@ -9,7 +9,7 @@ import { DIGEST_HOUR, digestParts, type DigestRow } from "../services/digests";
 import { idempotent } from "../services/guard";
 import { displayTitle, liveItem, namesOf, signature } from "../services/items";
 import { createNote, findNotes, leaveQueueStatements, noteMarkdown, noteSummary, noteView, type NoteRow } from "../services/notes";
-import { recordDeepDive } from "../services/work";
+import { recordDeepDive, usageCounted } from "../services/work";
 import type { Env } from "../env";
 
 // ---------------------------------------------------------------- digests
@@ -413,7 +413,7 @@ export const getUsage: Handler = async (cx) => {
     `SELECT u.assistant_id, a.name, SUM(u.calls) AS calls, SUM(u.input_tokens) AS input_tokens, SUM(u.output_tokens) AS output_tokens,
             SUM(u.items) AS items, MAX(u.self_reported) AS self_reported
      FROM usage_records u LEFT JOIN assistants a ON a.id = u.assistant_id AND a.user_id = u.user_id
-     WHERE u.user_id = ? AND u.created_at >= ? GROUP BY u.assistant_id ORDER BY a.connected_at`,
+     WHERE u.user_id = ? AND u.created_at >= ? AND ${usageCounted("u")} GROUP BY u.assistant_id ORDER BY a.connected_at`,
   )
     .bind(cx.user!.id, since)
     .all<any>();
