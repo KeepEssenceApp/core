@@ -122,16 +122,34 @@ describe("the quota counts what the user still sees (core#97)", () => {
     expect(await used(env, bob.token)).toBe(0);
   });
 
-  it("no table is read whole for the count, with or without files asked about", async () => {
+  it("the count is made from the two indexes of migration 0102 alone, with or without files asked about, and no table is read whole", async () => {
     const env = makeEnv();
     for (const files of [0, 1, 10]) {
       const plan = (await db(env, `EXPLAIN QUERY PLAN ${storageSql(files)}`, "usr_x", ...Array.from({ length: files }, (_, i) => `fil_${i}`))).map((r) => r.detail as string);
       expect(plan.some((d) => /^SEARCH a USING INDEX/.test(d))).toBe(true);
-      expect(plan.some((d) => /^SEARCH items USING INDEX items_live/.test(d))).toBe(true);
-      expect(plan.some((d) => /^SEARCH n USING INDEX notes_user/.test(d))).toBe(true);
+      // Both lists are found by the new indexes, by name. (For items SQLite does not print COVERING, the index
+      // being a partial one on a column it does not hold; the row is not opened all the same: the time measured
+      // does not move with the length of the body.)
+      expect(plan.filter((d) => /^SEARCH items /.test(d))).toEqual(["SEARCH items USING INDEX items_live_asset (user_id=? AND asset_id>?)"]);
+      expect(plan.filter((d) => /^SEARCH n /.test(d))).toEqual(["SEARCH n USING COVERING INDEX notes_user_assets (user_id=?)"]);
       // The only scans are of the note's own list of files and of the rows already picked.
       expect(plan.filter((d) => d.startsWith("SCAN")).every((d) => /^SCAN (j VIRTUAL TABLE|f)\b/.test(d))).toBe(true);
     }
+  });
+
+  it("the conditions of the count are, word for word, the WHERE of the two indexes", async () => {
+    const env = makeEnv();
+    const where = async (name: string) => {
+      const [row] = await db(env, "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?", name);
+      return (row.sql as string).split(" WHERE ")[1];
+    };
+    const sql = storageSql(0);
+    const items = await where("items_live_asset");
+    const notes = await where("notes_user_assets");
+    expect(items).toBe("archived_at IS NULL AND asset_id IS NOT NULL");
+    expect(notes).toBe("asset_ids <> '[]'");
+    expect(sql).toContain(`FROM items WHERE user_id = ?1 AND ${items})`);
+    expect(sql).toContain(`WHERE n.user_id = ?1 AND n.${notes})`);
   });
 });
 

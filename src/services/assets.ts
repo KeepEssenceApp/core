@@ -114,9 +114,16 @@ export function refStatement(env: Env, userId: string, assetId: string, delta: 1
  * removed for it: the row, the object and `users.storage_bytes` (what is on disk) stay as they are until the
  * archived copies go (cleanArchive).
  *
- * `?1` is the user. The two lists are made once per statement, each from an index that starts with the user
- * (`items_live`, `notes_user`), and `assets` is read by its own (`user_id`, `sha256`): no table is read whole.
- * Notes keep their files as a JSON list; the ones with none are passed by before the list is opened.
+ * `?1` is the user. The two lists are made once per statement, each out of an index that holds the user and the
+ * column asked for (`items_live_asset`, `notes_user_assets`, migration 0102), so the item's body and the note's
+ * text are not read; `assets` is read by its own (`user_id`, `sha256`). No table is read whole. Notes keep their
+ * files as a JSON list; the ones with none are not in the index.
+ *
+ * The conditions after `user_id = ?1` in the two lists (`archived_at IS NULL AND asset_id IS NOT NULL`, and
+ * `asset_ids <> '[]'`) must stay, word for word, the WHERE of those two indexes: SQLite uses a partial index only
+ * when the query's condition implies the index's, and it does not see through a rewording. With a condition that no
+ * longer matches, the count still comes out right but opens every row of the user again, bodies and all. A test
+ * (test/quota-seen.test.ts) holds the plan to both index names and holds these words to the migration's.
  */
 const COUNTS = `(a.refs = 0
   OR a.id IN (SELECT asset_id FROM items WHERE user_id = ?1 AND archived_at IS NULL AND asset_id IS NOT NULL)
