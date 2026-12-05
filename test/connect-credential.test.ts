@@ -11,6 +11,7 @@ import { LIMITS } from "../src/env";
 import { CONNECT_CREDENTIAL_EXPIRES_AT } from "../src/handlers/settings";
 import { check } from "../src/validate";
 import { ADMIN, T0, analysis, call, claim, connectAssistant, connectDevice, coreTriage, db, leap, makeEnv, refresh, rpc, saveText, sha256Hex, signIn, submit, tool, type Reply, type Session } from "./helpers";
+import { withoutIds } from "./ids";
 
 const doc = parse(raw);
 
@@ -469,13 +470,15 @@ describe("K19 connect credential: the fallback for an assistant that can only be
     const bobsBot = await created(env, bob, { ...CHAT, name: "Bob's bot" });
 
     // Each credential lists its own account's item and nothing of the other.
-    for (const [bot, own, other, word] of [
-      [annsBot, annsItem, bobsItem, "coffee"],
-      [bobsBot, bobsItem, annsItem, "tea"],
-    ] as [typeof annsBot, string, string, string][]) {
+    for (const [bot, own, other, word, ownWord] of [
+      [annsBot, annsItem, bobsItem, "coffee", "tea"],
+      [bobsBot, bobsItem, annsItem, "tea", "coffee"],
+    ] as [typeof annsBot, string, string, string, string][]) {
       const list = await tool(env, bot.credential, "list_deep_dive_candidates");
       expect(list.data.candidates.map((c: any) => c.item_id)).toEqual([own]);
-      expect(JSON.stringify(list.data)).not.toContain(word);
+      // The item id is random, and now and then spells the word: it is taken out, and the account's own word is still there.
+      expect(withoutIds(JSON.stringify(list.data))).not.toContain(word);
+      expect(withoutIds(JSON.stringify(list.data))).toContain(ownWord);
       expect((await tool(env, bot.credential, "get_context", { id: own, for: "deep_dive" })).isError).toBe(false);
       expect((await tool(env, bot.credential, "get_context", { id: other, for: "deep_dive" })).status).toBe(404);
       expect((await call(env, "GET", `/v1/assistant/items/${other}/context?for=deep_dive`, { token: bot.credential })).status).toBe(404);

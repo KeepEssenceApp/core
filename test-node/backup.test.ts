@@ -543,9 +543,15 @@ describe("the commands", () => {
     expect(again.out).toMatch(/^restore failed: .* is not empty/);
     expect(run("restore", [join(backups, name), "--to", target, "--force"]).status).toBe(0);
 
+    // The directory the test made is named at random (mkdtemp), and now and then its name spells "Ann": the output
+    // names it, so it is taken out first, as the one string the test knows, and nothing else is.
+    const printed = (text: string) => text.replaceAll(root, "");
     for (const text of [backup.out, restore.out, again.out, readFileSync(join(backups, name, "manifest.json"), "utf8")]) {
-      for (const secret of [SECRET, "aaaa1111", "Ann", "attachment-content", "body 0"]) expect(text).not.toContain(secret);
+      for (const secret of [SECRET, "aaaa1111", "Ann", "attachment-content", "body 0"]) expect(printed(text)).not.toContain(secret);
     }
+    // The same look at what the backup does hold finds them: the rows in its database, the file under its name.
+    const held = printed(readFileSync(join(backups, name, "core.sqlite"), "latin1") + tree(join(backups, name)).join("\n") + readFileSync(join(backups, name, "files", KEY), "utf8"));
+    for (const secret of [SECRET, "aaaa1111", "Ann", "attachment-content", "body 0"]) expect(held).toContain(secret);
   });
 
   it("backup with a .restore-… in the data directory: exit status 1, one line, nothing written", () => {

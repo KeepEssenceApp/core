@@ -34,6 +34,7 @@ import {
   sha,
   tablesWithUserId,
 } from "./helpers";
+import { withoutIds } from "./ids";
 
 const admin = (env: any, method: string, path: string, body?: unknown) => call(env, method, path, { token: ADMIN, ...(body === undefined ? {} : { body }) });
 
@@ -652,10 +653,12 @@ describe("admin: no content", () => {
     for (const path of [...gets, "/admin/users?q=ann&status=active&limit=200", "/admin/usage?days=90", "/admin/audit?limit=200"]) {
       keep(await admin(env, "GET", path), 200);
     }
+    // The word looked for below is in the user's own reading of her item, read the same way.
+    expect(withoutIds((await call(env, "GET", `/v1/items/${itemIds[0]}`, { token: ann.token })).text).toLowerCase()).toContain("tea");
     for (const text of seen) {
       expect(text).not.toContain(MARKER);
-      // Not in the random ids (usr_…, itm_…) either: sixteen random letters now and then spell "tea".
-      expect(text.toLowerCase().replace(/\b[a-z]{2,5}_[a-z0-9]{8,}\b/g, "")).not.toContain("tea");
+      // The random ids (usr_…, itm_…) are taken out first: sixteen random letters now and then spell "tea".
+      expect(withoutIds(text).toLowerCase()).not.toContain("tea");
       expect(text).not.toContain("What I learnt");
     }
     // The detail does carry what it may: names of devices and assistants, and numbers.
