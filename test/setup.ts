@@ -2,6 +2,7 @@ import { applyD1Migrations, env, reset } from "cloudflare:test";
 import { afterEach, beforeEach } from "vitest";
 import { setNow } from "../src/clock";
 import { setJobWaker } from "../src/services/job-runner";
+import { resetRequestLog } from "../src/services/request-log";
 import { resetSettingsCache } from "../src/services/settings";
 import { T0 } from "./helpers";
 
@@ -13,6 +14,7 @@ beforeEach(async () => {
   resetSettingsCache();
   // The worker a test registered is not the next test's.
   setJobWaker(null);
+  resetRequestLog();
 });
 
 afterEach(() => {

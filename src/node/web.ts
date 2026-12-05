@@ -9,6 +9,7 @@
 //   html_handling "auto-trailing-slash"   /index.html and /index go to / (307); /foo.html goes to /foo; a folder
 //                                         with an index.html is served at /foo/ and /foo goes there
 //   not_found_handling "single-page-..."  a path that names no file is answered with /index.html, status 200
+//                                         (not under /assets/: see below)
 //   paths                                 decoded, runs of "/" made one, then encoded again; when that differs
 //                                         from what was asked, a 307 to the encoded form (query kept)
 //   methods                               GET and HEAD; anything else 405 with no body
@@ -20,11 +21,21 @@
 // The directory is read once, when the server starts, and kept in memory: like a deploy of the Worker, what is
 // served is one version of the app as a whole. Files changed on disk afterwards are not seen until a restart.
 //
-// Two things are not the same as on Workers, by necessity:
+// One thing is not the same as on Workers, on purpose:
+//   /assets/…        a path under /assets/ that names no file is answered 404, with no body and `Cache-Control:
+//                    no-store`, not with /index.html. Every file there has the hash of its content in its name, so
+//                    such a path is a file of another version of the app, never a page: an answer of 200 and
+//                    text/html made a missing file look served to whoever checked a release. The web app's own
+//                    page treats both answers alike (it asks for the page again, once). no-store, because a cache
+//                    in front may otherwise keep a 404 for a file name that the next version does have.
+//
+// Three things are not the same as on Workers, by necessity:
 //   ETag             the platform's is its own hash of the file (BLAKE3 of the content and the extension, 32 hex
 //                    digits). Here: the first 32 hex digits of the SHA-256 of the same two. Same form, another
 //                    value; a browser checks each file again once after the move.
 //   CF-Cache-Status  set by the platform's cache. Not set here.
+//   Content-Type     of a name with no known type: none on the platform, "application/octet-stream" here (see
+//                    contentTypeOf).
 // Compression is not done here either, as it is not done by the asset server: Cloudflare's edge does it, in front
 // of both.
 import { createHash } from "node:crypto";
@@ -33,6 +44,9 @@ import { extname, join, sep } from "node:path";
 import mime from "mime";
 
 const CACHE_CONTROL = "public, max-age=0, must-revalidate";
+
+/** Under it, a path that names no file is 404: the files there are named after their content. */
+const HASHED_FILES = "/assets/";
 
 /** What a version in version.json may look like: 1.12.15, 1.13.0-beta.2, 0.0.0-development. */
 const VERSION = /^[0-9A-Za-z][0-9A-Za-z.+-]{0,63}$/;
@@ -46,22 +60,28 @@ const CONFIG_FILES = ["_headers", "_redirects", ".assetsignore", "_worker.js"];
 interface Asset {
   /** Of the content and the extension together: two files with one ETag have one type as well. */
   eTag: string;
-  /** Undefined for a name the table does not know: see contentTypeOf. */
-  contentType: string | undefined;
+  contentType: string;
   content: Uint8Array<ArrayBuffer>;
 }
 
-type Intent = { asset: { eTag: string }; redirect: null } | { asset: null; redirect: string } | null;
+type Intent = { asset: { eTag: string }; redirect: null; fallback?: true } | { asset: null; redirect: string } | null;
 
-/** wrangler's rule at upload: the type by file name, `charset=utf-8` added to every text type. */
-export function contentTypeOf(name: string): string | undefined {
+/** What a file is sent as when the table has no type for its name: a browser stores it, it does not show it. */
+const NO_KNOWN_TYPE = "application/octet-stream";
+
+/**
+ * wrangler's rule at upload: the type by file name, `charset=utf-8` added to every text type. One thing is not
+ * wrangler's: a name the table does not know (LICENSE, a.shortcut, a.plist) is sent as NO_KNOWN_TYPE.
+ *
+ * The platform sends no Content-Type at all for such a file: wrangler uploads it as "application/null", which the
+ * upload API reads as "send none" (Cloudflare's documentation, Workers > Static Assets > Direct upload and
+ * > Headers; workers-sdk, deploy-helpers/src/deploy/helpers/assets.ts), and a browser is left to guess from the
+ * content. Sending none is not possible here: the HTTP adapter (@hono/node-server) gives a body without a type
+ * "text/plain; charset=UTF-8", and a browser then shows a file that is meant to be downloaded as a page of text.
+ */
+export function contentTypeOf(name: string): string {
   const type = mime.getType(name);
-  // A name the table does not know (LICENSE, a.xyz): no type from here. Run locally, the asset server sends no
-  // Content-Type for it; what the deployed one sends was not looked at (wrangler uploads it as
-  // "application/null"). On the way out the HTTP adapter (@hono/node-server) gives a body without a type
-  // "text/plain; charset=UTF-8", so that is what a client of this server sees: the one answer
-  // scripts/web-compare.mjs reports as different. The web app's build has no such file.
-  if (!type) return undefined;
+  if (!type) return NO_KNOWN_TYPE;
   return type.startsWith("text/") && !type.includes("charset") ? `${type}; charset=utf-8` : type;
 }
 
@@ -175,7 +195,7 @@ export class WebApp {
     if ((eTag = this.exists(`${pathname}.html`))) return serve(eTag);
     if ((found = redirect(`${pathname}/index.html`, `${pathname}/`))) return found;
     // not_found_handling "single-page-application". The constructor made sure there is an /index.html.
-    return serve(this.exists("/index.html")!);
+    return { asset: { eTag: this.exists("/index.html")! }, redirect: null, fallback: true };
   }
 
   fetch(request: Request): Response {
@@ -189,10 +209,12 @@ export class WebApp {
     if (intent.redirect || destination !== pathname) {
       return new Response(null, { status: 307, headers: { location: destination + url.search } });
     }
+    if (intent.asset && intent.fallback && decoded.startsWith(HASHED_FILES)) {
+      return new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
+    }
     const asset = this.byETag.get(intent.asset!.eTag)!;
     const strong = `"${asset.eTag}"`;
-    const headers = new Headers({ etag: strong });
-    if (asset.contentType !== undefined) headers.set("content-type", asset.contentType);
+    const headers = new Headers({ etag: strong, "content-type": asset.contentType });
     if (!request.headers.has("authorization") && !request.headers.has("range")) headers.set("cache-control", CACHE_CONTROL);
     const ifNoneMatch = request.headers.get("if-none-match") || "";
     if (ifNoneMatch === strong || ifNoneMatch === `W/${strong}`) return new Response(null, { status: 304, headers });

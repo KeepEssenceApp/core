@@ -7,7 +7,15 @@
 // Compared: status, Location, Content-Type, Cache-Control, whether there is an ETag and its form, the body.
 // Not compared, and why: the ETag's value (another hash, see web.ts), CF-Cache-Status (the platform's cache),
 // and what the transport adds (Date, Connection, Content-Length, Transfer-Encoding, Content-Encoding).
-// Nothing leaves this machine. Exit status 0 when every answer is the same.
+// Two differences are meant; each is counted apart and printed (`AS MEANT`):
+//   - a file whose name has no known type has no Content-Type on the platform and "application/octet-stream"
+//     here (contentTypeOf in web.ts says why);
+//   - under /assets/, a path that names no file is the page on the platform and here 404 with no body and
+//     `Cache-Control: no-store` (web.ts says why). Which requests those are is not a list kept here: it is every
+//     request whose path is under /assets/ and that the platform answers with the page. For such a request any
+//     other answer from here is reported, the page included.
+// scripts/web-compare-lib.mjs holds the judging; test-node/web-compare.test.ts tries it on wrong answers.
+// Nothing leaves this machine. Exit status 0 when every other answer is the same, 1 when one is not.
 import { spawn } from "node:child_process";
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
@@ -15,6 +23,7 @@ import { tmpdir } from "node:os";
 import { join, relative, resolve, sep } from "node:path";
 import { serve } from "@hono/node-server";
 import { WebApp } from "../src/node/web.ts";
+import { judge, shown, underAssets } from "./web-compare-lib.mjs";
 
 const dir = resolve(process.argv[2] ?? "");
 if (!process.argv[2]) {
@@ -37,27 +46,16 @@ function ask(port, method, path, headers = {}) {
   });
 }
 
-function shown(r) {
-  const etag = r.headers.etag;
-  return JSON.stringify({
-    status: r.status,
-    location: r.headers.location,
-    "content-type": r.headers["content-type"],
-    "cache-control": r.headers["cache-control"],
-    etag: etag === undefined ? undefined : /^"[0-9a-f]{32}"$/.test(etag) ? '"<32 hex>"' : etag,
-    body: `${r.body.length} bytes ${r.body.subarray(0, 24).toString("base64")}`,
-  });
-}
-
 const files = readdirSync(dir, { recursive: true, withFileTypes: true })
   .filter((e) => e.isFile())
   .map((e) => "/" + relative(dir, join(e.parentPath, e.name)).split(sep).map(encodeURIComponent).join("/"))
   .sort();
+const GONE = "/assets/gone-123.js";
 const first = files.find((f) => f !== "/index.html") ?? "/index.html";
 const cases = [
   ...files.map((f) => ["GET", f]),
   ...files.map((f) => ["HEAD", f]),
-  ...["/", "/index", "/index.html?a=1", "/today", "/a/b/c?x=1", "/assets/gone-123.js", "/authorize?request=req_1", "/share", "/calendar",
+  ...["/", "/index", "/index.html?a=1", "/today", "/a/b/c?x=1", GONE, "/authorize?request=req_1", "/share", "/calendar",
     "/v2/items", "//today", `/${first}`, first.replace(/\/([^/]*)$/, "//$1"), first + "/", first.toUpperCase(), first + "?v=1",
     first.replace(/\.([^.]*)$/, "%2E$1"), "/[x]", "/%5Bx%5D", "/a%2Fb", "/%E0%A4%A", "/caf%C3%A9", "/../x", "/a/../b", "/a/./b", "/a/", "/a.html",
     "/a/index.html", "/a/index", "/.well-known/x", "/robots.txt", "/favicon.ico"].map((p) => ["GET", p]),
@@ -83,6 +81,8 @@ const app = new WebApp(dir);
 const node = serve({ fetch: (request) => app.fetch(request), port: PORT_NODE, hostname: "127.0.0.1" });
 
 let different = 0;
+let meant = 0;
+let missing = 0;
 try {
   for (let i = 0; ; i++) {
     try {
@@ -93,25 +93,36 @@ try {
       await new Promise((r) => setTimeout(r, 250));
     }
   }
-  const check = (label, a, b) => {
-    const [x, y] = [shown(a), shown(b)];
-    if (x === y) return;
-    different++;
-    console.log(`DIFFERENT ${label}\n  workers ${x}\n  node    ${y}`);
+  const check = async (label, method, path, headers, workers, here) => {
+    // What the platform answers for a path that names no file, asked the same way: only needed under /assets/.
+    const page = underAssets(path) ? await ask(PORT_WORKERS, method, "/", headers) : undefined;
+    const { verdict, expected } = judge({ path, workers, here, page });
+    if (verdict === "same") return;
+    if (verdict === "meant-type") {
+      meant++;
+      console.log(`AS MEANT  ${label}: no Content-Type on workers, application/octet-stream on node`);
+    } else if (verdict === "meant-404") {
+      missing++;
+      console.log(`AS MEANT  ${label}: under /assets/ and no file; the page on workers, 404 with no body and no-store on node`);
+    } else {
+      different++;
+      console.log(`DIFFERENT ${label}${expected ? `\n  expected ${expected}` : ""}\n  workers ${shown(workers)}\n  node    ${shown(here)}`);
+    }
   };
   for (const [method, path, headers] of cases) {
-    check(`${method} ${path}${headers ? " " + JSON.stringify(headers) : ""}`, await ask(PORT_WORKERS, method, path, headers), await ask(PORT_NODE, method, path, headers));
+    const label = `${method} ${path}${headers ? " " + JSON.stringify(headers) : ""}`;
+    await check(label, method, path, headers, await ask(PORT_WORKERS, method, path, headers), await ask(PORT_NODE, method, path, headers));
   }
   // Conditional requests, each side with its own ETag.
   for (const path of [first, "/", "/today"]) {
     const tags = [(await ask(PORT_WORKERS, "GET", path)).headers.etag, (await ask(PORT_NODE, "GET", path)).headers.etag];
     for (const form of [(t) => t, (t) => `W/${t}`, (t) => `${t}, "x"`, (t) => t.replace(/"/g, ""), () => "*", () => '"0"']) {
       const [a, b] = [await ask(PORT_WORKERS, "GET", path, { "if-none-match": form(tags[0]) }), await ask(PORT_NODE, "GET", path, { "if-none-match": form(tags[1]) })];
-      check(`GET ${path} if-none-match: ${form('"<its etag>"')}`, a, b);
+      await check(`GET ${path} if-none-match: ${form('"<its etag>"')}`, "GET", path, { "if-none-match": form(tags[0]) }, a, b);
       cases.push([]);
     }
   }
-  console.log(`${files.length} files in ${dir}; ${cases.length} requests asked of both; ${different} answered differently`);
+  console.log(`${files.length} files in ${dir}; ${cases.length} requests asked of both; ${different} answered differently; ${meant} with a type only here, as meant; ${missing} under /assets/ with no file, 404 here, as meant`);
 } finally {
   wrangler.kill("SIGTERM");
   node.close();

@@ -9,7 +9,7 @@ import { DIGEST_HOUR, digestParts, type DigestRow } from "../services/digests";
 import { idempotent } from "../services/guard";
 import { displayTitle, liveItem, namesOf, signature } from "../services/items";
 import { createNote, findNotes, leaveQueueStatements, noteMarkdown, noteSummary, noteView, type NoteRow } from "../services/notes";
-import { recordDeepDive } from "../services/work";
+import { recordDeepDive, usageCounted } from "../services/work";
 import type { Env } from "../env";
 
 // ---------------------------------------------------------------- digests
@@ -167,6 +167,23 @@ export const listQueue: Handler = async (cx) => {
   return ok({ entries: rows.results.map((q) => queueView(q, cx.user!, names)) });
 };
 
+/** The queue row of one item with what the list joins to it, or nothing when the item is not in this user's queue. */
+function queueRow(cx: Cx, itemId: string): Promise<QueueJoined | null> {
+  return cx.env.DB.prepare(`${QUEUE_SQL} AND q.item_id = ?`).bind(cx.user!.id, itemId).first<QueueJoined>();
+}
+
+/**
+ * One item's entry: the row the list would give, made by the same code, so `deep_read` is what it is now
+ * (a claim that ran out reads as waiting). The list stops at the 200 newest; this reads an entry wherever it
+ * stands. It only reads. PUT is no way to read: it adds an item that is not in the queue (core#46).
+ */
+export const getQueueEntry: Handler = async (cx) => {
+  const row = await queueRow(cx, cx.path.item_id);
+  // Never added, taken out, another user's, or no such item: one answer for all four, so it tells nothing more.
+  if (!row) throw err("not_found", "这一条不在深挖队列里。", "This item is not in the deep-dive queue.");
+  return ok(queueView(row, cx.user!, namesOf(await listAssistants(cx.env, cx.user!.id, true))));
+};
+
 export const addToQueue: Handler = async (cx) => {
   const item = await liveItem(cx.env, cx.user!.id, cx.path.item_id);
   if (!item) throw err("not_found");
@@ -176,7 +193,7 @@ export const addToQueue: Handler = async (cx) => {
     // While it is in the queue the item is not archived (never past its hard limit of one year).
     cx.env.DB.prepare("UPDATE items SET queue_holds = 1 WHERE id = ? AND user_id = ?").bind(item.id, cx.user!.id),
   ]);
-  const row = await cx.env.DB.prepare(`${QUEUE_SQL} AND q.item_id = ?`).bind(cx.user!.id, item.id).first<QueueJoined>();
+  const row = await queueRow(cx, item.id);
   return ok(queueView(row!, cx.user!, namesOf(await listAssistants(cx.env, cx.user!.id, true))));
 };
 
@@ -220,11 +237,15 @@ export const listNotes: Handler = async (cx) => {
   const limit: number = cx.query.limit ?? 20;
   const offset = decodeCursor(cx.query.cursor);
   const q = (cx.query.q ?? "").trim();
+  // With `item_id`, only the notes that came out of that item (core#45). The match is made among this user's
+  // own notes and the item is never looked up, so another user's item and an id that names nothing both give
+  // an empty list. A note keeps its item id after the item is gone, so its notes are still found.
+  const itemId: string | undefined = cx.query.item_id;
   const rows = q
-    ? await findNotes(cx.env, cx.user!.id, q, limit + 1, offset)
+    ? await findNotes(cx.env, cx.user!.id, q, limit + 1, offset, itemId)
     : (
-        await cx.env.DB.prepare("SELECT * FROM notes WHERE user_id = ? ORDER BY created_at DESC, id LIMIT ? OFFSET ?")
-          .bind(cx.user!.id, limit + 1, offset)
+        await cx.env.DB.prepare(`SELECT * FROM notes WHERE user_id = ?${itemId === undefined ? "" : " AND item_id = ?"} ORDER BY created_at DESC, id LIMIT ? OFFSET ?`)
+          .bind(cx.user!.id, ...(itemId === undefined ? [] : [itemId]), limit + 1, offset)
           .all<NoteRow>()
       ).results;
   return ok({ notes: rows.slice(0, limit).map(noteSummary), next_cursor: rows.length > limit ? encodeCursor(offset + limit) : null });
@@ -276,12 +297,15 @@ export const getStatus: Handler = async (cx) => {
   const user = cx.user!;
   const t = now();
   const local = localParts(t, user.timezone);
-  const [working, saved, waiting, digest, analysed] = await cx.env.DB.batch<any>([
+  const [working, saved, waiting, digest, analysed, ever] = await cx.env.DB.batch<any>([
     cx.env.DB.prepare("SELECT DISTINCT assistant_id FROM claims WHERE user_id = ? AND status = 'active' AND expires_at > ?").bind(user.id, t),
     cx.env.DB.prepare("SELECT COALESCE(SUM(saved), 0) AS n FROM daily_counts WHERE user_id = ? AND day = ?").bind(user.id, local.day),
     cx.env.DB.prepare("SELECT COUNT(*) AS n, MIN(CASE WHEN pinned = 0 THEN expires_at END) AS oldest FROM items WHERE user_id = ? AND archived_at IS NULL AND analysed_at IS NULL").bind(user.id),
     cx.env.DB.prepare("SELECT 1 AS x FROM digests WHERE user_id = ? AND day = ? AND status = 'done'").bind(user.id, local.day),
     cx.env.DB.prepare("SELECT COUNT(*) AS n FROM items WHERE user_id = ? AND archived_at IS NULL AND analysed_at IS NOT NULL AND digest_day IS NULL").bind(user.id),
+    // Whether this user has ever saved anything. The day's count is written with each save and is never lowered (a deletion,
+    // an expiry, a new month leave it), so one day with a save is the proof; the items themselves may all be gone.
+    cx.env.DB.prepare("SELECT EXISTS (SELECT 1 FROM daily_counts WHERE user_id = ? AND saved > 0) AS x").bind(user.id),
   ]);
   const busy = new Set(working.results.map((r: any) => r.assistant_id));
   const assistants = (await listAssistants(cx.env, user.id)).filter((a) => a.built_in !== "dispatch");
@@ -301,6 +325,7 @@ export const getStatus: Handler = async (cx) => {
       last_seen_at: iso(a.last_seen_at),
     })),
     saved_today: saved.results[0]?.n ?? 0,
+    ever_saved: !!ever.results[0]?.x,
     waiting: waiting.results[0]?.n ?? 0,
     oldest_waiting_deleted_on: oldest ? localDay(oldest, user.timezone) : null,
     no_digest_reason: reason,
@@ -388,7 +413,7 @@ export const getUsage: Handler = async (cx) => {
     `SELECT u.assistant_id, a.name, SUM(u.calls) AS calls, SUM(u.input_tokens) AS input_tokens, SUM(u.output_tokens) AS output_tokens,
             SUM(u.items) AS items, MAX(u.self_reported) AS self_reported
      FROM usage_records u LEFT JOIN assistants a ON a.id = u.assistant_id AND a.user_id = u.user_id
-     WHERE u.user_id = ? AND u.created_at >= ? GROUP BY u.assistant_id ORDER BY a.connected_at`,
+     WHERE u.user_id = ? AND u.created_at >= ? AND ${usageCounted("u")} GROUP BY u.assistant_id ORDER BY a.connected_at`,
   )
     .bind(cx.user!.id, since)
     .all<any>();

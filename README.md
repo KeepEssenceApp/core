@@ -1,7 +1,7 @@
 # KeepEssence core
 
-KeepEssence 的核心（服务器）。部署在 Cloudflare 上，你可以用自己的账号部署一套。
-The KeepEssence server: self-hostable on your own Cloudflare account.
+KeepEssence 的核心（服务器）：Node、SQLite、本地文件，用 Docker Compose 部署在一台 Linux 机器上，前面接 Cloudflare 隧道。你可以自己部署一套，自托管说明正在重写。<!-- 等说明写好后换成链接 -->不再支持在 Cloudflare 的 Workers、D1、R2 上自托管。
+The KeepEssence server: Node, SQLite and local files, deployed with Docker Compose on one Linux machine behind a Cloudflare Tunnel. You can run your own; the self-hosting guide is being rewritten.<!-- link once it is ready --> Self-hosting on Cloudflare Workers, D1 and R2 is no longer supported.
 
 状态：1.x，内测中，部署在 keepessence.app。本地自动测试全过（见下面「测试」）；线上验过登录、存入、内置助手的初筛和解读、每日摘要、短码接入、助手经 MCP 接入。验收标准和逐条结果见 [spec 的验收标准](https://github.com/KeepEssenceApp/spec/blob/main/product/acceptance.md)。
 
@@ -9,13 +9,13 @@ The KeepEssence server: self-hostable on your own Cloudflare account.
 
 | 部分 | 用什么 | 职责 |
 |---|---|---|
-| HTTP API | Workers | 客户端的接口：存入、读、管理 |
-| MCP 端点 | Workers | 助手取活、交回；REST 与 MCP 工具一一对应 |
-| 授权 | Workers | 邮箱验证码登录、客户端的短码接入、助手的 OAuth；自己运行、只能粘贴固定请求头的助手另有接入凭据这条备选的路 |
-| 内置助手 | Workers + Cron | 分派助手做初筛；工作助手出四项解读和每日摘要。它们走和外部助手同一套接口 |
-| 定时任务 | Cron Triggers | 每分钟：补抓网页、初筛、解读、每日摘要、通知。每小时：过期归档、清理 |
-| 数据 | D1 | 条目、解读、每日摘要、笔记、设备、授权、认领、用量 |
-| 附件 | R2 | 图片与文件，地址由核心自己签发，带期限 |
+| HTTP API | Node（Hono） | 客户端的接口：存入、读、管理 |
+| MCP 端点 | Node | 助手取活、交回；REST 与 MCP 工具一一对应 |
+| 授权 | Node | 邮箱验证码登录、客户端的短码接入、助手的 OAuth；自己运行、只能粘贴固定请求头的助手另有接入凭据这条备选的路 |
+| 内置助手 | Node + 进程里的定时器 | 分派助手做初筛；工作助手出四项解读和每日摘要。它们走和外部助手同一套接口 |
+| 定时任务 | 进程里的定时器（`CRON=0` 关掉） | 每分钟：补抓网页、初筛、解读、每日摘要、通知。每小时：过期归档、清理 |
+| 数据 | SQLite（数据目录里的 `core.sqlite`） | 条目、解读、每日摘要、笔记、设备、授权、认领、用量 |
+| 附件 | 本地文件目录（数据目录下的 `files/`） | 图片与文件，地址由核心自己签发，带期限 |
 
 ## 先读
 
@@ -38,7 +38,7 @@ The KeepEssence server: self-hostable on your own Cloudflare account.
 | `src/mcp.ts` | MCP 端点 |
 | `src/cron.ts` | 定时任务 |
 | `src/clock.ts` | 唯一的时间来源，测试靠拨它来验过期、21:00、合并通知 |
-| `migrations/` | D1 的表 |
+| `migrations/` | 数据库的表。启动时按文件名补跑还没跑过的，记在 `d1_migrations` 表里 |
 | `test/` | 自动测试，名字以验收条目开头，例如 `K9 claims: two assistants cannot hold the same item` |
 | `docs/admin-api.md` | 管理接口的定义（不在契约里） |
 | `docs/pitfalls.md` | 踩过的坑 |
@@ -56,6 +56,8 @@ npm run dev                       # 建本地的表，然后在 http://localhost
 ```
 
 端口是 **8801**。
+
+本地开发这一节用的还是 `wrangler dev`：Workers 的本地运行时，加本地的 D1 和 R2，`npm test` 也在这个运行时里跑。`wrangler.toml` 只为本地开发和测试留着；`package.json` 里的 `deploy` 脚本是 V1 时的，还没删，不再用来部署。线上跑的是 Node 那一份，本机怎么起见下面“在 Node 上运行”。
 
 没有配发信服务时，登录验证码用管理接口取。管理接口不在契约里，用 `ADMIN_SECRET` 保护；没配 `ADMIN_SECRET` 时这些地址一律 404。全部管理接口见 [docs/admin-api.md](docs/admin-api.md)。
 
@@ -100,9 +102,9 @@ curl -X POST $B/v1/items -H "Authorization: Bearer <上一步的 credential>" \
 
 - **不看内容。** 这些接口只返回数量、时间、设备和助手的名称，不返回任何条目、解读、每日摘要、笔记的标题或正文。有一条测试专门往内容里放标记，再查所有管理接口的返回里有没有它。
 - **停用**之后，这个账户的设备和助手的凭据一律 401，不能登录也取不到验证码，内置助手和定时任务跳过它，它的助手认领着的活当场放回。数据原样留着，恢复之后不用重新登录。
-- **删除**不能恢复：数据库里每张带 `user_id` 的表（从表结构里现查，不靠手写的清单）、R2 里 `u/{user_id}/` 下的文件、邀请，一并删掉。
+- **删除**不能恢复：数据库里每张带 `user_id` 的表（从表结构里现查，不靠手写的清单）、文件目录里 `u/{user_id}/` 下的文件、邀请，一并删掉。
 - 每个动作都记在 `admin_audit` 表里，记录里不放验证码和凭据。
-- 概览里的版本号缺省是 `package.json` 里的版本；想让它显示实际发布的版本，在 `wrangler.toml` 的 `[vars]` 里加 `CORE_VERSION`。
+- 概览里的版本号缺省是 `package.json` 里的版本。用 Docker Compose 部署时，`deploy/docker-compose.yml` 把 `CORE_VERSION` 设成部署的那个提交（`deploy/.env` 里的 `KE_TAG`），概览里显示的就是它。
 
 本地不会自动跑定时任务。要手动触发一次：
 
@@ -113,9 +115,9 @@ curl "http://localhost:8801/cdn-cgi/handler/scheduled?cron=0+*+*+*+*"     # 每�
 
 没配 `LLM_API_KEY` 时内置助手什么都不做，这不算出错：条目照样能存入，等 10 分钟后核心自己补上初筛的缺省值，解读要等有助手来做。
 
-## 在 Node 上运行（V2）
+## 在 Node 上运行
 
-同一套代码不经 Workers，直接在 Node 上跑：数据库是本地的 SQLite 文件，文件放本地目录，定时任务由进程里的定时器触发。
+线上跑的就是这一种：同一套代码不经 Workers，直接在 Node 上跑，数据库是本地的 SQLite 文件，文件放本地目录，定时任务由进程里的定时器触发。
 
 ```sh
 npm run build:node                          # 打包成 dist/server.mjs
@@ -124,7 +126,7 @@ ALLOW_HTTP=1 SIGNING_KEY=... ADMIN_SECRET=... npm run start:node   # http://127.
 
 - **Node 版本固定在 26 的长期支持线。** 部署用的镜像固定在 26.14.0（`deploy/Dockerfile`）；开发机是 26.7.0，CI 用 26 的最新版，代码要在这几个版本上都过。数据库驱动是 Node 自带的 `node:sqlite`，它绑定数字的方式和 D1 一样，换别的大版本前要先重跑 `test-node/` 里对照 D1 的那些测试。
 - 数据库只经过 `src/node/d1.ts` 访问，HTMLRewriter 只在 `src/node/globals.ts` 里引用 `html-rewriter-wasm`；别处不直接引用这两个包。
-- 配置从环境变量读，名字和 `wrangler.toml` 里的 `[vars]`、密钥相同；另外有 `PORT`、`HOST`、`DATA_DIR`、`DB_PATH`、`FILES_DIR`、`MIGRATIONS_DIR`、`WEB_DIR`、`CRON`、`TRUSTED_PROXY`，说明在 `src/node/server.ts` 开头。
+- 配置从环境变量读，名字和 `wrangler.toml` 里的 `[vars]`、密钥相同；另外有 `PORT`、`HOST`、`DATA_DIR`、`DB_PATH`、`FILES_DIR`、`MIGRATIONS_DIR`、`WEB_DIR`、`CRON`、`TRUSTED_PROXY`、`STOP_REQUESTS_MS`，说明在 `src/node/server.ts` 开头。
 - **只监听本机。** `HOST` 缺省是 `127.0.0.1`，要对外监听必须显式设置。
 - **调用方的地址。** 缺省用连接的对端地址，客户端发来的转发头一律丢掉。设了 `TRUSTED_PROXY=1`（前面只有 Cloudflare 的隧道）才信 `cf-connecting-ip` 这一个头，头缺失时退回对端地址；`x-forwarded-for`、`x-real-ip` 任何时候都不信。此时外层是不是 HTTPS 看 `x-forwarded-proto`。
 - `EMAIL`（Cloudflare 的发信）在 Node 上没有：登录验证码只经 Resend（`RESEND_API_KEY` 加 `EMAIL_FROM`）发出。
@@ -132,7 +134,7 @@ ALLOW_HTTP=1 SIGNING_KEY=... ADMIN_SECRET=... npm run start:node   # http://127.
 
 ### 同一个域名下的网页和接口
 
-线上 `keepessence.app` 整个域名归核心。核心自己答的路径之外，其余请求在 Workers 上经 `WEB` 绑定转给 `keepessence-web`：一个没有代码、只有静态文件的 Worker（web 仓库的 `wrangler.toml`：`[assets] directory = "./dist"`、`not_found_handling = "single-page-application"`，其余都是平台的缺省值，没有 `_headers` 和 `_redirects`）。在 Node 上设 `WEB_DIR=<web 仓库构建出的 dist 目录>`，这些请求改由 `src/node/web.ts` 从这个目录回答，规则照平台的静态文件服务（workers-sdk 的 `asset-worker`）逐条实现；`src/index.ts` 一行没改，它看到的仍是一个 `WEB`。
+`keepessence.app` 整个域名归核心。核心自己答的路径之外，其余请求由核心从网页目录直接回答：设 `WEB_DIR=<web 仓库构建出的 dist 目录>`，由 `src/node/web.ts` 从这个目录回答。规则逐条照 V1 时的做法实现：V1 在 Workers 上经 `WEB` 绑定把这些请求转给 `keepessence-web`，一个没有代码、只有静态文件的 Worker（web 仓库的 `wrangler.toml`：`[assets] directory = "./dist"`、`not_found_handling = "single-page-application"`，其余都是平台的缺省值，没有 `_headers` 和 `_redirects`），也就是平台的静态文件服务（workers-sdk 的 `asset-worker`）。`src/index.ts` 一行没改，它看到的仍是一个 `WEB`。
 
 **哪些路径归谁**（判断在 `src/index.ts`，两边共用；顺序就是表里的顺序）
 
@@ -154,7 +156,8 @@ ALLOW_HTTP=1 SIGNING_KEY=... ADMIN_SECRET=... npm run start:node   # http://127.
 | 情形 | 回答 |
 | --- | --- |
 | 路径正好是一个文件（`/sw.js`、`/assets/index-xxx.js`） | 200，文件内容 |
-| 路径不对应任何文件（`/today`、`/a/b/c`、已经不存在的 `/assets/旧文件.js`、`/icons/`） | 200，内容是 `/index.html`（单页应用回退，不是 404） |
+| 路径不对应任何文件（`/today`、`/a/b/c`、`/icons/`） | 200，内容是 `/index.html`（单页应用回退，不是 404） |
+| `/assets/` 下的路径不对应任何文件（已经不存在的 `/assets/旧文件.js`） | 404，没有内容，`Cache-Control: no-store`（见下面“不一样的地方”） |
 | `/index.html`、`/index` | 307 到 `/`，查询串保留 |
 | 有 `foo.html`：`/foo` | 200；`/foo.html`、`/foo/`、`/foo/index`、`/foo/index.html` 回 307 到 `/foo` |
 | 有 `foo/index.html`：`/foo/` | 200；`/foo`、`/foo.html`、`/foo/index`、`/foo/index.html` 回 307 到 `/foo/` |
@@ -165,21 +168,24 @@ ALLOW_HTTP=1 SIGNING_KEY=... ADMIN_SECRET=... npm run start:node   # http://127.
 
 | 头 | 值 |
 | --- | --- |
-| `Cache-Control` | 所有文件（含带哈希名的 `/assets/…`）都是 `public, max-age=0, must-revalidate`；请求带 `Authorization` 或 `Range` 时不发这个头 |
+| `Cache-Control` | 所有文件（含带哈希名的 `/assets/…`）都是 `public, max-age=0, must-revalidate`；请求带 `Authorization` 或 `Range` 时不发这个头。`/assets/` 下的 404 是 `no-store` |
 | `ETag` | `"32 位十六进制"` |
-| `Content-Type` | 按文件名查表（和 wrangler 上传时用的是同一个库 `mime`），`text/` 开头的补上 `; charset=utf-8`。现在这份构建里：`.html` 是 `text/html; charset=utf-8`，`.js` 是 `text/javascript; charset=utf-8`，`.css` 是 `text/css; charset=utf-8`，`.webmanifest` 是 `application/manifest+json`，`.svg` 是 `image/svg+xml`，`.png` 是 `image/png`，`.ico` 是 `image/vnd.microsoft.icon` |
+| `Content-Type` | 按文件名查表（和 wrangler 上传时用的是同一个库 `mime`），`text/` 开头的补上 `; charset=utf-8`。现在这份构建里：`.html` 是 `text/html; charset=utf-8`，`.js` 是 `text/javascript; charset=utf-8`，`.css` 是 `text/css; charset=utf-8`，`.webmanifest` 是 `application/manifest+json`，`.svg` 是 `image/svg+xml`，`.png` 是 `image/png`，`.ico` 是 `image/vnd.microsoft.icon`。表里查不到的文件名（`.shortcut`、`.mobileconfig`、`.plist`、没有扩展名的 `LICENSE`）是 `application/octet-stream`：这一条和平台不同，见下面 |
 
 和 Workers 上不一样的地方，都是有意的：
 
+- **`/assets/` 下不存在的文件回 404，不回 `index.html`。** 那里的文件名都带着内容的哈希，这样的路径只可能是另一个版本的文件，不会是一个页面；回 200 加 `text/html` 的话，核对上线时一个不存在的文件看起来像是“取到了”。平台上（和 V1 上）这种请求回的是 `index.html`。网页首页里处理取不到文件的那段脚本（web 仓库 `index.html`，QA #77）对两种应答的反应相同：重新载入一次。404 带 `no-store`，免得前面的缓存记住一个下一个版本里会有的文件名“不存在”。只限 `/assets/` 之下；`/assets` 本身和别处的路径照旧回页面。
 - **ETag 的值不同，形状相同。** 平台用它自己的哈希（内容加扩展名的 BLAKE3），这里用内容加扩展名的 SHA-256 的前 32 位。切换后浏览器对每个文件重新验证一次。
 - **没有 `CF-Cache-Status`。** 那是平台缓存加的。
 - **不压缩。** 平台的静态文件服务本身也不压缩，压缩是 Cloudflare 边缘做的，V2 前面同样有它。
 - **目录在启动时读一次，放在内存里。** 和 Worker 的一次部署一样，对外的是同一版网页的全部文件；之后改动磁盘上的文件不生效，要有一个新进程（`deploy/web.sh use`，见下）。启动时打一行日志：文件数、字节数、目录；目录顶层有 `version.json`（web 仓库发版时写进去的）时还有它写的版本，`web app: 18 files, … bytes, version 1.12.15, read from /web`，同一个值也在 `/admin/overview` 的 `config.web_version` 里。没有这个文件时这一行和以前一样，`web_version` 这一项不出现。
 - **目录里有 `_headers`、`_redirects`、`.assetsignore`、`_worker.js` 时拒绝启动。** 这些是平台静态文件服务的配置，这里没有实现；web 仓库哪天加了，要先在这里补上，不能悄悄地不生效。没有 `index.html` 也拒绝启动。
 - **不跟符号链接。** wrangler 上传时会跟；这里不跟，目录之外的文件任何时候都送不出去。构建产物里没有符号链接。
-- **表里查不到类型的文件名**（`LICENSE`、未知扩展名）：经 Node 的 HTTP 适配层发出去是 `text/plain; charset=UTF-8`；本机跑的平台服务不发 `Content-Type`，线上发什么没有查（不向线上发请求）。构建产物里没有这样的文件。
+- **表里查不到类型的文件名，这里发 `application/octet-stream`，平台什么类型都不发。** `mime` 这个库（4.1.2）不认识的名字，比如 `x.shortcut`（iPhone 的快捷指令）、`a.mobileconfig`、`a.plist`、没有扩展名的 `LICENSE`，`mime.getType()` 回的是 `null`。平台这一侧：wrangler 上传这样的文件时把类型写成 `application/null`，上传接口把它当作“不发 `Content-Type`”（Cloudflare 文档 [Static Assets › Direct upload](https://developers.cloudflare.com/workers/static-assets/direct-upload/)：“If you wish to avoid sending a `Content-Type` header in your deployment, `application/null` may be sent at upload time”；[Headers](https://developers.cloudflare.com/workers/static-assets/headers/)：“A `Content-Type` header is attached to the response if one is provided during the asset upload process”；workers-sdk 的 `deploy-helpers/src/deploy/helpers/assets.ts` 和 `asset-worker/src/utils/headers.ts`），所以线上回的是没有 `Content-Type` 的 200，浏览器看内容自己猜。本机用 `wrangler dev` 量到的也是没有这个头。线上没有发请求去量，这一句是按文档和源码说的。这里做不到“不发”：Node 的 HTTP 适配层（`@hono/node-server`）会给没有类型的内容补上 `text/plain; charset=UTF-8`，浏览器就把一个该下载的文件当成一页文字显示出来。所以明确发 `application/octet-stream`，浏览器按下载处理。这个库认识的扩展名比想的多（`a.xyz` 是 `chemical/x-xyz`），拿不准时用 `contentTypeOf()` 查。
 
-**怎么核对的。** `node scripts/web-compare.mjs <dist 目录>` 在本机用 `wrangler dev` 起一个和 web 仓库同样配置的 Worker，再起 Node 这一侧，对同一个目录把每个文件和一组覆盖上面规则的请求各问一遍，逐个比较状态码、`Location`、`Content-Type`、`Cache-Control`、ETag 的形状和内容。不联网。用 web 仓库 `b7b87bf` 的构建产物（17 个文件）问了 98 个请求，没有不同。`test-node/web.test.ts` 把同样的规则写成了测试。
+**怎么核对的。** `node scripts/web-compare.mjs <dist 目录>` 在本机用 `wrangler dev` 起一个和 web 仓库同样配置的 Worker，再起 Node 这一侧，对同一个目录把每个文件和一组覆盖上面规则的请求各问一遍，逐个比较状态码、`Location`、`Content-Type`、`Cache-Control`、ETag 的形状和内容。不联网。有意的不同里脚本会碰到两条，各自单独数、单独打印（`AS MEANT`），不算进“不同”里；有别的不同时退出码是 1，没有是 0。一条是类型（上面最后一条）。另一条是 `/assets/` 下的 404：哪些请求算这一条，脚本里没有名单，是按请求和平台的回答认的，路径（解码后）在 `/assets/` 之下，而且平台回的正是它对“不对应任何文件”的回答（和同样方法、同样请求头问 `/` 得到的一样）。这样的请求，这里必须正好是 404、没有内容、`Cache-Control: no-store`、没有别的头，才算有意的不同；回了别的（包括和平台一样回页面）都报 `DIFFERENT`，并写出本来该是什么。`/assets/` 下确实有的文件、`/assets/` 之外的路径，照旧整个比较。脚本自己拼出来的请求里有两个属于这一条：`/assets/gone-123.js`，和“目录里第一个文件的名字后面加 `/`”（第一个文件在 `assets/` 里时）。
+
+用 web 仓库 v1.16.0（`7aa785b`）的构建产物（21 个文件）问了 106 个请求：0 个不同，4 个是类型那一条，2 个是 `/assets/` 那一条。另拿一个 5 个文件的目录（`index.html`、`assets/a-1.css`、`ios/save.shortcut`、`ios/p.mobileconfig`、`LICENSE`）问了 74 个请求：0 个不同，17 个是类型那一条，1 个是 `/assets/` 那一条。`test-node/web.test.ts` 把这一节的规则写成了测试；`test-node/web-compare.test.ts` 试的是脚本的判断本身（`scripts/web-compare-lib.mjs`）：在 `/assets/` 下状态码、内容、缓存头任何一样不对都报不同。
 
 **网页怎么来、怎么更新。** `WEB_DIR` 里放的是 web 仓库（`KeepEssenceApp/web`）某一个版本构建出的 `dist` 目录：`index.html`、`assets/`、`sw.js`、`manifest.webmanifest`、`icons/`、`brand/`、`favicon.ico`，从带附件的版本起还有 `version.json`。构建不需要任何密钥，产物和接口地址无关（网页和接口同域，用相对路径）。
 
@@ -191,9 +197,11 @@ ALLOW_HTTP=1 SIGNING_KEY=... ADMIN_SECRET=... npm run start:node   # http://127.
 
 **不往正在用的目录里换文件**，也不整个目录换掉重启：换进去的文件会在那个容器下一次重启时生效，不管是谁触发的。Release 没有附件的旧版本怎么备，见 deploy/README.md 的“Release 没有附件的旧版本怎么办”。
 
-已经打开的页面不受切换影响，继续跑旧的 JS 直到刷新；它们再请求已经不存在的旧文件名时拿到的是 `index.html`（单页回退），网页自己会重新载入一次（web 仓库 `index.html` 里处理 QA #77 的那段脚本）。
+已经打开的页面不受切换影响，继续跑旧的 JS 直到刷新；它们再请求已经不存在的旧文件名时拿到的是 404，网页自己会重新载入一次（web 仓库 `index.html` 里处理 QA #77 的那段脚本）。
 
 ### 从 V1 迁数据库
+
+迁移已经做完，V1 的 Workers 和 D1 都删了。这一节和下一节记的是 2026-12 当时怎么导的、依据是什么；工具和它的测试还在仓库里。
 
 `node dist/import-d1.mjs <导出> <要写出的 core.sqlite>`（`npm run build:node` 之后就有；`--migrations` 缺省是 `./migrations`；只需要 Node 和仓库，不需要 wrangler）。输出是 V2 用的 SQLite 文件。做法和依据写在 `src/node/import-d1.ts` 开头，要点：
 
@@ -218,12 +226,12 @@ ALLOW_HTTP=1 SIGNING_KEY=... ADMIN_SECRET=... npm run start:node   # http://127.
   done
   ```
 
-  `--print-names` 打出的是 32 张普通表加 `d1_migrations`，一行一个。格式是 wrangler 4.167 对本地库实际打出来的：`[{"results":[{列名: 值, …}, …],"success":true,"meta":{…}}]`；查询失败时 wrangler 写的是 `{"error":{…}}`，这样的文件工具拒收并点名。做法：先用迁移文件建好空库，再按表把行灌进去。
+  `--print-names` 一行打一个表名，`d1_migrations` 在里面。名单是照仓库里现有的迁移文件算的，所以现在打出来的比当时多：`jobs` 是迁移之后才加的表，V1 的 D1 里没有，不在导出之列（照上面的循环对 V1 的库查它会失败）。格式是 wrangler 4.167 对本地库实际打出来的：`[{"results":[{列名: 值, …}, …],"success":true,"meta":{…}}]`；查询失败时 wrangler 写的是 `{"error":{…}}`，这样的文件工具拒收并点名。做法：先用迁移文件建好空库，再按表把行灌进去。
   - 每个文件的列必须正好是那张表的列，每张表都要有文件（`d1_migrations.json` 没有就不知道线上跑到哪一步，直接停）；多列、少列、缺文件都算“和迁移不一致”，停下，`--allow-schema-difference` 才继续。
   - JSON 里整数和小数是同一种数：整数按 `INTEGER` 存回去，其余照原样；`BLOB` 是字节数组（现在的表里没有 `BLOB` 列）。超过 2^53 的整数 JSON 带不准，遇到就停（现在最大的是毫秒时间戳）。
   - `sqlite_sequence.json` 可有可无：有就把 `AUTOINCREMENT` 的计数对齐到线上的值，没有就是已导入行的最大值。
   - `notes_fts` 不从输入读，从 `notes` 重建（见下表）。目录里如果也放了 `notes_fts.json`（D1 不能导出它，但 `SELECT * FROM notes_fts` 本机是能查的），工具不导入它，只拿它和重建的结果比一下，报告里写一句行数是否一致。
-  - **33 次查询不是同一个时间点。** 导出期间 V1 还在写的话，各表之间可能对不上。要在 V1 停写之后导。
+  - **这些查询一张表一次，不是同一个时间点。** 导出期间 V1 还在写的话，各表之间可能对不上。要在 V1 停写之后导。
 - **`d1_migrations` 这张表一定要带上。** 它记着线上跑过哪些迁移。没有它，本工具直接停（不知道数据属于哪一版结构）；把一个没有这张表的库文件直接交给 V2，V2 会把迁移从头跑一遍，在第一个文件上就失败、起不来（`table users already exists`）。整库导出自带它；逐表导出时别把它漏了（`--print-tables`、`--print-names` 的名单里都有它）。
 - **写出的库文件权限是 0600**，不看 umask（导入过程中的临时文件也是）。它和导出文件装的是同样的东西。
 - **表结构不取导出文件的，取迁移文件的。** `--table` 的导出里一条索引都没有（V1 有 26 条），虚拟表也没有，JSON 里更是只有行。工具先从导出的 `d1_migrations` 读出线上跑过哪些迁移，用这些迁移文件建好表、索引和 `notes_fts`，再只执行导出文件里的 `INSERT`（或灌 JSON 的行）；导出文件里的每条 `CREATE TABLE` 都拿来和迁移建出的表比对，不一样就停下（说明线上的表被手工改过），`--allow-schema-difference` 才继续。结构里该有的表在导出里缺了（`--table` 漏列）也算不一致。
@@ -241,7 +249,7 @@ ALLOW_HTTP=1 SIGNING_KEY=... ADMIN_SECRET=... npm run start:node   # http://127.
   | `d1_migrations` | **保留** | 不是 D1 的内部表，是 wrangler 记迁移进度的表；V2 的迁移（`src/node/migrate.ts`）用同一张表、同样的列，所以能接着往下跑 |
   | 其他任何语句（`UPDATE`、`DELETE`、`DROP`、`ALTER` …） | 停下并报行号（只报行号和语句的第一个关键字） | 导出文件里不该有 |
 
-- **迁移进度按“哪些文件没跑过”算，不按最大编号。** 线上是 0001–0009，可能加 0013；0010–0012 在还没合并的分支上，编号更小、以后才来。导入完，`d1_migrations` 里没有名字的迁移文件照服务启动时的同一段代码（`src/node/migrate.ts`，逐个文件名比对）补上：导出停在 0009 就补 0013；已经有 0013 就一个都不补（报告里是 `migrations applied now (0): none`）；以后仓库里多了 0010–0012，补的就正好是这三个，0013 不重跑。两种状态、两种输入都在本机走过（`test-node/migrate.test.ts`、`test-node/import-d1.test.ts`）。
+- **迁移进度按“哪些文件没跑过”算，不按最大编号。** 下面的编号是迁移当时的情况：线上是 0001–0009，可能加 0013；0010–0012 那时在还没合并的分支上，编号更小、以后才来。导入完，`d1_migrations` 里没有名字的迁移文件照服务启动时的同一段代码（`src/node/migrate.ts`，逐个文件名比对）补上：导出停在 0009 就补 0013；已经有 0013 就一个都不补（报告里是 `migrations applied now (0): none`）；以后仓库里多了 0010–0012，补的就正好是这三个，0013 不重跑。两种状态、两种输入都在本机走过（`test-node/migrate.test.ts`、`test-node/import-d1.test.ts`）。
 - **检查**：每张表“执行了多少条 INSERT”和“表里有多少行”必须相等；`PRAGMA integrity_check` 必须是 `ok`；`PRAGMA foreign_key_check` 不能有结果（现在的表结构里一条外键都没有声明，这项眼下查不出东西，留着是为了以后）；最后打印每张表的行数。
 - **可以重复运行**：目标文件已经在（或者旁边有它的 `-wal`、`-shm`）就拒绝，什么都不动，退出码 2；加 `--overwrite` 才替换。全程写在 `<目标>.importing` 里，全部检查通过才改名成目标文件，中途失败不留下任何文件，退出码 1。**导入时服务不能开着用这个文件。**
 - 没有主键是整数的表，行在 SQLite 里的 `rowid` 两种导出都不带，导入后按原来的顺序重新编号。代码里用到 `rowid` 的地方（反馈的转发顺序和后台反馈列表的翻页序号、邀请列表的并列排序）只依赖先后，先后不变；反馈的翻页序号本身在中间删过行时会变小。
@@ -302,9 +310,9 @@ DATA_DIR=/path/to/new-data ... node dist/server.mjs        # 其余环境变量�
 - 签名密钥（`SIGNING_KEY`）等配置不在备份里。恢复后沿用原来的密钥，原有的登录继续有效；换了密钥就要重新登录。
 - 备份目录本身不会被恢复改动，可以反复用。
 
-### 部署
+### 用 Docker Compose 部署
 
-用 Docker Compose：一个镜像，在服务器上从这个仓库的某个提交构建，不在宿主机上装 Node。`Dockerfile`、`docker-compose.yml`、设置文件的样例（密钥没有值），以及第一次部署、从空库起步、带着 V1 的数据启动、测试地址、升级、回退、备份、恢复、迁移、打开隧道的步骤都在 [`deploy/`](deploy/README.md)。
+用 Docker Compose：一个镜像，在服务器上从这个仓库的某个提交构建，不在宿主机上装 Node。`Dockerfile`、`docker-compose.yml`、设置文件的样例（密钥没有值），以及第一次部署、从空库起步、带着 V1 的数据启动、测试地址、升级、回退、备份、恢复、迁移、打开隧道的步骤都在 [`deploy/`](deploy/README.md)。这份步骤是给官方服务写的。
 
 ## 测试
 
@@ -318,48 +326,25 @@ npm run typecheck   # 类型检查
 
 测试不联网，也不会调用真的模型：模型、网页、推送服务、发信服务都换成了测试里的假的。测试不读 `.dev.vars`。
 
-`npm run test:node` 跑 `test/` 里的 694 条：693 条通过，1 条不适用并跳过（`K9 claims: status reads only live claims for the requested user`）。它断言 `meta.rows_read`，这是 D1 才报的读取行数，SQLite 的驱动不提供，适配层也不凑一个数。它守的性质（查状态的那条语句只读该用户仍然有效的认领，不随全表变大）在 Node 上由 `test-node/d1-adapter.test.ts` 里的等价测试用查询计划来验。跳过的名单和原因写在 `vitest.node.config.ts`。
+`npm run test:node` 跑的是 `test/` 里的同一批测试（条数以实跑打出的为准，这里不写死），其中 1 条在 Node 上不适用、跳过，其余都要通过：`K9 claims: status reads only live claims for the requested user`。它断言 `meta.rows_read`，这是 D1 才报的读取行数，SQLite 的驱动不提供，适配层也不凑一个数。它守的性质（查状态的那条语句只读该用户仍然有效的认领，不随全表变大）在 Node 上由 `test-node/d1-adapter.test.ts` 里的等价测试用查询计划来验。跳过的名单和原因写在 `vitest.node.config.ts`。
+
+`test-node/` 里测 Valkey 客户端（`src/node/valkey.ts`）的用例连的是真的 Valkey，不用假的。`npm run test:node` 开头找它：设了 `KE_VALKEY_URL` 就用那一个（连不上整次测试算失败）；没设而本机有 Docker，就起一个临时容器（`valkey/valkey:9.2.1`，不落盘，只听 `127.0.0.1` 上系统给的一个端口，不碰 6379），跑完删掉；两样都没有，这些用例跳过，结尾打印跳过了多少条。每个测试进程用自己的逻辑库和自己的名字前缀（进程号加一段随机数：容器里的进程号几乎都一样，几个容器可以同时对着一个 Valkey 跑），每条用例前清掉自己前缀下的键，不清别人的，并把客户端的闸（一次失败之后先不试的那段时间）复位。起临时容器之前，先删掉上一次被杀掉的测试留下的 `ke-test-valkey-*` 容器（只删名字和标签都对得上、起它的进程已经不在或已超过一小时的）。设了 `KE_VALKEY_REQUIRED=1`（CI 是这样）而没有 Valkey 可用，整次测试在跑任何用例之前失败，不跳过；要自己停、起 Valkey 的两条用例还要 Docker，这时没有 Docker 也算失败。
 
 ## 部署
 
-需要一个 Cloudflare 账号（Workers、D1、R2）。模型的密钥可选；没有它就没有内置助手的解读和每日摘要。
+用 Docker Compose 部署在一台 Linux 机器上，前面接 Cloudflare 隧道；宿主机上只需要 Docker（带 compose 插件），不用装 Node。给自己部署的人的说明正在重写。<!-- 等说明写好后换成链接 -->
 
-1. 登录：`npx wrangler login`。
-2. 建数据库和存储桶：
+不再支持在 Cloudflare 的 Workers、D1、R2 上自托管。
 
-   ```sh
-   npx wrangler d1 create keepessence-core
-   npx wrangler r2 bucket create keepessence-core-files
-   ```
-
-3. 改 `wrangler.toml`：
-   - 把 `database_id` 换成上一步打印出来的 id；存储桶换了名字的话把 `bucket_name` 也改掉。两处都标了 `PLACEHOLDER`。
-   - `APP_ORIGIN` 改成网页应用的地址，例如 `https://你的域名`。
-   - 用自己的域名：去掉 `routes` 那一行的注释，填上域名（域名要已经在这个 Cloudflare 账号里）。
-   - 网页应用是另一个 Worker 时：去掉 `[[services]]` 那一段的注释，填它的名字。不是接口的请求会转给它；不配就回 404。
-   - 模型不是直连官方接口时，把 `LLM_BASE_URL` 改成你的网关地址（要兼容 Anthropic Messages API）。
-   - 内置助手的模型和思考强度按工作分开配（`[vars]`）：初筛用 `LLM_MODEL_TRIAGE` / `LLM_EFFORT_TRIAGE`（缺省 `claude-haiku-5-5` / `low`），解读和每日摘要用 `LLM_MODEL_WORKER` / `LLM_EFFORT_WORKER`（缺省 `claude-sonnet-5-5` / `medium`）。网关上没有这些模型就改成它有的；只想用一个模型，就只写旧的 `LLM_MODEL`，没有单独配的工作都用它。强度只认 `low`、`medium`、`high`，别的值当没配。网关不认强度这个字段（回 400）时，核心去掉它重发一次，不会再多发。换模型名之前，先用编造的内容对网关试一次，见 `docs/pitfalls.md`。
-4. 设密钥。密钥只放在 Cloudflare 上，不写进任何文件：
-
-   ```sh
-   npx wrangler secret put ADMIN_SECRET        # 管理接口的口令，自己编一个长的
-   npx wrangler secret put SIGNING_KEY         # 给上传、下载地址签名用，自己编一个长的随机串
-   npx wrangler secret put LLM_API_KEY         # 模型的密钥（可选）
-   npm run gen:vapid                           # 生成一对通知用的密钥，把打印的两个值分别存进去：
-   npx wrangler secret put VAPID_PUBLIC_KEY
-   npx wrangler secret put VAPID_PRIVATE_KEY
-   npx wrangler secret put RESEND_API_KEY      # 可选：配了它和 EMAIL_FROM，验证码就发邮件
-   npx wrangler secret put EMAIL_FROM          # 可选：例如 "Sign in <login@你的域名>"
-   ```
-
-5. 建表并部署：`npm run deploy`。它先跑迁移，再发布。
-6. 邀请自己：照「本地开发」里那几条 `curl`，把地址换成线上的，`ADMIN_SECRET` 换成第 4 步设的。
+模型的密钥可选；没有它就没有内置助手的解读和每日摘要。
 
 ### 可以调的数
 
-都在 `wrangler.toml` 的 `[vars]` 里，改完重新部署。
+都是环境变量。用 Docker Compose 部署时写在 `deploy/app.env` 里，改完跑一次 `deploy/upgrade.sh`（不带参数）让应用重读；`restart` 不会重读 env 文件。
 
-| 名字 | 缺省 | 是什么 |
+其中五项（`TRIAGE_BATCH`、`ANALYSIS_BATCH`、`ANALYSIS_BUDGET_MS`、`ANALYSIS_PER_USER_PER_DAY`、`DIGEST_PER_USER_PER_DAY`）还能在服务运行时经管理接口改（[docs/admin-api.md](docs/admin-api.md) 的 “The built-in assistants' numbers”）。**运行时存过的值赢过 `app.env` 里的那一行**：存过之后再改 `app.env` 不生效，要经管理接口改，或者先把运行时的那一项清掉（`PUT /admin/assistants/settings` 里给它 `null`）。
+
+| 名字 | 样例 `app.env` 里的值 | 是什么 |
 |---|---|---|
 | `TRIAGE_BATCH`、`TRIAGE_USERS_PER_RUN` | 5、2 | 分派助手每分钟每个用户初筛几条、一次照顾几个用户 |
 | `ANALYSIS_BATCH`、`ANALYSIS_USERS_PER_RUN` | 3、1 | 工作助手每分钟每个用户解读几条、一次照顾几个用户 |
@@ -371,9 +356,11 @@ npm run typecheck   # 类型检查
 | `DELETE_COPIES_ON_USER_DELETE` | true | 用户删除条目时是否连数据一起删。`false` 则只是藏起来，之后按下一项清理 |
 | `ARCHIVE_RETENTION_DAYS` | 空 | 空：到期的条目一直留着（用户看不见）。N：到期满 N 天后清掉 |
 
+代码里的缺省和它不全一样，不写就用代码的缺省，所以这一段要整段留在 `app.env` 里。
+
 寿命、认领期限、大小上限这些数字在契约的 `x-limits` 里，不在这里改。
 
-Workers 免费档每次调用只有很少的 CPU 时间和 50 次数据库查询。上表的缺省值是按这个限制估的，没有在线上的免费档实测过；用户多了以后升到付费档，再把每分钟的条数调大。
+上表的数是当初按 Cloudflare Workers 免费档的限制（每次调用很少的 CPU 时间、50 次数据库查询）估的，没有在线上实测过；现在样例 `app.env` 沿用同样的值。
 
 ## 参与
 

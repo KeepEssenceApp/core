@@ -10,6 +10,11 @@
 // a save sees it at once; another process on the same database sees it within 30 seconds.
 //
 // A later change adds a number by adding one line to SETTINGS.
+//
+// TEXT_SETTINGS are the ones that are words, not numbers: which model each kind of job asks for and how hard it
+// thinks. They live in the same row and the same 30 seconds. This file only stores and reads them; what the
+// environment gives without them is src/services/model.ts (modelFor), and a save is tried against the gateway first
+// (src/handlers/admin.ts).
 import { now, SECOND } from "../clock";
 import { num, type Env } from "../env";
 
@@ -51,7 +56,27 @@ export const SETTINGS = {
 
 export type SettingName = keyof typeof SETTINGS;
 export const SETTING_NAMES = Object.keys(SETTINGS) as SettingName[];
-export type StoredSettings = Partial<Record<SettingName, number>>;
+
+export interface TextSettingDef {
+  /** The kind of job (the model client's role) the setting belongs to. */
+  role: "triage" | "worker";
+  what: "model" | "effort";
+}
+
+/** The names are the environment variables' names in lower case, as with the numbers. */
+export const TEXT_SETTINGS = {
+  llm_model_triage: { role: "triage", what: "model" },
+  llm_effort_triage: { role: "triage", what: "effort" },
+  llm_model_worker: { role: "worker", what: "model" },
+  llm_effort_worker: { role: "worker", what: "effort" },
+} satisfies Record<string, TextSettingDef>;
+
+export type TextSettingName = keyof typeof TEXT_SETTINGS;
+export const TEXT_SETTING_NAMES = Object.keys(TEXT_SETTINGS) as TextSettingName[];
+export const EFFORT_OPTIONS: readonly string[] = ["low", "medium", "high"];
+export const MODEL_NAME_MAX = 200;
+
+export type StoredSettings = Partial<Record<SettingName, number>> & Partial<Record<TextSettingName, string>>;
 
 export const SETTINGS_KEY = "assistants.settings";
 export const SETTINGS_CACHE_MS = 30 * SECOND;
@@ -60,6 +85,16 @@ export const SETTINGS_CACHE_MS = 30 * SECOND;
 export function validSetting(name: SettingName, value: unknown): value is number {
   const def: SettingDef = SETTINGS[name];
   return typeof value === "number" && Number.isInteger(value) && value >= def.min && value <= def.max;
+}
+
+/**
+ * Whether `value` may be stored for `name`. An effort: low, medium or high. A model: 1 to 200 visible ASCII
+ * characters with no space, written exactly (nothing is trimmed or lowered: what is stored is what is sent).
+ */
+export function validTextSetting(name: TextSettingName, value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const def: TextSettingDef = TEXT_SETTINGS[name];
+  return def.what === "effort" ? EFFORT_OPTIONS.includes(value) : value.length <= MODEL_NAME_MAX && /^[\x21-\x7e]+$/.test(value);
 }
 
 // Keyed by the database object: one per process in the server, and two connections opened by one test are two
@@ -77,7 +112,10 @@ function parseStored(value: string | null): StoredSettings {
   if (value === null) return stored;
   try {
     const v = JSON.parse(value) as Record<string, unknown> | null;
-    if (v && typeof v === "object") for (const name of SETTING_NAMES) if (validSetting(name, v[name])) stored[name] = v[name];
+    if (v && typeof v === "object") {
+      for (const name of SETTING_NAMES) if (validSetting(name, v[name])) stored[name] = v[name];
+      for (const name of TEXT_SETTING_NAMES) if (validTextSetting(name, v[name])) stored[name] = v[name];
+    }
   } catch {
     // A row that is not JSON counts as nothing stored.
   }
@@ -105,6 +143,9 @@ async function storedSettings(env: Env): Promise<StoredSettings> {
   // `t < hit.at`: the clock was set back (tests); what was read "later" is not kept.
   if (hit && t >= hit.at && t - hit.at < SETTINGS_CACHE_MS) return hit.stored;
   const stored = await loadStoredSettings(env);
+  // A save (or another read) put something newer here while this read was on its way: that stays.
+  const since = cache.get(env.DB);
+  if (since && since !== hit) return since.stored;
   cache.set(env.DB, { at: t, stored });
   return stored;
 }
@@ -129,6 +170,16 @@ export function settingSourceWithoutRuntime(env: Env, name: SettingName): "env" 
 export async function setting(env: Env, name: SettingName): Promise<number> {
   const stored = await storedSettings(env);
   return stored[name] ?? settingWithoutRuntime(env, name);
+}
+
+/**
+ * The stored words, all of them out of one read of the row (or of what this process remembers of it): undefined
+ * for a name with none, and the caller then takes what the environment gives. Words that belong together (a model
+ * and its effort) are taken from one answer of this, never from two calls: what the process remembers may run out
+ * between two calls, and the second would then come from a newer row than the first.
+ */
+export async function textSettings(env: Env): Promise<Partial<Record<TextSettingName, string>>> {
+  return storedSettings(env);
 }
 
 // True while the row's text is still `?N` (`raw` of loadSettingsRow; no row and `null` are the same).
