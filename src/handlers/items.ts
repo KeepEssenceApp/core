@@ -50,6 +50,22 @@ const NO_ROOM = {
   },
 };
 
+/**
+ * What a save hears when its address or its file is not one the core can take. Like NO_ROOM, the web page, the
+ * extension and the iOS app show the sentence after their own "Not saved: ", so none opens with those words, and
+ * each says what to do next. The words are given, not written here: QA #155 (comment 7434585888).
+ */
+const REFUSED = {
+  // The address is not one `new URL` takes (a port above 65535, a host label that is not valid). Saved again as it
+  // is, it is refused again.
+  address: { zh: "这个网址认不出来，核对一下再存。", en: "This link doesn’t look right. Check it, then save it again." },
+  // There is no row for the file: it went between the upload and the save. Saved again, the client uploads it again.
+  gone: { zh: "刚才没传上来，再存一次就好。", en: "It didn’t come through. Just save it again." },
+  // The row is there and its bytes are not yet: an upload that is still under way.
+  pending: { zh: "还在上传，等几秒再存一次。", en: "It’s still uploading. Wait a few seconds, then save it again." },
+};
+const refused = (why: keyof typeof REFUSED) => err("bad_request", REFUSED[why].zh, REFUSED[why].en);
+
 function saveResult(cx: Cx, status: "saved" | "duplicate", itemId: string, key: string, imageStored?: boolean) {
   return {
     status,
@@ -74,7 +90,7 @@ async function save(cx: Cx, answer: Answer): Promise<Result> {
     try {
       key = urlKey(b.url);
     } catch {
-      throw err("bad_request", "网址格式不对。", "The address is malformed.");
+      throw refused("address");
     }
     const existing = await env.DB.prepare("SELECT id FROM items WHERE user_id = ? AND url_key = ? AND archived_at IS NULL").bind(user.id, key).first<{ id: string }>();
     if (existing) return ok(saveResult(cx, "duplicate", existing.id, "duplicate"));
@@ -92,8 +108,8 @@ async function save(cx: Cx, answer: Answer): Promise<Result> {
   if (b.kind === "image" || b.kind === "file") {
     if (!b.asset_id) throw err("bad_request", "存入图片或文件需要 asset_id。", "Saving an image or a file needs `asset_id`.");
     asset = await env.DB.prepare("SELECT * FROM assets WHERE id = ? AND user_id = ?").bind(b.asset_id, user.id).first<AssetRow>();
-    if (!asset) throw err("bad_request", "没有这个附件。", "There is no such attachment.");
-    if (asset.status === "pending") throw err("bad_request", "附件还没传完。", "The attachment was not uploaded completely.");
+    if (!asset) throw refused("gone");
+    if (asset.status === "pending") throw refused("pending");
     // Over quota the bytes were never taken, and an item without them is not what was asked for (a picture saved
     // with no words would be an empty item): nothing is saved, whatever else the request carries (core#96). Nothing
     // has been written yet, and idempotent() gives the key back, so the same key saves once the bytes are stored.
@@ -168,7 +184,7 @@ async function save(cx: Cx, answer: Answer): Promise<Result> {
     // The file went between the read and this batch: nothing was written, and the answer is the one a save gets
     // when the file is already gone as it starts. The key is given back by idempotent(), so the client can save
     // again under it once the file is uploaded again.
-    if (imageStored && String(e).includes(NO_OWNER)) throw err("bad_request", "没有这个附件。", "There is no such attachment.");
+    if (imageStored && String(e).includes(NO_OWNER)) throw refused("gone");
     throw e;
   }
   if (fetchNeeded) {

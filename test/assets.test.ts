@@ -482,7 +482,7 @@ describe("K7 attachments: a removal and another request at the same time", () =>
     // What the hourly job does to a stored file nothing has referred to for a day.
     const refused = await saveWith(whileSaving(env, () => deleteIfUnreferenced(env, ann.userId, file.id)), ann.token, file.id, key);
     expect(refused.status).toBe(400);
-    expect(refused.json.error).toMatchObject({ code: "bad_request", message: "There is no such attachment." });
+    expect(refused.json.error).toMatchObject({ code: "bad_request", message: "It didn’t come through. Just save it again." });
     // Nothing of the save is there: no item, no tag, no count, and no answer under the key.
     expect(await written(env, ann.userId)).toEqual({ items: 0, tags: 0, counted: 0, keys: 0 });
     expect(await db(env, "SELECT id FROM assets")).toEqual([]);
@@ -518,7 +518,7 @@ describe("K7 attachments: a removal and another request at the same time", () =>
     // The save has read the row with one reference; the item that holds it is deleted, and the file goes with it.
     const second = await saveWith(whileSaving(env, () => call(env, "DELETE", `/v1/items/${first.json.item_id}`, { token: ann.token })), ann.token, file.id);
     expect(second.status).toBe(400);
-    expect(second.json.error).toMatchObject({ code: "bad_request", message: "There is no such attachment." });
+    expect(second.json.error).toMatchObject({ code: "bad_request", message: "It didn’t come through. Just save it again." });
     expect(await db(env, "SELECT id FROM items")).toEqual([]);
     expect(await db(env, "SELECT id FROM assets")).toEqual([]);
     expect((await env.FILES.list()).objects).toHaveLength(0);
