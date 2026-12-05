@@ -65,6 +65,7 @@ x-limits:
   claim_minutes: 30
   claim_max_items: 10
   device_code_minutes: 10
+  device_code_shortcut_save_minutes: 60
   login_code_minutes: 10
   login_code_max_attempts: 5
   device_idle_days: 90
@@ -251,6 +252,11 @@ paths:
       tags: [devices]
       operationId: createDeviceCode
       summary: A client asks to be connected and gets a short code to show.
+      description: >
+        The code lasts `x-limits.device_code_minutes`. A code asked for by the `shortcut` client
+        with `requested_tier` `save` lasts `x-limits.device_code_shortcut_save_minutes` instead:
+        a first-time user signs in before approving, and that takes longer. `expires_at` says
+        which one applied.
       security: []
       requestBody:
         required: true
@@ -309,6 +315,10 @@ paths:
       tags: [devices]
       operationId: getDeviceCodeRequest
       summary: Who is asking to connect with this code.
+      description: >
+        Counted together with the other two calls a manage device makes on a code (read the
+        request, approve, deny): at most 30 per account in 10 minutes, then 429 `rate_limited`
+        with `Retry-After`.
       x-tier: manage
       responses:
         "200":
@@ -325,6 +335,7 @@ paths:
                   expires_at: { type: string, format: date-time }
         "404": { $ref: "#/components/responses/Error" }
         "410": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
 
   /v1/device-codes/{code}/approve:
     parameters:
@@ -333,6 +344,10 @@ paths:
       tags: [devices]
       operationId: approveDeviceCode
       summary: Allow the client. The tier may be lowered, never raised above what was requested.
+      description: >
+        Counted together with the other two calls a manage device makes on a code (read the
+        request, approve, deny): at most 30 per account in 10 minutes, then 429 `rate_limited`
+        with `Retry-After`.
       x-tier: manage
       requestBody:
         content:
@@ -350,6 +365,7 @@ paths:
               schema: { $ref: "#/components/schemas/Device" }
         "400": { $ref: "#/components/responses/Error" }
         "410": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
 
   /v1/device-codes/{code}/deny:
     parameters:
@@ -358,10 +374,15 @@ paths:
       tags: [devices]
       operationId: denyDeviceCode
       summary: Refuse the client.
+      description: >
+        Counted together with the other two calls a manage device makes on a code (read the
+        request, approve, deny): at most 30 per account in 10 minutes, then 429 `rate_limited`
+        with `Retry-After`.
       x-tier: manage
       responses:
         "204": { description: Denied }
         "410": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
 
   /v1/devices:
     get:
