@@ -129,6 +129,35 @@ function shape(sql: string): { parameters: number; several: boolean } {
 
 const CACHE_MAX = 500;
 
+/** How long a statement waits for another connection's lock before it fails with "database is locked". */
+const BUSY_TIMEOUT_MS = 5000;
+const SQLITE_BUSY = 5;
+const pause = new Int32Array(new SharedArrayBuffer(4));
+
+/**
+ * `PRAGMA journal_mode = WAL`, waiting for the lock as long as any other statement does.
+ *
+ * On a file that is in WAL mode already this is a read, and `busy_timeout` covers it. On one that is not (it was
+ * just created, or the import made it) the change needs the file to itself, and SQLite does not wait there: two
+ * processes that open such a file at the same instant both hold it for reading, each asks to be alone with it, and
+ * the one that asked second is told "database is locked" at once, whatever `busy_timeout` says (waiting would be a
+ * deadlock: the first is waiting for the second to let go). The failed statement does let go, so the first goes
+ * on, and asking again a moment later finds the file in WAL mode or free (core#74).
+ */
+function toWal(db: DatabaseSync): void {
+  const until = Date.now() + BUSY_TIMEOUT_MS;
+  for (let wait = 1; ; wait = Math.min(wait * 2, 50)) {
+    try {
+      db.exec("PRAGMA journal_mode = WAL");
+      return;
+    } catch (e) {
+      // The primary code: SQLITE_BUSY_RECOVERY and the like are 5 in the low byte.
+      if ((Number((e as { errcode?: number }).errcode) & 0xff) !== SQLITE_BUSY || Date.now() >= until) throw e;
+      Atomics.wait(pause, 0, 0, wait);
+    }
+  }
+}
+
 export class NodeD1Database {
   #db: DatabaseSync;
   #path: string;
@@ -147,8 +176,8 @@ export class NodeD1Database {
       // First, before anything that takes a lock: without it `journal_mode` below does not wait, and a process that
       // opens the file while another one is opening or closing it (two servers side by side in an upgrade) fails
       // with "database is locked" (test-node/durability.test.ts).
-      db.exec("PRAGMA busy_timeout = 5000");
-      db.exec("PRAGMA journal_mode = WAL");
+      db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
+      toWal(db);
       // FULL: the log is synced to the disk at every commit, so a commit that was answered is still there after a
       // power cut or a crash of the machine. With NORMAL the log is synced only at a checkpoint: safe when the
       // process is killed, but the last commits can be rolled back when the machine goes down, and those are saves
@@ -212,7 +241,27 @@ export class NodeD1Database {
     return { count, duration: Date.now() - started };
   }
 
-  /** A script of several statements, all of it or none of it. For migrations. */
+  /**
+   * Holds the write lock from before `work` starts until it has ended: what it reads cannot be changed by another
+   * connection before it writes, and a connection that asks for the lock meanwhile waits (`busy_timeout`) and then
+   * sees what was written. `run` is a script inside the same transaction. All of it or none of it.
+   */
+  locked<T>(work: (run: (sql: string) => void) => T): T {
+    this.#db.exec("BEGIN IMMEDIATE");
+    let out: T;
+    try {
+      out = work((sql) => this.#db.exec(sql));
+      this.#db.exec("COMMIT");
+    } catch (e) {
+      try {
+        this.#db.exec("ROLLBACK");
+      } catch {}
+      throw translate(e);
+    }
+    return out;
+  }
+
+  /** A script of several statements, all of it or none of it. */
   script(sql: string): void {
     this.#db.exec("BEGIN IMMEDIATE");
     try {
