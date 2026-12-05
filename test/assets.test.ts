@@ -128,18 +128,27 @@ describe("K7 attachments", () => {
     expect((await call(env, "PUT", tampered, { raw: bytes, headers: { "content-type": "image/png" } })).status).toBe(401);
   });
 
-  it("K7 attachments: over quota the item is still saved with its text, the image is not stored, and the answer says so", async () => {
+  it("K7 attachments: over quota the item is not saved, whatever else the request carries: 400 bad_request, and no item, no tag, no count of a save", async () => {
     const env = makeEnv();
     const ann = await signIn(env);
     await env.DB.prepare("UPDATE users SET storage_bytes = ? WHERE id = ?").bind(1024 * 1024 * 1024 - 5, ann.userId).run();
     const up = await ask(env, ann.token, PNG());
-    expect(up.json.status).toBe("over_quota");
-    expect(up.json.upload_url).toBeUndefined();
-    const saved = await call(env, "POST", "/v1/items", { token: ann.token, body: { kind: "image", asset_id: up.json.asset_id, text: "Caption of the picture.", title: "A picture" }, idem: idem() });
-    expect(saved.status).toBe(201);
-    expect(saved.json).toMatchObject({ status: "saved", message_key: "saved_image_skipped_quota", image_stored: false, message: "Saved. The image was not stored: storage quota exceeded." });
-    const item = (await call(env, "GET", `/v1/items/${saved.json.item_id}`, { token: ann.token })).json;
-    expect(item).toMatchObject({ body: "Caption of the picture.", asset_id: null, title: "A picture" });
+    // Asking to upload is answered 200 as before: the clients already out repeat that step for as long as it fails.
+    expect(up.status).toBe(200);
+    expect(up.json).toEqual({ asset_id: up.json.asset_id, status: "over_quota" });
+    // A title and a text come with the picture: the save is refused whole (core#96).
+    const refused = await call(env, "POST", "/v1/items", { token: ann.token, body: { kind: "image", asset_id: up.json.asset_id, text: "Caption of the picture.", title: "A picture" }, idem: idem() });
+    expect(refused.status).toBe(400);
+    expect(refused.json).toEqual({ error: { code: "bad_request", message: "Your storage is full and this image won’t fit. Delete a few items with images or files, then save it again." } });
+    expect(await db(env, "SELECT id FROM items")).toHaveLength(0);
+    expect(await db(env, "SELECT item_id FROM item_tags")).toHaveLength(0);
+    expect(await db(env, "SELECT saved FROM daily_counts WHERE saved > 0")).toHaveLength(0);
+    expect((await call(env, "GET", "/v1/items?state=today", { token: ann.token })).json.items).toEqual([]);
+    // The account has still never saved anything.
+    expect((await call(env, "GET", "/v1/status", { token: ann.token })).json.ever_saved).toBe(false);
+    // The file's row is as the ask left it, and no bytes are counted or kept.
+    expect(await db(env, "SELECT status, refs FROM assets WHERE id = ?", up.json.asset_id)).toEqual([{ status: "over_quota", refs: 0 }]);
+    expect((await db(env, "SELECT storage_bytes FROM users WHERE id = ?", ann.userId))[0].storage_bytes).toBe(1024 * 1024 * 1024 - 5);
     expect((await env.FILES.list()).objects).toHaveLength(0);
   });
 
@@ -156,19 +165,22 @@ describe("K7 attachments", () => {
   });
 });
 
-// #87: over quota the sentence names what was not stored. A picture keeps its own sentence; any other file has one of its own.
+// #87, core#96: over quota the item is not saved, and the reason names what did not fit. A picture has its own
+// sentence; any other file has one of its own.
 describe("K7 attachments: the storage quota sentence follows the kind of the item", () => {
   const QUOTA = 1024 * 1024 * 1024;
   const PDF = (extra = "synthetic") => new TextEncoder().encode(`%PDF-1.4\n% ${extra}\n%%EOF\n`);
   const SENTENCES = {
     saved: { zh: "已存入。", en: "Saved." },
-    image: { zh: "已存入。图片没存入：超出存储配额。", en: "Saved. The image was not stored: storage quota exceeded." },
-    file: { zh: "已存入。文件没存入：超出存储配额。", en: "Saved. The file was not stored: storage quota exceeded." },
+    image: { zh: "空间满了，放不下这张图片。删掉几条带图片或文件的，再存一次。", en: "Your storage is full and this image won’t fit. Delete a few items with images or files, then save it again." },
+    file: { zh: "空间满了，放不下这个文件。删掉几条带图片或文件的，再存一次。", en: "Your storage is full and this file won’t fit. Delete a few items with images or files, then save it again." },
   };
 
-  async function saveAs(env: any, token: string, lang: "zh" | "en", body: Record<string, unknown>) {
-    return call(env, "POST", "/v1/items", { token, body, headers: { "accept-language": lang }, idem: idem() });
+  async function saveAs(env: any, token: string, lang: "zh" | "en", body: Record<string, unknown>, key = idem()) {
+    return call(env, "POST", "/v1/items", { token, body, headers: { "accept-language": lang }, idem: key });
   }
+  const refusal = (sentence: string) => ({ error: { code: "bad_request", message: sentence } });
+  const items = (env: any, userId: string) => db(env, "SELECT id, asset_id FROM items WHERE user_id = ?", userId);
 
   it("a PDF that fits is stored, counted, and answered with the plain saved sentence in both languages", async () => {
     const env = makeEnv();
@@ -186,7 +198,7 @@ describe("K7 attachments: the storage quota sentence follows the kind of the ite
     expect((await db(env, "SELECT storage_bytes FROM users WHERE id = ?", ann.userId))[0].storage_bytes).toBe(bytes.byteLength);
   });
 
-  it("a PDF over quota is saved without its bytes and says the file was not stored, in both languages", async () => {
+  it("a PDF over quota is not saved and is told the file did not fit, in both languages", async () => {
     const env = makeEnv();
     const ann = await signIn(env);
     await env.DB.prepare("UPDATE users SET storage_bytes = ? WHERE id = ?").bind(QUOTA - 5, ann.userId).run();
@@ -194,42 +206,120 @@ describe("K7 attachments: the storage quota sentence follows the kind of the ite
     expect(up.json.status).toBe("over_quota");
     expect(up.json.upload_url).toBeUndefined();
     for (const lang of ["zh", "en"] as const) {
-      const saved = await saveAs(env, ann.token, lang, { kind: "file", asset_id: up.json.asset_id, title: `Synthetic ${lang}.pdf`, text: "Note kept with the file." });
-      expect(saved.status).toBe(201);
-      expect(saved.json).toEqual({ status: "saved", item_id: saved.json.item_id, message_key: "saved_file_skipped_quota", message: SENTENCES.file[lang], image_stored: false });
-      const item = (await call(env, "GET", `/v1/items/${saved.json.item_id}`, { token: ann.token })).json;
-      expect(item).toMatchObject({ kind: "file", asset_id: null, body: "Note kept with the file.", title: `Synthetic ${lang}.pdf` });
+      const refused = await saveAs(env, ann.token, lang, { kind: "file", asset_id: up.json.asset_id, title: `Synthetic ${lang}.pdf`, text: "Note sent with the file." });
+      expect(refused.status).toBe(400);
+      expect(refused.json).toEqual(refusal(SENTENCES.file[lang]));
     }
-    // Nothing was stored and nothing was counted.
+    // Nothing was saved, nothing was stored and nothing was counted.
+    expect(await items(env, ann.userId)).toEqual([]);
     expect((await env.FILES.list()).objects).toHaveLength(0);
     expect((await db(env, "SELECT storage_bytes FROM users WHERE id = ?", ann.userId))[0].storage_bytes).toBe(QUOTA - 5);
     expect((await db(env, "SELECT status, refs FROM assets WHERE id = ?", up.json.asset_id))[0]).toEqual({ status: "over_quota", refs: 0 });
   });
 
-  it("a picture over quota keeps the image sentence, in both languages", async () => {
+  it("a picture over quota is not saved and is told the image did not fit, in both languages", async () => {
     const env = makeEnv();
     const ann = await signIn(env);
     await env.DB.prepare("UPDATE users SET storage_bytes = ? WHERE id = ?").bind(QUOTA - 5, ann.userId).run();
     const up = await ask(env, ann.token, PNG());
     expect(up.json.status).toBe("over_quota");
     for (const lang of ["zh", "en"] as const) {
-      const saved = await saveAs(env, ann.token, lang, { kind: "image", asset_id: up.json.asset_id, title: `Synthetic ${lang}` });
-      expect(saved.status).toBe(201);
-      expect(saved.json).toEqual({ status: "saved", item_id: saved.json.item_id, message_key: "saved_image_skipped_quota", message: SENTENCES.image[lang], image_stored: false });
+      const refused = await saveAs(env, ann.token, lang, { kind: "image", asset_id: up.json.asset_id, title: `Synthetic ${lang}` });
+      expect(refused.status).toBe(400);
+      expect(refused.json).toEqual(refusal(SENTENCES.image[lang]));
     }
+    expect(await items(env, ann.userId)).toEqual([]);
     expect((await env.FILES.list()).objects).toHaveLength(0);
     expect((await db(env, "SELECT storage_bytes FROM users WHERE id = ?", ann.userId))[0].storage_bytes).toBe(QUOTA - 5);
   });
 
-  it("a text file over quota is a file too: the file sentence, and its text is not read", async () => {
+  it("a text file over quota is a file too: the file sentence, and nothing is saved", async () => {
     const env = makeEnv();
     const ann = await signIn(env);
     await env.DB.prepare("UPDATE users SET storage_bytes = ? WHERE id = ?").bind(QUOTA - 5, ann.userId).run();
     const up = await ask(env, ann.token, new TextEncoder().encode("synthetic notes\n"), "text/markdown");
     expect(up.json.status).toBe("over_quota");
-    const saved = await saveAs(env, ann.token, "en", { kind: "file", asset_id: up.json.asset_id, title: "notes.md" });
-    expect(saved.json).toMatchObject({ message_key: "saved_file_skipped_quota", message: SENTENCES.file.en, image_stored: false });
-    expect((await call(env, "GET", `/v1/items/${saved.json.item_id}`, { token: ann.token })).json).toMatchObject({ asset_id: null, body: null });
+    const refused = await saveAs(env, ann.token, "en", { kind: "file", asset_id: up.json.asset_id, title: "notes.md" });
+    expect(refused.status).toBe(400);
+    expect(refused.json).toEqual(refusal(SENTENCES.file.en));
+    expect(await items(env, ann.userId)).toEqual([]);
+  });
+
+  it("the reason reads after a client's own 'Not saved: ', and a picture and a file are told apart", async () => {
+    // The web page, the extension and the iOS app show the core's sentence as the reason of "没存入：{reason}" /
+    // "Not saved: {reason}". A sentence that opened with those words would say them twice.
+    const env = makeEnv();
+    const ann = await signIn(env);
+    await env.DB.prepare("UPDATE users SET storage_bytes = ? WHERE id = ?").bind(QUOTA - 5, ann.userId).run();
+    const picture = (await ask(env, ann.token, PNG())).json.asset_id;
+    const pdf = (await ask(env, ann.token, PDF(), "application/pdf")).json.asset_id;
+    const failed = (await call(env, "GET", "/v1/meta")).json.shared_rules.save_messages.failed;
+    for (const lang of ["zh", "en"] as const) {
+      const lead = failed[lang].split("{reason}")[0].trim();
+      expect(lead.length).toBeGreaterThan(0);
+      const image = (await saveAs(env, ann.token, lang, { kind: "image", asset_id: picture })).json.error.message as string;
+      const file = (await saveAs(env, ann.token, lang, { kind: "file", asset_id: pdf })).json.error.message as string;
+      expect(image).not.toBe(file);
+      for (const sentence of [image, file]) {
+        expect(sentence.startsWith(lead.replace(/[:：]$/, ""))).toBe(false);
+        expect(sentence.startsWith("没存入")).toBe(false);
+        expect(sentence.toLowerCase().startsWith("not saved")).toBe(false);
+      }
+    }
+  });
+
+  it("the refusal is not kept under the Idempotency-Key: the same key is refused again while there is no room, and saves once the bytes are stored", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const bytes = PNG();
+    await env.DB.prepare("UPDATE users SET storage_bytes = ? WHERE id = ?").bind(QUOTA - 5, ann.userId).run();
+    const up = await ask(env, ann.token, bytes);
+    expect(up.json.status).toBe("over_quota");
+    const key = idem();
+    const body = { kind: "image", asset_id: up.json.asset_id, title: "A picture" };
+    const keys = () => db(env, "SELECT status FROM idempotency WHERE user_id = ? AND scope = 'saveItem'", ann.userId);
+
+    // Refused, and the key holds nothing.
+    const first = await saveAs(env, ann.token, "en", body, key);
+    expect(first.status).toBe(400);
+    expect(first.json).toEqual(refusal(SENTENCES.image.en));
+    expect(await keys()).toEqual([]);
+    // The same key again, still over quota: handled as a new save, and refused again. It is not a replay.
+    const second = await saveAs(env, ann.token, "en", body, key);
+    expect(second.status).toBe(400);
+    expect(second.json).toEqual(refusal(SENTENCES.image.en));
+    expect(second.headers.get("idempotent-replay")).toBeNull();
+    expect(await keys()).toEqual([]);
+    expect(await items(env, ann.userId)).toEqual([]);
+
+    // Room is made. Asked again, the same bytes get an upload address under the same id.
+    await env.DB.prepare("UPDATE users SET storage_bytes = 0 WHERE id = ?").bind(ann.userId).run();
+    const again = await ask(env, ann.token, bytes);
+    expect(again.json).toMatchObject({ asset_id: up.json.asset_id, status: "upload" });
+    expect((await call(env, "PUT", again.json.upload_url, { raw: bytes, headers: { "content-type": "image/png" } })).status).toBe(204);
+    expect((await call(env, "POST", `/v1/assets/${up.json.asset_id}/complete`, { token: ann.token })).status).toBe(204);
+
+    // The same key once more: saved, with its bytes.
+    const saved = await saveAs(env, ann.token, "en", body, key);
+    expect(saved.status).toBe(201);
+    expect(saved.json).toEqual({ status: "saved", item_id: saved.json.item_id, message_key: "saved", message: SENTENCES.saved.en, image_stored: true });
+    expect(saved.headers.get("idempotent-replay")).toBeNull();
+    // From here on the key holds that answer: a repeat is a replay and adds nothing.
+    const replay = await saveAs(env, ann.token, "en", body, key);
+    expect(replay.status).toBe(201);
+    expect(replay.json).toEqual(saved.json);
+    expect(replay.headers.get("idempotent-replay")).toBe("true");
+    expect(await items(env, ann.userId)).toEqual([{ id: saved.json.item_id, asset_id: up.json.asset_id }]);
+    expect(await db(env, "SELECT refs, status FROM assets WHERE id = ?", up.json.asset_id)).toEqual([{ refs: 1, status: "stored" }]);
+    expect(await db(env, "SELECT SUM(saved) AS n FROM daily_counts WHERE user_id = ?", ann.userId)).toEqual([{ n: 1 }]);
+    expect((await db(env, "SELECT storage_bytes FROM users WHERE id = ?", ann.userId))[0].storage_bytes).toBe(bytes.byteLength);
+  });
+
+  it("the two old keys stay in the shared rules, with their sentences, though the core no longer returns them", async () => {
+    // Clients released while the core still returned them look the sentences up by key (contract, save_messages).
+    const messages = (await call(makeEnv(), "GET", "/v1/meta")).json.shared_rules.save_messages;
+    expect(messages.saved_image_skipped_quota).toEqual({ zh: "已存入。图片没存入：超出存储配额。", en: "Saved. The image was not stored: storage quota exceeded." });
+    expect(messages.saved_file_skipped_quota).toEqual({ zh: "已存入。文件没存入：超出存储配额。", en: "Saved. The file was not stored: storage quota exceeded." });
   });
 
   it("the quota arithmetic is unchanged: exactly the room left fits, one byte less does not", async () => {
@@ -247,8 +337,10 @@ describe("K7 attachments: the storage quota sentence follows the kind of the ite
     await env.DB.prepare("UPDATE users SET storage_bytes = ? WHERE id = ?").bind(QUOTA - bytes.byteLength + 1, short.userId).run();
     const up = await ask(env, short.token, bytes, "application/pdf");
     expect(up.json.status).toBe("over_quota");
-    const skipped = await saveAs(env, short.token, "en", { kind: "file", asset_id: up.json.asset_id });
-    expect(skipped.json).toMatchObject({ message_key: "saved_file_skipped_quota", image_stored: false });
+    const refused = await saveAs(env, short.token, "en", { kind: "file", asset_id: up.json.asset_id });
+    expect(refused.status).toBe(400);
+    expect(refused.json).toEqual(refusal(SENTENCES.file.en));
+    expect(await items(env, short.userId)).toEqual([]);
     expect((await db(env, "SELECT storage_bytes FROM users WHERE id = ?", short.userId))[0].storage_bytes).toBe(QUOTA - bytes.byteLength + 1);
   });
 });
@@ -805,7 +897,7 @@ describe("K7 attachments: a removal and another request at the same time", () =>
     expect(await counted(env, ann.userId)).toBe(bytes.byteLength);
   });
 
-  it("K7 attachments: over quota, a new file asked for twice at the same time has one row, and an item is saved without it", async () => {
+  it("K7 attachments: over quota, a new file asked for twice at the same time has one row, and a save with it is refused", async () => {
     const env = makeEnv();
     const ann = await signIn(env);
     const bytes = PNG();
@@ -823,9 +915,10 @@ describe("K7 attachments: a removal and another request at the same time", () =>
     expect(first.json).toEqual({ asset_id: first.json.asset_id, status: "over_quota" });
     expect(second.json).toEqual({ asset_id: first.json.asset_id, status: "over_quota" });
     expect(await rows(env, ann.userId)).toEqual([{ id: first.json.asset_id, status: "over_quota" }]);
-    const saved = await saveWith(env, ann.token, second.json.asset_id);
-    expect(saved.status).toBe(201);
-    expect(saved.json).toMatchObject({ status: "saved", message_key: "saved_image_skipped_quota", image_stored: false });
+    const refused = await saveWith(env, ann.token, second.json.asset_id);
+    expect(refused.status).toBe(400);
+    expect(refused.json.error.code).toBe("bad_request");
+    expect(await db(env, "SELECT id FROM items")).toHaveLength(0);
     expect(await counted(env, ann.userId)).toBe(used);
     expect((await env.FILES.list()).objects).toHaveLength(0);
   });
@@ -874,7 +967,7 @@ describe("K7 attachments: a removal and another request at the same time", () =>
     expect(await counted(env, ann.userId)).toBe(bytes.byteLength);
   });
 
-  it("K7 attachments: over quota, a file whose row is cleared while it is being asked for again is named by a row that is there, and an item is saved without it", async () => {
+  it("K7 attachments: over quota, a file whose row is cleared while it is being asked for again is named by a row that is there, and a save with it is refused", async () => {
     const env = makeEnv();
     const ann = await signIn(env);
     const bytes = PNG();
@@ -888,11 +981,11 @@ describe("K7 attachments: a removal and another request at the same time", () =>
     expect(again.json).toEqual({ asset_id: again.json.asset_id, status: "over_quota" });
     expect(await rows(env, ann.userId)).toEqual([{ id: again.json.asset_id, status: "over_quota" }]);
     expect(again.json.asset_id).not.toBe(old);
-    // The client saves the item with the id it was given: the item is saved and told the image was not stored.
-    const saved = await saveWith(env, ann.token, again.json.asset_id);
-    expect(saved.status).toBe(201);
-    expect(saved.json).toMatchObject({ status: "saved", message_key: "saved_image_skipped_quota", image_stored: false });
-    expect((await call(env, "GET", `/v1/items/${saved.json.item_id}`, { token: ann.token })).json.asset_id).toBeNull();
+    // A client that saves with the id it was given is refused for the quota, not told that there is no such file.
+    const refused = await saveWith(env, ann.token, again.json.asset_id);
+    expect(refused.status).toBe(400);
+    expect(refused.json).toEqual({ error: { code: "bad_request", message: "Your storage is full and this image won’t fit. Delete a few items with images or files, then save it again." } });
+    expect(await db(env, "SELECT id FROM items")).toHaveLength(0);
     expect(await counted(env, ann.userId)).toBe(used);
   });
 

@@ -261,13 +261,23 @@
 **带附件存入：条目、引用和键的答案要么都写，要么都不写（core#57）**
 现象：`POST /v1/items` 先读附件那一行，再（隔着读文件正文这样的 `await`）在一批里写条目和引用。中间附件被删掉时（最后一个用它的条目被删，或者每小时的清理拿走没人引用的文件），回 201、`image_stored: true`，条目的 `asset_id` 却指着不存在的行。加引用的那条 `UPDATE assets SET refs …` 改不到行也不报错，同一批里的 `INSERT` 不看它。
 现在怎么做：带附件的条目，`user_id` 不直接绑定，而是在写入那一刻从附件行里取（`SELECT user_id FROM assets WHERE id = ? AND user_id = ? AND status = 'stored'`）。行不在了、或者不是已存，取到的是 NULL，`items.user_id` 不收 NULL，整批都不写：条目、标签、计数、键的答案、引用。处理函数认这条报错（`NOT NULL constraint failed: items.user_id`），回 400「没有这个附件。」，和存入开始时附件就已经不在一样；`idempotent()` 把键放掉，同一把键可以再存。删除那一边（`deleteIfUnreferenced`）在自己那一批里看 `refs`，所以谁先提交谁算数：这一批要么看到行并占上引用，要么看不到行、什么都不写。
-- 为什么不照「超出配额」那样把条目存下、不带文件：那句现成的话说的是「超出存储配额」，这里不是这个原因，换一句话要先改 spec。并发时的结果现在和「先删、后存」一个接一个做完全一样（那本来就是 400）。
+- 为什么不照「超出配额」那样把条目存下、不带文件：那句现成的话说的是「超出存储配额」，这里不是这个原因，换一句话要先改 spec。并发时的结果现在和「先删、后存」一个接一个做完全一样（那本来就是 400）。（「超出配额」那条路后来也不存条目了，见下面 core#96。）
 - 为什么靠约束报错，而不是给每条语句加条件：这一批有五条语句，其中两条是别处造出来的（`countStatement`、键的 `answer`）。靠报错，整批一起不写，以后加进这一批的语句也跟着，不会漏掉哪一条。同一个函数里，重复的链接也是靠 `UNIQUE` 报错认出来的。
 - **笔记也照这个办法改了（core#65）**：`createNote`（`POST /v1/notes` 的 `asset_ids`）原来是同一个形状：先查附件都已存，再在一批里写笔记和引用；中间附件没了，笔记照样 201，`asset_ids` 里留着不存在的附件。现在带附件的笔记，`user_id` 在写入那一刻从附件行里取：`(SELECT user_id FROM assets WHERE user_id = ? AND status = 'stored' AND id IN (…) GROUP BY user_id HAVING COUNT(*) = ?)`，最后那个数是笔记点名的附件个数（已去重）。少一个、或有一个不是已存，取到的是 NULL，`notes.user_id` 不收 NULL，整批都不写：笔记、计数、别的附件的引用、条目出队、键的答案。`createNote` 认这条报错（`NOT NULL constraint failed: notes.user_id`），回原有的 400「有附件不存在或还没传完。」；键被放掉，同一把键可以再交。不带附件的笔记（助手交回的笔记都是）照旧直接绑定 `user_id`。以后新加「引用附件」的写入，照这两处的办法做。
   - 已经存在的「点名了不存在附件」的笔记没有动。查法：`SELECT n.id FROM notes n, json_each(n.asset_ids) f LEFT JOIN assets a ON a.id = f.value AND a.user_id = n.user_id WHERE a.id IS NULL`。
   - 验证方式：本机自动测试（`test/assets.test.ts` 里 #65 的六条，Workers 和 Node 两套都跑；在 `e4bc3e8` 上定了先后的四条不过，「正常存一条带附件的笔记」和并排的那一条在 `main` 上也过，留作基线和不变量）。线上没有验过。
 - 已经存在的「指向不存在附件」的条目没有动；怎么查出来见 core#57 的评论。
 验证方式：本机自动测试（`test/assets.test.ts` 里 #57 的四条，Workers 和 Node 两套都跑；在 `262f4e1` 上前三条不过，并排的那一条在 `main` 上也过，留作不变量）。线上没有验过。
+
+**超额时不建条目（core#96）**
+现象：存一张图或一个文件，额度放不下时，原来是附件不收、条目照建，回 201 `saved_image_skipped_quota` / `saved_file_skipped_quota`、`image_stored: false`。只有图、没有字的那一条（iPhone 快捷指令存当前画面）就成了「今天」里一条空的条目，还计入存入数。
+现在怎么做：`POST /v1/items` 读到附件行是 `over_quota` 就回 400 `bad_request`。这时还什么都没写：条目、标签、存入数、键的答案都没有。请求里另带了标题、文字也一样整条不存。原因按条目种类分两句（`src/handlers/items.ts` 的 `NO_ROOM`）：图片一句，其他文件一句。
+- 失败码只能是 `bad_request`。已经发出去的 iPhone 快捷指令 r7.4 / r7.5 只在这个码上结束这一次存入；换成别的码，待存的那条会留在手机上，每次运行都重发。同一个原因，`POST /v1/assets` 没有动，超额仍回 200 `over_quota`：那一步只要失败，快捷指令就一直重试。
+- 拒收不记在 `Idempotency-Key` 下。`idempotent()` 对失败的请求把键放掉，同一把键再来按新的一次存入处理：还超额就再回 400；额度腾出来之后客户端再申请上传，同一个 SHA-256 的 `over_quota` 行改回 `pending`、id 不变，传完再用同一把键存，回 201，条目只有一条。
+- 这两句话，网页、扩展、iOS App 都接在自己的「没存入：」后面显示，所以不能再以「没存入」开头。有一条测试守着，换字的时候会拦住。
+- `saved_image_skipped_quota`、`saved_file_skipped_quota` 两个键还留在契约的 `save_messages` 里（旧客户端按键取句子），core 不再回；`image_stored` 现在只会是 `true`。
+- 以前超额时存下的空条目没有动。
+验证方式：本机自动测试（`test/assets.test.ts`，Workers 和 Node 两套都跑；把 `items.ts` 换回 `85191ab` 的，这份测试有 9 条不过）。线上没有验过。
 
 ## 设计上要记住的
 
