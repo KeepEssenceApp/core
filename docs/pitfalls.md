@@ -260,7 +260,9 @@
 现在怎么做：带附件的条目，`user_id` 不直接绑定，而是在写入那一刻从附件行里取（`SELECT user_id FROM assets WHERE id = ? AND user_id = ? AND status = 'stored'`）。行不在了、或者不是已存，取到的是 NULL，`items.user_id` 不收 NULL，整批都不写：条目、标签、计数、键的答案、引用。处理函数认这条报错（`NOT NULL constraint failed: items.user_id`），回 400「没有这个附件。」，和存入开始时附件就已经不在一样；`idempotent()` 把键放掉，同一把键可以再存。删除那一边（`deleteIfUnreferenced`）在自己那一批里看 `refs`，所以谁先提交谁算数：这一批要么看到行并占上引用，要么看不到行、什么都不写。
 - 为什么不照「超出配额」那样把条目存下、不带文件：那句现成的话说的是「超出存储配额」，这里不是这个原因，换一句话要先改 spec。并发时的结果现在和「先删、后存」一个接一个做完全一样（那本来就是 400）。
 - 为什么靠约束报错，而不是给每条语句加条件：这一批有五条语句，其中两条是别处造出来的（`countStatement`、键的 `answer`）。靠报错，整批一起不写，以后加进这一批的语句也跟着，不会漏掉哪一条。同一个函数里，重复的链接也是靠 `UNIQUE` 报错认出来的。
-- **还没改的**（不在 #57 里，已报给 Project）：`createNote`（笔记的 `asset_ids`）是同一个形状：先查附件都已存，再在一批里写笔记和引用。中间附件没了，笔记照样 201，`asset_ids` 里留着不存在的附件（本机量到）。以后新加「引用附件」的写入，照条目这里的办法做。
+- **笔记也照这个办法改了（core#65）**：`createNote`（`POST /v1/notes` 的 `asset_ids`）原来是同一个形状：先查附件都已存，再在一批里写笔记和引用；中间附件没了，笔记照样 201，`asset_ids` 里留着不存在的附件。现在带附件的笔记，`user_id` 在写入那一刻从附件行里取：`(SELECT user_id FROM assets WHERE user_id = ? AND status = 'stored' AND id IN (…) GROUP BY user_id HAVING COUNT(*) = ?)`，最后那个数是笔记点名的附件个数（已去重）。少一个、或有一个不是已存，取到的是 NULL，`notes.user_id` 不收 NULL，整批都不写：笔记、计数、别的附件的引用、条目出队、键的答案。`createNote` 认这条报错（`NOT NULL constraint failed: notes.user_id`），回原有的 400「有附件不存在或还没传完。」；键被放掉，同一把键可以再交。不带附件的笔记（助手交回的笔记都是）照旧直接绑定 `user_id`。以后新加「引用附件」的写入，照这两处的办法做。
+  - 已经存在的「点名了不存在附件」的笔记没有动。查法：`SELECT n.id FROM notes n, json_each(n.asset_ids) f LEFT JOIN assets a ON a.id = f.value AND a.user_id = n.user_id WHERE a.id IS NULL`。
+  - 验证方式：本机自动测试（`test/assets.test.ts` 里 #65 的六条，Workers 和 Node 两套都跑；在 `e4bc3e8` 上定了先后的四条不过，「正常存一条带附件的笔记」和并排的那一条在 `main` 上也过，留作基线和不变量）。线上没有验过。
 - 已经存在的「指向不存在附件」的条目没有动；怎么查出来见 core#57 的评论。
 验证方式：本机自动测试（`test/assets.test.ts` 里 #57 的四条，Workers 和 Node 两套都跑；在 `262f4e1` 上前三条不过，并排的那一条在 `main` 上也过，留作不变量）。线上没有验过。
 
