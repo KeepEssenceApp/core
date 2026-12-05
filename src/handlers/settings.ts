@@ -6,10 +6,17 @@ import { addMonths, localDay, validTimezone } from "../time";
 import { NO_CONTENT, ok, type AssistantRow, type Cx, type Handler, type Step, type UserRow } from "../types";
 import { iso, newId, parseJson, randomToken, sha256Hex } from "../util";
 import { getUser, hasConnectCredential, listAssistants, revokeAssistant } from "../services/accounts";
+import { storageOf } from "../services/assets";
 import { rateLimit } from "../services/guard";
 import { calendarMonth, type CalendarMonth } from "./reading";
 
-function settingsView(user: UserRow, origin: string, manage: boolean) {
+/**
+ * `storage` is how much of the quota is in use, for both tiers: the bytes the quota check counts (storageOf), read
+ * as the answer is made, and the quota. Not capped: what is used can be more than the quota. Read-only, and not in
+ * the export.
+ */
+async function settingsView(env: Env, user: UserRow, origin: string, manage: boolean) {
+  const { used } = await storageOf(env, user.id);
   return {
     rules: user.rules,
     preference: user.preference,
@@ -26,10 +33,11 @@ function settingsView(user: UserRow, origin: string, manage: boolean) {
       // The address is only shown to the manage tier.
       url: manage && user.calendar_enabled === 1 && user.calendar_secret ? `${origin}/c/${user.calendar_secret}.svg` : null,
     },
+    storage: { used_bytes: used, quota_bytes: LIMITS.storage_quota_bytes },
   };
 }
 
-export const getSettings: Handler = async (cx) => ok(settingsView(cx.user!, cx.origin, cx.device!.tier === "manage"));
+export const getSettings: Handler = async (cx) => ok(await settingsView(cx.env, cx.user!, cx.origin, cx.device!.tier === "manage"));
 
 function stepsOf(a: AssistantRow): Step[] {
   return parseJson<Step[]>(a.steps, []);
@@ -80,13 +88,13 @@ export const updateSettings: Handler = async (cx) => {
     if (b.notify === false) statements.push(cx.env.DB.prepare("DELETE FROM notify_batches WHERE user_id = ?").bind(user.id));
     await cx.env.DB.batch(statements);
   }
-  return ok(settingsView(await getUser(cx.env, user.id), cx.origin, true));
+  return ok(await settingsView(cx.env, await getUser(cx.env, user.id), cx.origin, true));
 };
 
 /** A new address; the old one stops working at once. */
 export const rotateCalendarImage: Handler = async (cx) => {
   await cx.env.DB.prepare("UPDATE users SET calendar_secret = ? WHERE id = ?").bind(randomToken(24), cx.user!.id).run();
-  return ok(settingsView(await getUser(cx.env, cx.user!.id), cx.origin, true));
+  return ok(await settingsView(cx.env, await getUser(cx.env, cx.user!.id), cx.origin, true));
 };
 
 // ---------------------------------------------------------------- assistants

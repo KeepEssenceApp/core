@@ -497,6 +497,9 @@ paths:
         text file), that the file was not; the kind of the item picks which of the two. The code is
         `bad_request` and no other: clients already released take this code as the end of a save,
         and would send the save again on another.
+
+        The same answer is given for an `asset_id` whose bytes are stored but have stopped counting
+        towards the quota (see `POST /v1/assets`), when the quota has no room to count them again.
       x-tier: save
       parameters:
         - { $ref: "#/components/parameters/IdempotencyKey" }
@@ -821,6 +824,15 @@ paths:
       tags: [read]
       operationId: pasteNote
       summary: The user pastes back what came out of a deep dive, as a note.
+      description: |
+        The files in `asset_ids` are checked against the storage quota together, once. Of those
+        files, the ones that do not count towards the quota at the moment (see `POST /v1/assets`)
+        would start counting with this note; when the quota has no room for all of their bytes
+        taken together, the note is not saved. The answer is 400 with the code `bad_request`, and
+        nothing is written: no note, no reference to any of the files. The refusal is not kept
+        under the `Idempotency-Key`. The `message` says that the storage has no room for the
+        images or files of this note. A note whose files all count already is saved however full
+        the storage is.
       x-tier: read
       parameters:
         - { $ref: "#/components/parameters/IdempotencyKey" }
@@ -843,6 +855,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Note" }
+        "400": { $ref: "#/components/responses/Error" }
 
   /v1/notes/{id}:
     parameters:
@@ -875,7 +888,17 @@ paths:
         that still sends `POST /v1/items` with this `asset_id` gets 400 `bad_request` with the
         core's sentence, and nothing is written. `over_quota` stays a 200 answer with this
         `status` and is never an error: clients already released repeat this step for as long as
-        it fails. The same bytes asked for again once there is room are answered `upload`.
+        it fails. The same bytes asked for again once there is room are answered `upload`, or
+        `stored` when the bytes are still there.
+
+        What counts towards the quota is what the user can still see: every stored file that an
+        item the user still has, or a note, refers to, and every stored file nothing refers to yet
+        (uploaded, waiting for its item). A file counts once, however many items and notes refer
+        to it. A file whose only items have left the user's lists (expired, or deleted) does not
+        count, although its bytes are kept for a while. When the same bytes are asked for again,
+        such a file is answered `stored` if the quota has room to count its bytes again, and
+        `over_quota` if it has not; nothing about the file changes either way. The same numbers
+        are shown to the user as `storage` in `GET /v1/settings`.
       x-tier: save
       requestBody:
         required: true
@@ -1034,7 +1057,9 @@ paths:
       operationId: getSettings
       summary: Rules, who does which step, expiry options, notifications and the calendar image.
       x-tier: read
-      description: A device with the read tier gets the settings without the calendar image address.
+      description: >-
+        A device with the read tier gets the settings without the calendar image address. `storage`
+        is given to both tiers.
       responses:
         "200":
           description: Settings
@@ -2193,7 +2218,7 @@ components:
 
     Settings:
       type: object
-      required: [rules, expiry_options, notify, timezone, lang, always_my_language, roles, calendar_image]
+      required: [rules, expiry_options, notify, timezone, lang, always_my_language, roles, calendar_image, storage]
       properties:
         rules: { type: string, maxLength: 4000 }
         preference: { type: [string, "null"], description: Read-only. Reserved. }
@@ -2217,6 +2242,16 @@ components:
           properties:
             enabled: { type: boolean }
             url: { type: [string, "null"], description: Only for the manage tier. Not a credential. }
+        storage:
+          type: object
+          description: >-
+            Read-only: how much of the storage quota is in use, for both tiers. It is not part of
+            `SettingsChange` and not part of the export. A client that gets settings without it
+            (a core older than this field) shows no usage.
+          required: [used_bytes, quota_bytes]
+          properties:
+            used_bytes: { type: integer, minimum: 0, description: "Bytes of the stored files that count towards the quota, as `POST /v1/assets` counts them, read when the answer is made. Not capped: it can be larger than `quota_bytes`." }
+            quota_bytes: { type: integer, minimum: 1, description: "The quota in bytes (`x-limits.storage_quota_bytes`)." }
 
     Export:
       type: object

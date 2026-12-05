@@ -4,7 +4,7 @@ import type { Env } from "../env";
 import { err } from "../errors";
 import type { UserRow } from "../types";
 import { iso, newId, parseJson, truncate } from "../util";
-import { refStatement } from "./assets";
+import { hasRoom, refStatement, storageOf } from "./assets";
 import { countStatement, displayTitle, liveItem } from "./items";
 import { likePattern } from "./work";
 
@@ -52,6 +52,17 @@ const NO_OWNER = "NOT NULL constraint failed: notes.user_id";
 
 const fileMissing = () => err("bad_request", "有附件不存在或还没传完。", "An attachment does not exist or was not uploaded completely.");
 
+/**
+ * What a note hears when the storage quota has no room for the files it names (core#97). The web page shows it
+ * as it is. The words are the draft given on core#97; the final ones come from there too.
+ */
+const noRoom = () =>
+  err(
+    "bad_request",
+    "空间满了，这条笔记带的图片或文件放不下，所以还没存上。删掉一些带图片或文件的条目，再存一次。",
+    "Your storage is full and the images or files with this note won’t fit, so the note hasn’t been saved. Delete some items with images or files, then save it again.",
+  );
+
 export interface NewNote {
   title: string;
   body: string;
@@ -82,6 +93,12 @@ export async function createNote(env: Env, user: UserRow, input: NewNote, withNo
       .bind(user.id, ...assetIds)
       .all<{ id: string }>();
     if (rows.results.length !== assetIds.length) throw fileMissing();
+    // Every file here is stored, so its bytes were taken when it was uploaded. Those that stopped counting since
+    // (left with archived items only) would count again with this note (core#97): their bytes are added up and
+    // asked about once, and with no room for all of them the note is not saved at all, the way an item is not
+    // (core#96). Nothing has been written yet, and idempotent() gives the key back. Files that count already are
+    // not in the sum: a note with only such files is saved however full the storage is.
+    if (!hasRoom(await storageOf(env, user.id, assetIds))) throw noRoom();
   }
   const note: NoteRow = {
     id: newId("note"),

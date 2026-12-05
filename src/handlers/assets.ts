@@ -9,7 +9,9 @@ import {
   headerMatches,
   r2Key,
   signedDownloadUrl,
+  hasRoom,
   signedUploadUrl,
+  storageOf,
   verifyDownload,
   verifyUpload,
   type AssetRow,
@@ -18,10 +20,17 @@ import {
 export const requestUpload: Handler = async (cx) => {
   const { sha256, bytes, content_type } = cx.body as { sha256: string; bytes: number; content_type: string };
   const user = cx.user!;
-  // The usual case of a file that is there already: answered from this read, nothing is written.
   const read = await cx.env.DB.prepare("SELECT * FROM assets WHERE user_id = ? AND sha256 = ?").bind(user.id, sha256).first<AssetRow>();
-  if (read?.status === "stored") return ok({ asset_id: read.id, status: "stored" });
-  const overQuota = user.storage_bytes + bytes > LIMITS.storage_quota_bytes;
+  // What counts towards the quota is read now, not taken from the user's row as it was read at sign-in: it is not
+  // `storage_bytes` (that is what is on disk, archived copies included), and it moves when an item expires (core#97).
+  const storage = await storageOf(cx.env, user.id, read?.status === "stored" ? [read.id] : []);
+  // The usual case of a file that is there already: answered from these reads, nothing is written. Its bytes
+  // count already, or (`more`: the file was left with archived items only) they start counting again once
+  // something is saved with it, and then they have to fit like new ones: the size is the row's, not the one
+  // announced now. With no room the answer is the one a new file gets, and the row stays as it is: stored, with
+  // its archived items still pointing at it. A save with this id is refused in its own right (saveItem, createNote).
+  if (read?.status === "stored") return ok({ asset_id: read.id, status: hasRoom(storage) ? "stored" : "over_quota" });
+  const overQuota = storage.used + bytes > LIMITS.storage_quota_bytes;
   // What was read may be gone or different by now: another ask for the same bytes may have made the row, a complete
   // may have stored it, the hourly job or a refused complete may have removed it. So the row is written by one
   // statement that looks at it as it is at that moment, and the answer is the row as that statement left it:
@@ -42,6 +51,8 @@ export const requestUpload: Handler = async (cx) => {
   )
     .bind(newId("fil"), user.id, sha256, r2Key(user.id, sha256), bytes, content_type, overQuota ? "over_quota" : "pending", now())
     .first<AssetRow>())!;
+  // Stored since the read above (another ask and its complete got in between): those bytes were new a moment ago
+  // and count.
   if (asset.status === "stored") return ok({ asset_id: asset.id, status: "stored" });
   // Over quota: nothing is uploaded, and this is still a 200 (clients already out repeat this step for as long as it
   // fails). A save with this id is refused (saveItem): nothing is saved without its bytes.

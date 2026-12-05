@@ -303,6 +303,25 @@ export async function sha(bytes: Uint8Array): Promise<string> {
   return [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+/**
+ * Makes the account's storage hold `total` bytes: one stored file nothing refers to makes up the difference to what
+ * the account's own stored files weigh (it counts towards the quota like any file waiting for its item, and its
+ * date keeps the hourly job away from it), and `users.storage_bytes` says the same. Called again, it replaces the
+ * file it made; with 0 it takes it away. The quota is counted from the files' rows (core#97), so writing
+ * `storage_bytes` alone no longer fills an account.
+ */
+export async function fillStorage(env: any, userId: string, total: number): Promise<void> {
+  const id = `fil_filler_${userId}`;
+  await env.DB.prepare("DELETE FROM assets WHERE id = ?").bind(id).run();
+  const own = (await env.DB.prepare("SELECT COALESCE(SUM(bytes), 0) AS n FROM assets WHERE user_id = ? AND status = 'stored'").bind(userId).first()) as { n: number };
+  if (total > own.n) {
+    await env.DB.prepare("INSERT INTO assets (id, user_id, sha256, r2_key, bytes, content_type, refs, status, created_at) VALUES (?, ?, ?, ?, ?, 'image/png', 0, 'stored', ?)")
+      .bind(id, userId, "f".repeat(64), `u/${userId}/filler`, total - own.n, T0 + 3650 * 24 * HOUR_MS)
+      .run();
+  }
+  await env.DB.prepare("UPDATE users SET storage_bytes = ? WHERE id = ?").bind(total, userId).run();
+}
+
 /** Uploads a small picture and saves it as an item, so the file is referenced and stays. */
 export async function saveImage(env: any, token: string, bytes: Uint8Array): Promise<string> {
   const up = await call(env, "POST", "/v1/assets", { token, body: { sha256: await sha(bytes), bytes: bytes.byteLength, content_type: "image/png" } });
