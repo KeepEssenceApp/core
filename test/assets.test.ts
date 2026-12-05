@@ -3,7 +3,7 @@ import { advance, HOUR, MINUTE } from "../src/clock";
 import { runHourly } from "../src/cron";
 import { deleteIfUnreferenced } from "../src/services/assets";
 import type { Env } from "../src/env";
-import { call, connectDevice, db, idem, makeEnv, signIn } from "./helpers";
+import { call, connectDevice, db, idem, makeEnv, saveText, signIn } from "./helpers";
 
 const PNG = (extra: number[] = [1, 2, 3]) => new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, ...extra]);
 
@@ -336,9 +336,15 @@ describe("K7 attachments: a removal and another request at the same time", () =>
   });
 
   // What another request does between a request's read of a row and its write. `step` runs once, when the request
-  // has read one row with exactly the statement `read` and before it does anything else.
+  // has read (one row, or all the rows) with exactly the statement `read` and before it does anything else.
   function afterFirst(env: Env, read: string, step: () => Promise<unknown>): Env {
     let todo: (() => Promise<unknown>) | undefined = step;
+    const then = async <T>(got: T): Promise<T> => {
+      const next = todo;
+      todo = undefined;
+      if (next) await next();
+      return got;
+    };
     return {
       ...env,
       DB: {
@@ -350,13 +356,8 @@ describe("K7 attachments: a removal and another request at the same time", () =>
             bind: (...values: unknown[]) => {
               const bound = statement.bind(...values);
               return {
-                first: async () => {
-                  const row = await bound.first();
-                  const next = todo;
-                  todo = undefined;
-                  if (next) await next();
-                  return row;
-                },
+                first: async () => then(await bound.first()),
+                all: async () => then(await bound.all()),
               };
             },
           };
@@ -472,6 +473,89 @@ describe("K7 attachments: a removal and another request at the same time", () =>
     }
     expect(await fileless(env)).toEqual([]);
     expect((await db(env, "SELECT storage_bytes FROM users WHERE id = ?", ann.userId))[0].storage_bytes).toBe(kept);
+  });
+
+  // #69: an item's reference to its file comes off in the batch that removes the item, and only when that batch
+  // finds the item. Two items are saved with one file; one of them is removed twice at the same moment.
+  // `whileDeleting`: `step` runs once, when a DELETE has read the item and before it writes anything.
+  // `whileCleaning`: the same for the hourly clean-up, when it has read the archived copies that are due.
+  const whileDeleting = (env: Env, step: () => Promise<unknown>) => afterFirst(env, "SELECT * FROM items WHERE id = ? AND user_id = ? AND archived_at IS NULL", step);
+  const whileCleaning = (env: Env, step: () => Promise<unknown>) =>
+    afterFirst(env, "SELECT id, user_id, asset_id FROM items WHERE archived_at IS NOT NULL AND archived_at <= ? LIMIT 20", step);
+  const remove = (env: Env, token: string, itemId: string) => call(env, "DELETE", `/v1/items/${itemId}`, { token });
+  async function shared(env: Env, token: string, bytes: Uint8Array) {
+    const file = await upload(env, token, bytes);
+    const goes = await saveWith(env, token, file.id);
+    const stays = await saveWith(env, token, file.id);
+    expect([goes.status, stays.status]).toEqual([201, 201]);
+    expect(await db(env, "SELECT refs FROM assets WHERE id = ?", file.id)).toEqual([{ refs: 2 }]);
+    return { fileId: file.id, goes: goes.json.item_id as string, stays: stays.json.item_id as string };
+  }
+  /** The file is there for the item that stays: one reference, the row, the object, and a download that works. */
+  async function stillHeld(env: Env, ann: { token: string; userId: string }, bytes: Uint8Array, fileId: string, stays: string) {
+    expect(await db(env, "SELECT refs, status FROM assets WHERE id = ?", fileId)).toEqual([{ refs: 1, status: "stored" }]);
+    expect(await env.FILES.get(`u/${ann.userId}/${await sha(bytes)}`)).not.toBeNull();
+    expect((await call(env, "GET", `/v1/items/${stays}`, { token: ann.token })).json.asset_id).toBe(fileId);
+    const dl = await call(env, "GET", `/v1/assets/${fileId}`, { token: ann.token });
+    expect((await call(env, "GET", dl.json.download_url)).status).toBe(200);
+    expect(await fileless(env)).toEqual([]);
+  }
+
+  it("K7 attachments: an item deleted twice at the same moment takes one reference off its file, and the other item keeps the file", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const bytes = PNG();
+    const { fileId, goes, stays } = await shared(env, ann.token, bytes);
+    // Both deletes have read the item; the second one is through before the first one writes.
+    let second: any;
+    const first = await remove(
+      whileDeleting(env, async () => {
+        second = await remove(env, ann.token, goes);
+      }),
+      ann.token,
+      goes,
+    );
+    expect([first.status, second.status]).toEqual([204, 204]);
+    expect(await db(env, "SELECT id FROM items WHERE user_id = ?", ann.userId)).toEqual([{ id: stays }]);
+    await stillHeld(env, ann, bytes, fileId, stays);
+    expect((await db(env, "SELECT storage_bytes FROM users WHERE id = ?", ann.userId))[0].storage_bytes).toBe(bytes.byteLength);
+    // Deleted in its turn, the other item takes the file with it, and its bytes come off once.
+    expect((await remove(env, ann.token, stays)).status).toBe(204);
+    expect(await db(env, "SELECT id FROM assets")).toEqual([]);
+    expect(await env.FILES.get(`u/${ann.userId}/${await sha(bytes)}`)).toBeNull();
+    expect((await db(env, "SELECT storage_bytes FROM users WHERE id = ?", ann.userId))[0].storage_bytes).toBe(0);
+  });
+
+  it("K7 attachments: the hourly clean-up run twice at the same moment takes one reference off the file of a copy it removes", async () => {
+    const env = makeEnv({ DELETE_COPIES_ON_USER_DELETE: "false", ARCHIVE_RETENTION_DAYS: "1" });
+    const ann = await signIn(env);
+    const bytes = PNG();
+    const { fileId, goes, stays } = await shared(env, ann.token, bytes);
+    // Deleted by the user, the copy is kept out of sight, and it keeps its reference.
+    expect((await remove(env, ann.token, goes)).status).toBe(204);
+    expect(await db(env, "SELECT refs FROM assets WHERE id = ?", fileId)).toEqual([{ refs: 2 }]);
+    advance(25 * HOUR);
+    // Two runs have read the copy as due; the second one is through before the first one writes.
+    await runHourly(whileCleaning(env, () => runHourly(env)));
+    expect(await db(env, "SELECT id FROM items WHERE user_id = ?", ann.userId)).toEqual([{ id: stays }]);
+    await stillHeld(env, ann, bytes, fileId, stays);
+  });
+
+  it("K7 attachments: two deletes of one item side by side take one reference off its file, whichever is first", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    for (let round = 0; round < 8; round++) {
+      const bytes = PNG([round, 6, 9]);
+      const { fileId, goes, stays } = await shared(env, ann.token, bytes);
+      const [one, two] = await Promise.all([remove(env, ann.token, goes), remove(env, ann.token, goes)]);
+      // One of them removed it; the other did so too, or read the item after it was gone and says so.
+      expect([
+        [204, 204],
+        [204, 404],
+      ]).toContainEqual([one.status, two.status].sort());
+      expect(await db(env, "SELECT id FROM items WHERE asset_id = ?", fileId)).toEqual([{ id: stays }]);
+      await stillHeld(env, ann, bytes, fileId, stays);
+    }
   });
 
   it("K7 attachments: the same file uploaded again between the row going and the object going keeps its object", async () => {
@@ -829,5 +913,180 @@ describe("K7 attachments: a removal and another request at the same time", () =>
       total += bytes.byteLength;
       expect(await counted(env, ann.userId)).toBe(total);
     }
+  });
+
+  // #65: a note names a file only while the file is stored at the moment the note is written, the same way as an
+  // item (#57). `step` runs once, when the note has read the rows of the `files` files it names and before it writes
+  // anything.
+  const whileNoting = (env: Env, step: () => Promise<unknown>, files = 1) =>
+    afterFirst(env, `SELECT id FROM assets WHERE user_id = ? AND status = 'stored' AND id IN (${Array(files).fill("?").join(",")})`, step);
+  const noteWith = (env: Env, token: string, assetIds: string[], key = idem(), itemId?: string) =>
+    call(env, "POST", "/v1/notes", {
+      token,
+      body: { title: "What I kept", body: "The picture says it.", asset_ids: assetIds, ...(itemId ? { item_id: itemId } : {}) },
+      idem: key,
+    });
+  const NOT_STORED = { code: "bad_request", message: "An attachment does not exist or was not uploaded completely." };
+  /** What a note leaves behind, all of it but its references. */
+  const noted = async (env: Env, userId: string) => ({
+    notes: (await db(env, "SELECT id FROM notes WHERE user_id = ?", userId)).length,
+    counted: (await db(env, "SELECT COALESCE(SUM(notes), 0) AS n FROM daily_counts WHERE user_id = ?", userId))[0].n,
+    keys: (await db(env, "SELECT status FROM idempotency WHERE user_id = ? AND scope = 'pasteNote'", userId)).length,
+  });
+  /** Notes that name a file which has no row. */
+  const namesNoFile = (env: Env) =>
+    db(env, "SELECT n.id FROM notes n, json_each(n.asset_ids) f LEFT JOIN assets a ON a.id = f.value AND a.user_id = n.user_id WHERE a.id IS NULL");
+  const held = (env: Env, userId: string) => db(env, "SELECT id, refs, status FROM assets WHERE user_id = ? ORDER BY id", userId);
+
+  it("K7 attachments: a note keeps the files it names, and one that names a file that is not stored is refused", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const one = await upload(env, ann.token, PNG([1, 6, 5]));
+    const two = await upload(env, ann.token, PNG([2, 6, 5]));
+    const both = [one.id, two.id].sort().map((id) => ({ id, refs: 1, status: "stored" }));
+    // A file named twice is held once.
+    const saved = await noteWith(env, ann.token, [one.id, two.id, one.id]);
+    expect(saved.status).toBe(201);
+    expect(saved.json.asset_ids).toEqual([one.id, two.id]);
+    expect(await held(env, ann.userId)).toEqual(both);
+    expect(await noted(env, ann.userId)).toEqual({ notes: 1, counted: 1, keys: 1 });
+    // The hourly job a day later takes neither.
+    advance(25 * HOUR);
+    await runHourly(env);
+    expect(await held(env, ann.userId)).toEqual(both);
+    expect((await env.FILES.list()).objects).toHaveLength(2);
+    // Refused, with nothing written: a file that is not there, one whose upload was not finished, another user's.
+    const pending = (await ask(env, ann.token, PNG([3, 6, 5]))).json.asset_id;
+    const bob = await signIn(env, "bob@example.com");
+    const bobs = await upload(env, bob.token, PNG([4, 6, 5]));
+    for (const ids of [[one.id, "asset_none"], [pending], [one.id, bobs.id]]) {
+      const refused = await noteWith(env, ann.token, ids);
+      expect(refused.status).toBe(400);
+      expect(refused.json.error).toMatchObject(NOT_STORED);
+    }
+    expect(await noted(env, ann.userId)).toEqual({ notes: 1, counted: 1, keys: 1 });
+    expect(await held(env, ann.userId)).toEqual([...both, { id: pending, refs: 0, status: "pending" }].sort((a, b) => (a.id < b.id ? -1 : 1)));
+    expect(await held(env, bob.userId)).toEqual([{ id: bobs.id, refs: 0, status: "stored" }]);
+    expect(await namesNoFile(env)).toEqual([]);
+  });
+
+  it("K7 attachments: a file removed while a note is being saved with it is not named by a note, and the key can be used again", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const bytes = PNG();
+    const file = await upload(env, ann.token, bytes);
+    const key = idem();
+    // What the hourly job does to a stored file nothing has referred to for a day.
+    const refused = await noteWith(whileNoting(env, () => deleteIfUnreferenced(env, ann.userId, file.id)), ann.token, [file.id], key);
+    expect(refused.status).toBe(400);
+    expect(refused.json.error).toMatchObject(NOT_STORED);
+    // Nothing of the note is there: no note, no count, and no answer under the key.
+    expect(await noted(env, ann.userId)).toEqual({ notes: 0, counted: 0, keys: 0 });
+    expect((await call(env, "GET", "/v1/notes", { token: ann.token })).json.notes).toEqual([]);
+    expect(await db(env, "SELECT id FROM assets")).toEqual([]);
+    expect((await env.FILES.list()).objects).toHaveLength(0);
+    expect(await counted(env, ann.userId)).toBe(0);
+    // The key is not taken and holds no answer: the same request runs again and says the same.
+    const again = await noteWith(env, ann.token, [file.id], key);
+    expect(again.status).toBe(400);
+    expect(again.headers.get("idempotent-replay")).toBeNull();
+    // Uploaded again, the file is named by the note, once, and a repeat under the key gets that answer.
+    const second = await upload(env, ann.token, bytes);
+    const saved = await noteWith(env, ann.token, [second.id], key);
+    expect(saved.status).toBe(201);
+    expect(saved.json.asset_ids).toEqual([second.id]);
+    const replay = await noteWith(env, ann.token, [second.id], key);
+    expect(replay.headers.get("idempotent-replay")).toBe("true");
+    expect(replay.json).toEqual(saved.json);
+    expect(await noted(env, ann.userId)).toEqual({ notes: 1, counted: 1, keys: 1 });
+    expect(await held(env, ann.userId)).toEqual([{ id: second.id, refs: 1, status: "stored" }]);
+    const dl = await call(env, "GET", `/v1/assets/${second.id}`, { token: ann.token });
+    expect((await call(env, "GET", dl.json.download_url)).status).toBe(200);
+    expect(await namesNoFile(env)).toEqual([]);
+  });
+
+  it("K7 attachments: when one of a note's files goes while it is being saved, the other file is not held and the item stays in the queue", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const stays = await upload(env, ann.token, PNG([1, 6, 5]));
+    const goes = await upload(env, ann.token, PNG([2, 6, 5]));
+    const itemId = await saveText(env, ann.token, "A thought to dig into.", "Tea and water");
+    await call(env, "PUT", `/v1/deep-read-queue/${itemId}`, { token: ann.token });
+    const queued = () => db(env, "SELECT item_id FROM deep_read_queue WHERE user_id = ?", ann.userId);
+    expect(await queued()).toEqual([{ item_id: itemId }]);
+    const key = idem();
+    const refused = await noteWith(whileNoting(env, () => deleteIfUnreferenced(env, ann.userId, goes.id), 2), ann.token, [stays.id, goes.id], key, itemId);
+    expect(refused.status).toBe(400);
+    expect(refused.json.error).toMatchObject(NOT_STORED);
+    expect(await noted(env, ann.userId)).toEqual({ notes: 0, counted: 0, keys: 0 });
+    expect(await held(env, ann.userId)).toEqual([{ id: stays.id, refs: 0, status: "stored" }]);
+    expect(await queued()).toEqual([{ item_id: itemId }]);
+    // The same note without the file that went, under the same key: saved, the other file is held, the item leaves
+    // the queue.
+    const saved = await noteWith(env, ann.token, [stays.id], key, itemId);
+    expect(saved.status).toBe(201);
+    expect(saved.json).toMatchObject({ asset_ids: [stays.id], origin: { item_id: itemId, item_title: "Tea and water" } });
+    expect(await noted(env, ann.userId)).toEqual({ notes: 1, counted: 1, keys: 1 });
+    expect(await held(env, ann.userId)).toEqual([{ id: stays.id, refs: 1, status: "stored" }]);
+    expect(await queued()).toEqual([]);
+    expect(await namesNoFile(env)).toEqual([]);
+  });
+
+  it("K7 attachments: the last item of a file deleted while a note is being saved with it leaves no note that names a file that is gone", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const file = await upload(env, ann.token, PNG());
+    const item = await saveWith(env, ann.token, file.id);
+    expect(item.status).toBe(201);
+    // The note has read the row with one reference; the item that holds it is deleted, and the file goes with it.
+    const refused = await noteWith(whileNoting(env, () => call(env, "DELETE", `/v1/items/${item.json.item_id}`, { token: ann.token })), ann.token, [file.id]);
+    expect(refused.status).toBe(400);
+    expect(refused.json.error).toMatchObject(NOT_STORED);
+    expect(await noted(env, ann.userId)).toEqual({ notes: 0, counted: 0, keys: 0 });
+    expect(await db(env, "SELECT id FROM assets")).toEqual([]);
+    expect((await env.FILES.list()).objects).toHaveLength(0);
+    expect(await counted(env, ann.userId)).toBe(0);
+  });
+
+  it("K7 attachments: a file that is no longer stored when the note is written is not named by it either", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const file = await upload(env, ann.token, PNG());
+    // The row is still there, as an upload not finished.
+    const refused = await noteWith(whileNoting(env, () => env.DB.prepare("UPDATE assets SET status = 'pending' WHERE id = ?").bind(file.id).run()), ann.token, [file.id]);
+    expect(refused.status).toBe(400);
+    expect(refused.json.error).toMatchObject(NOT_STORED);
+    expect(await noted(env, ann.userId)).toEqual({ notes: 0, counted: 0, keys: 0 });
+    expect(await held(env, ann.userId)).toEqual([{ id: file.id, refs: 0, status: "pending" }]);
+  });
+
+  it("K7 attachments: a note and a removal of its file side by side end one of two ways, never with a note that names a file that is gone", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    let kept = 0;
+    for (let round = 0; round < 8; round++) {
+      const bytes = PNG([round, 6, 5]);
+      const file = await upload(env, ann.token, bytes);
+      const [saved] = await Promise.all([noteWith(env, ann.token, [file.id]), deleteIfUnreferenced(env, ann.userId, file.id)]);
+      const row = await db(env, "SELECT refs, status FROM assets WHERE id = ?", file.id);
+      const object = await env.FILES.get(`u/${ann.userId}/${await sha(bytes)}`);
+      const notes = await db(env, "SELECT id FROM notes WHERE asset_ids = ?", JSON.stringify([file.id]));
+      if (saved.status === 201) {
+        // The note was first: the file stays, with its one reference.
+        expect(row).toEqual([{ refs: 1, status: "stored" }]);
+        expect(object).not.toBeNull();
+        expect(notes).toEqual([{ id: saved.json.id }]);
+        kept += 1;
+      } else {
+        // The removal was first: there is no file, and no note.
+        expect(saved.status).toBe(400);
+        expect(saved.json.error).toMatchObject(NOT_STORED);
+        expect(row).toEqual([]);
+        expect(object).toBeNull();
+        expect(notes).toEqual([]);
+      }
+    }
+    expect(await namesNoFile(env)).toEqual([]);
+    expect(await noted(env, ann.userId)).toEqual({ notes: kept, counted: kept, keys: kept });
   });
 });

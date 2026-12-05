@@ -7,7 +7,9 @@
 // Compared: status, Location, Content-Type, Cache-Control, whether there is an ETag and its form, the body.
 // Not compared, and why: the ETag's value (another hash, see web.ts), CF-Cache-Status (the platform's cache),
 // and what the transport adds (Date, Connection, Content-Length, Transfer-Encoding, Content-Encoding).
-// Nothing leaves this machine. Exit status 0 when every answer is the same.
+// One difference is meant and is counted apart: a file whose name has no known type has no Content-Type on the
+// platform and "application/octet-stream" here (contentTypeOf in web.ts says why).
+// Nothing leaves this machine. Exit status 0 when every other answer is the same.
 import { spawn } from "node:child_process";
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
@@ -37,12 +39,12 @@ function ask(port, method, path, headers = {}) {
   });
 }
 
-function shown(r) {
+function shown(r, withType = true) {
   const etag = r.headers.etag;
   return JSON.stringify({
     status: r.status,
     location: r.headers.location,
-    "content-type": r.headers["content-type"],
+    "content-type": withType ? r.headers["content-type"] : undefined,
     "cache-control": r.headers["cache-control"],
     etag: etag === undefined ? undefined : /^"[0-9a-f]{32}"$/.test(etag) ? '"<32 hex>"' : etag,
     body: `${r.body.length} bytes ${r.body.subarray(0, 24).toString("base64")}`,
@@ -83,6 +85,7 @@ const app = new WebApp(dir);
 const node = serve({ fetch: (request) => app.fetch(request), port: PORT_NODE, hostname: "127.0.0.1" });
 
 let different = 0;
+let meant = 0;
 try {
   for (let i = 0; ; i++) {
     try {
@@ -96,6 +99,11 @@ try {
   const check = (label, a, b) => {
     const [x, y] = [shown(a), shown(b)];
     if (x === y) return;
+    if (a.headers["content-type"] === undefined && b.headers["content-type"] === "application/octet-stream" && x === shown(b, false)) {
+      meant++;
+      console.log(`AS MEANT  ${label}: no Content-Type on workers, application/octet-stream on node`);
+      return;
+    }
     different++;
     console.log(`DIFFERENT ${label}\n  workers ${x}\n  node    ${y}`);
   };
@@ -111,7 +119,7 @@ try {
       cases.push([]);
     }
   }
-  console.log(`${files.length} files in ${dir}; ${cases.length} requests asked of both; ${different} answered differently`);
+  console.log(`${files.length} files in ${dir}; ${cases.length} requests asked of both; ${different} answered differently; ${meant} with a type only here, as meant`);
 } finally {
   wrangler.kill("SIGTERM");
   node.close();
