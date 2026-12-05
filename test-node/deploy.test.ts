@@ -207,7 +207,10 @@ describe("deploy/upgrade.sh", () => {
     // to the image before, which then runs in the other colour.)
     expect(upgrade.match(/KE_TAG=\$tag"/g)).toHaveLength(1);
     expect(upgrade.match(/^\s*env_write /gm)).toHaveLength(2);
-    expect(upgrade).toContain('env_write "COMPOSE_PROFILES=$(profiles_with "$new")"');
+    // And with it the tag, only when the image that took over is not the one deploy/.env named.
+    expect(upgrade).toContain('back=("COMPOSE_PROFILES=$(profiles_with "$new")")');
+    expect(upgrade).toContain('if [ "$before" != "$was" ]; then back+=("KE_TAG=$before")');
+    expect(upgrade).toContain('env_write "${back[@]}"');
     // The file is never changed where it lies, line by line: a copy, written to the disk, takes its name.
     const commands = upgrade.split("\n").filter((line) => !line.trim().startsWith("#")).join("\n");
     expect(commands).not.toMatch(/sed -i|>> ?"\$envfile"|> ?"\$envfile"/);
@@ -236,7 +239,7 @@ describe("deploy/upgrade.sh", () => {
     const stopFirst = /elif \[ "\$stop_first" = 1 \]; then\n([\s\S]*?)\nelse\n/.exec(upgrade)![1]!;
     expect(stopFirst).toContain('until=$((held_since + stop_first_seconds))');
     // The clock starts where the proxy begins to hold: at the move, before the old one is stopped.
-    expect(stopFirst.indexOf('point "$new"\n    held_since=$SECONDS')).toBeGreaterThan(0);
+    expect(stopFirst).toMatch(/\n    if ! point "\$new"; then\n(      [^\n]*\n)+    fi\n    held_since=\$SECONDS\n/);
     expect(stopFirst.indexOf("held_since=$SECONDS")).toBeLessThan(stopFirst.indexOf('compose stop "core-$old"'));
     const waiting = /\nwait_until_it_answers\(\) \{\n([\s\S]*?)\n\}\n/.exec(upgrade)![1]!;
     expect(waiting).toContain('[ "$(restarts "core-$1")" -ge 2 ]');
@@ -273,6 +276,10 @@ describe("deploy/upgrade.sh", () => {
 const made: string[] = [];
 afterAll(() => made.forEach((d) => rmSync(d, { recursive: true, force: true })));
 const hasCurl = spawnSync("curl", ["--version"]).status === 0;
+// deploy/upgrade.sh and deploy/web.sh take their locks with flock, which the server's host has (util-linux) and a
+// Mac does not. Every test that runs one of the two scripts is skipped where there is no flock, and counted as
+// skipped; on Linux nothing changes.
+const hasFlock = spawnSync("flock", ["--version"]).status === 0;
 /** What a fetch left of its temporary directory, wherever it made it by default. */
 const leftBy = (s: { root: string }) => readdirSync(s.root).filter((f) => f.startsWith(".web-fetch."));
 
@@ -327,17 +334,18 @@ case "$*" in
   "compose "*" up -d "*) exit "\${UP_STATUS:-0}" ;;
   "ps -aq") [ -z "\${PS_IDS:-}" ] || echo "$PS_IDS" ;;
   "inspect --format {{\\$n := .Name}}"*)
-    [ -z "\${INSPECT_DOWN:-}" ] || { echo "Cannot connect to the Docker daemon at unix:///var/run/docker.sock" >&2; exit 1; }
+    [ -z "\${INSPECT_DOWN:-}" ] || { echo "\${INSPECT_SAYS:-Cannot connect to the Docker daemon at unix:///var/run/docker.sock}" >&2; exit 1; }
     shift 3
     failed=0
     for id; do
-      case " \${GONE:-} " in *" $id "*) echo "Error response from daemon: No such object: $id" >&2; failed=1; continue ;; esac
+      case " \${GONE:-} " in *" $id "*) echo "\${GONE_SAYS:-Error response from daemon: No such object}: $id" >&2; failed=1; continue ;; esac
       [ ! -f "$MOUNTS/$id" ] || printf '/name-%s\t%s\n' "$id" "$(cat "$MOUNTS/$id")"
     done
     exit $failed ;;
   "compose "*" ps -a --format "*) echo running ;;
-  "compose "*" ps -a -q "*) echo c1 ;;
-  "inspect --format {{.Config.Image}} "*) echo caddy:2 ;;
+  "compose "*" ps -a -q "*) for svc; do :; done; echo "id-$svc" ;;
+  "inspect --format {{.Config.Image}} id-app") echo caddy:2 ;;
+  "inspect --format {{.Config.Image}} "*) echo keepessence-core:abc1234 ;;
 esac
 exit 0
 `,
@@ -404,7 +412,7 @@ describe("deploy/upgrade.sh --web", () => {
   };
   const acted = (s: Stage) => s.calls().filter((c) => / (up|stop|start|exec|run|reload) /.test(` ${c} `));
 
-  it("after the switch deploy/.env is replaced once, by a copy with all four lines: every other line as it was, the mode kept, values written as they are", () => {
+  it.skipIf(!hasFlock)("after the switch deploy/.env is replaced once, by a copy with all four lines: every other line as it was, the mode kept, values written as they are", () => {
     const s = stage();
     // Other lines hold what sed would read as more than text; a line without a newline at the end; a comment
     // that looks like one of the names.
@@ -432,7 +440,7 @@ describe("deploy/upgrade.sh --web", () => {
     );
   });
 
-  it("a KE_WEB_DIR in deploy/.env that is not a path by the rule of --web is refused before anything is touched", () => {
+  it.skipIf(!hasFlock)("a KE_WEB_DIR in deploy/.env that is not a path by the rule of --web is refused before anything is touched", () => {
     for (const was of ["/srv/x|y", "/srv/x&y", "/srv/web releases/v1", "/srv/web/", "/srv/web/.", "/srv/../web", "web", "/srv/$(id)", "/srv/x\\1"]) {
       const s = stage();
       const env = `KE_TAG=abc1234\nKE_UID=10001\nCOMPOSE_PROFILES=blue\nKE_WEB_DIR=${was}\n`;
@@ -456,7 +464,7 @@ describe("deploy/upgrade.sh --web", () => {
     expect(readFileSync(s.envFile, "utf8")).toBe("KE_TAG=abc1234\nCOMPOSE_PROFILES=green,tunnel\nKE_WEB_DIR=/srv/web-releases/v1.2.3\n");
   });
 
-  it("a deploy/.env that could not be replaced at the end is refused at the start", () => {
+  it.skipIf(!hasFlock)("a deploy/.env that could not be replaced at the end is refused at the start", () => {
     if (process.getuid?.() === 0) return; // root may write anywhere
     const s = stage();
     serving(s, "KE_TAG=abc1234\nCOMPOSE_PROFILES=blue\nKE_WEB_DIR=/srv/web\n");
@@ -466,7 +474,7 @@ describe("deploy/upgrade.sh --web", () => {
     expect(acted(s)).toEqual([]);
   });
 
-  it("deploy/.env keeps its owner and group: a file whoever runs this cannot give to them, or a symbolic link, is refused before anything is touched", () => {
+  it.skipIf(!hasFlock)("deploy/.env keeps its owner and group: a file whoever runs this cannot give to them, or a symbolic link, is refused before anything is touched", () => {
     const env = "KE_TAG=abc1234\nCOMPOSE_PROFILES=blue\nKE_WEB_DIR=/srv/web\n";
     // The copy is given the file's owner and group, by reference, and the script asks whether that worked.
     const ok = stage();
@@ -505,7 +513,7 @@ describe("deploy/upgrade.sh --web", () => {
     expect(readFileSync(kept, "utf8")).toBe(env);
   });
 
-  it("the switch is done and deploy/.env could not be written (a disk that is full): it says so, with what to do, and the same command again writes it", () => {
+  it.skipIf(!hasFlock)("the switch is done and deploy/.env could not be written (a disk that is full): it says so, with what to do, and the same command again writes it", () => {
     const s = stage();
     const env = "KE_TAG=abc1234\nCOMPOSE_PROFILES=blue\nKE_WEB_DIR=/srv/web-releases/v1.2.2\n";
     serving(s, env);
@@ -527,7 +535,7 @@ describe("deploy/upgrade.sh --web", () => {
     expect(readFileSync(s.envFile, "utf8")).toBe("KE_TAG=def5678\nCOMPOSE_PROFILES=blue,tunnel\nKE_WEB_DIR=/srv/web-releases/v1.2.3\nKE_WEB_DIR_BEFORE=/srv/web-releases/v1.2.2\n");
   });
 
-  it("docker refuses to start the new one (the directory is not there): it ends saying that nothing was changed", () => {
+  it.skipIf(!hasFlock)("docker refuses to start the new one (the directory is not there): it ends saying that nothing was changed", () => {
     const s = stage();
     const env = "KE_TAG=abc1234\nCOMPOSE_PROFILES=blue\nKE_WEB_DIR=/srv/web\n";
     serving(s, env);
@@ -540,11 +548,11 @@ describe("deploy/upgrade.sh --web", () => {
     expect(acted(s).filter((c) => c.includes(" stop ")).map((c) => c.trim().split(" ").pop())).toEqual(["core-green"]);
   });
 
-  it("is refused with --stop-first, and for the move from the layout before the proxy, before anything is touched", () => {
+  it.skipIf(!hasFlock)("is refused with --stop-first, and for the move from the layout before the proxy, before anything is touched", () => {
     const refusal = upgrade.indexOf('if [ -n "$web" ] && [ "$stop_first" = 1 ]; then');
     expect(refusal).toBeGreaterThan(upgrade.indexOf("legacy=1; stop_first=1"));
     // Nothing is started, stopped or moved before it: the first of those is further down.
-    for (const act of ["start_new\n", "compose stop", 'point "$new"', "write_upstream \"$new\"\n    #"]) {
+    for (const act of ["start_new\n", "compose stop", 'point "$new"', 'write_upstream "$new" || ']) {
       expect(upgrade.indexOf(act, upgrade.indexOf("\nold=$(live)"))).toBeGreaterThan(refusal);
     }
     const s = stage();
@@ -555,7 +563,7 @@ describe("deploy/upgrade.sh --web", () => {
     expect(readFileSync(s.envFile, "utf8")).toBe(before);
   });
 
-  it("takes an absolute path that is nothing but a path, and says so before anything else", () => {
+  it.skipIf(!hasFlock)("takes an absolute path that is nothing but a path, and says so before anything else", () => {
     const s = stage();
     for (const dir of ["web-releases/v1.2.3", "/srv/web releases/v1", "/srv/x|y", "/srv/x&y", "/srv/$HOME", "/srv/x/", "/", "--stop-first", "/srv/web-releases/v1.2.3/.", "/srv/./web", "/srv/web-releases/../x", "/..", "/srv/.."]) {
       const r = s.run("upgrade.sh", ["--web", dir]);
@@ -606,7 +614,7 @@ describe("deploy/web.sh", () => {
     expect(/^config_files="(.*)"$/m.exec(webScript)![1]!.split(" ")).toEqual(refused);
   });
 
-  it.skipIf(!hasCurl)("fetch: a build whose SHA-256 and content are right is handed over to be put in web-releases/<tag>, as 10001", () => {
+  it.skipIf(!hasCurl || !hasFlock)("fetch: a build whose SHA-256 and content are right is handed over to be put in web-releases/<tag>, as 10001", () => {
     const s = stage();
     const sha = s.release("v1.2.3", BUILD);
     const r = s.run("web.sh", ["fetch", "v1.2.3", `sha256:${sha.toUpperCase()}`]);
@@ -629,7 +637,7 @@ describe("deploy/web.sh", () => {
     expect(check[0]).not.toMatch(/--mount|-v /);
   });
 
-  it.skipIf(!hasCurl)("fetch: works beside web-releases, or where KE_WEB_TMP says, never in the system's temporary directory; what a killed fetch left is removed", () => {
+  it.skipIf(!hasCurl || !hasFlock)("fetch: works beside web-releases, or where KE_WEB_TMP says, never in the system's temporary directory; what a killed fetch left is removed", () => {
     const s = stage();
     const sha = s.release("v1.2.3", BUILD);
     // Left by a fetch that was killed, with a folder nobody may enter.
@@ -650,7 +658,7 @@ describe("deploy/web.sh", () => {
     expect([none.status, none.err]).toEqual([1, expect.stringContaining("KE_WEB_TMP")]);
   });
 
-  it.skipIf(!hasCurl)("fetch: a package larger than the limit, packed or unpacked, is refused before anything of it is unpacked; a folder of mode 000 in it is no obstacle to the checks or to cleaning up", () => {
+  it.skipIf(!hasCurl || !hasFlock)("fetch: a package larger than the limit, packed or unpacked, is refused before anything of it is unpacked; a folder of mode 000 in it is no obstacle to the checks or to cleaning up", () => {
     const s = stage();
     const big = { ...BUILD, "assets/big.bin": "\0".repeat(3 * 1048576) };
     const sha = s.release("v1.2.3", big);
@@ -697,7 +705,7 @@ describe("deploy/web.sh", () => {
     expect(leftBy(closed)).toEqual([]);
   });
 
-  it.skipIf(!hasCurl)("fetch: refuses, before anything is handed over to be put in place, a file with another SHA-256 and a build that is not in order", () => {
+  it.skipIf(!hasCurl || !hasFlock)("fetch: refuses, before anything is handed over to be put in place, a file with another SHA-256 and a build that is not in order", () => {
     const s = stage();
     const refusedFor = (tag: string, files: Record<string, string>, why: RegExp, links?: Record<string, string>) => {
       const r = s.run("web.sh", ["fetch", tag, s.release(tag, files, links)]);
@@ -743,7 +751,7 @@ describe("deploy/web.sh", () => {
     expect(existsSync(join(s.root, "web-releases"))).toBe(false);
   });
 
-  it.skipIf(!hasCurl)("fetch: a version that is there already is refused, not written over", () => {
+  it.skipIf(!hasCurl || !hasFlock)("fetch: a version that is there already is refused, not written over", () => {
     const s = stage();
     const sha = s.release("v1.2.3", BUILD);
     const r = s.run("web.sh", ["fetch", "v1.2.3", sha], { INSTALL_STATUS: "4" });
@@ -755,7 +763,7 @@ describe("deploy/web.sh", () => {
     expect(script.indexOf("exit 4")).toBeLessThan(script.indexOf("cp -R"));
   });
 
-  it("a tag is a version of the web repository and a SHA-256 is 64 hex digits: nothing else gets as far as a download", () => {
+  it.skipIf(!hasFlock)("a tag is a version of the web repository and a SHA-256 is 64 hex digits: nothing else gets as far as a download", () => {
     const s = stage();
     for (const tag of ["1.2.3", "v1.2", "../v1.2.3", "v1.2.3/..", "-v1.2.3", "v1.2.3 x", "latest", ""]) {
       const r = s.run("web.sh", ["fetch", tag, "0".repeat(64)]);
@@ -807,7 +815,7 @@ describe("deploy/web.sh", () => {
   };
   const open = (dir: string) => spawnSync("chmod", ["-R", "u+rwx", dir]);
 
-  it("prune --keep takes a number of one to four digits and nothing else: a number too large to count to removes nothing", () => {
+  it.skipIf(!hasFlock)("prune --keep takes a number of one to four digits and nothing else: a number too large to count to removes nothing", () => {
     const s = stage();
     const dir = releasesOf(s, ["v1.0.0", "v1.0.1", "v1.0.2", "v1.0.3", "v1.0.4", "v1.0.5"]);
     writeFileSync(s.envFile, `${readFileSync(s.envFile, "utf8")}KE_WEB_DIR=${dir}/v1.0.5\nKE_WEB_DIR_BEFORE=${dir}/v1.0.0\n`);
@@ -848,7 +856,7 @@ describe("deploy/web.sh", () => {
     open(dir);
   });
 
-  it("prune removes a symbolic link in web-releases as a link: what it points to keeps its files and its modes", () => {
+  it.skipIf(!hasFlock)("prune removes a symbolic link in web-releases as a link: what it points to keeps its files and its modes", () => {
     const s = stage();
     const dir = releasesOf(s, ["v1.0.0", "v1.0.1"]);
     const served = releasesOf({ ...s, root: join(s.root, "served") }, ["v2.0.0"]);
@@ -874,7 +882,7 @@ describe("deploy/web.sh", () => {
     open(served);
   });
 
-  it.skipIf(!hasCurl)("fetch: a file with holes in it does not get past the limit on what a package unpacks to", () => {
+  it.skipIf(!hasCurl || !hasFlock)("fetch: a file with holes in it does not get past the limit on what a package unpacks to", () => {
     const s = stage();
     // 3 MB as a reader sees it, a few bytes in the package and on the disk: tar writes it as a sparse entry.
     const build = mkdtempSync(join(s.root, "sparse-"));
@@ -899,7 +907,7 @@ describe("deploy/web.sh", () => {
     expect(s.run("web.sh", ["fetch", "v1.2.3", sha], { KE_WEB_MAX_UNPACKED_MB: "4" }).status).toBe(0);
   });
 
-  it.skipIf(!hasCurl)("fetch: KE_WEB_TMP is an absolute path that is nothing but a path, and is refused before anything is looked at or downloaded", () => {
+  it.skipIf(!hasCurl || !hasFlock)("fetch: KE_WEB_TMP is an absolute path that is nothing but a path, and is refused before anything is looked at or downloaded", () => {
     const s = stage();
     const sha = s.release("v1.2.3", BUILD);
     for (const dir of ["a,b", "a b"]) mkdirSync(join(s.root, dir));
@@ -915,7 +923,7 @@ describe("deploy/web.sh", () => {
     for (const ignore of [".gitignore", ".dockerignore"]) expect(readFileSync(ignore, "utf8")).toContain("deploy/.web-fetch.*\n");
   });
 
-  it.skipIf(!hasCurl)("fetch: the temporary directory of a fetch that is at work is not taken for one left behind: two deployments may share KE_WEB_TMP", async () => {
+  it.skipIf(!hasCurl || !hasFlock)("fetch: the temporary directory of a fetch that is at work is not taken for one left behind: two deployments may share KE_WEB_TMP", async () => {
     const s = stage();
     const sha = s.release("v1.2.3", BUILD);
     const shared = join(s.root, "shared-tmp");
@@ -935,7 +943,7 @@ describe("deploy/web.sh", () => {
     }
   });
 
-  it("list and prune: a container that is gone between the listing and the question is left out; when docker cannot be asked, nothing is removed", () => {
+  it.skipIf(!hasFlock)("list and prune: a container that is gone between the listing and the question is left out; when docker cannot be asked, nothing is removed", () => {
     const s = stage();
     const dir = releasesOf(s, ["v1.0.0", "v1.0.1", "v1.0.2"]);
     writeFileSync(s.envFile, `${readFileSync(s.envFile, "utf8")}KE_WEB_DIR=${dir}/v1.0.2\n`);
@@ -950,6 +958,17 @@ describe("deploy/web.sh", () => {
     const dry = s.run("web.sh", ["prune", "--keep", "0", "--dry-run"], { ...real, GONE: "c2" });
     expect([dry.status, dry.err]).toEqual([0, ""]);
     expect(dry.out.split("\n").filter((l) => /^(keep|remove) /.test(l))).toEqual(["keep    v1.0.2 (deploy/.env names it)", "remove  v1.0.1", "keep    v1.0.0 (mounted by name-c1)"]);
+
+    // The other wordings docker has for a container that is gone (the last is docker 29's, in small letters).
+    for (const says of ["Error response from daemon: No such container", "error: no such object"]) {
+      const gone = s.run("web.sh", ["prune", "--keep", "0", "--dry-run"], { ...real, GONE: "c2", GONE_SAYS: says });
+      expect([says, gone.status, gone.err]).toEqual([says, 0, ""]);
+    }
+    // "no such" of anything else is not a container that is gone: the socket is not there, the question was not answered.
+    const socket = s.run("web.sh", ["prune", "--keep", "0"], { ...real, INSPECT_DOWN: "1", INSPECT_SAYS: "error during connect: dial unix /var/run/docker.sock: connect: no such file or directory" });
+    expect(socket.status).toBe(1);
+    expect(socket.err).toContain("could not ask docker what container c1 has mounted (error during connect: dial unix /var/run/docker.sock: connect: no such file or directory): nothing was removed");
+    expect(readdirSync(dir).sort()).toEqual(["v1.0.0", "v1.0.1", "v1.0.2"]);
 
     // docker does not answer at all: which directory is mounted is not known, so none goes.
     for (const command of [["prune", "--keep", "0"], ["list"]]) {
@@ -967,7 +986,7 @@ describe("deploy/web.sh", () => {
     open(dir);
   });
 
-  it("a directory is told by the last part of its path, so no path with a part that is . or .. is taken: not for web-releases either", () => {
+  it.skipIf(!hasFlock)("a directory is told by the last part of its path, so no path with a part that is . or .. is taken: not for web-releases either", () => {
     const s = stage();
     for (const releases of ["/srv/web-releases/.", "/srv/../web-releases", "/srv/./web-releases", "/srv/web-releases/"]) {
       const r = s.run("web.sh", ["list"], { KE_WEB_RELEASES: releases });
@@ -987,5 +1006,524 @@ describe("deploy/Dockerfile", () => {
     expect(image).toMatch(/^node:26\.\d+\.\d+-bookworm-slim$/);
     const named = [...new Set(steps.match(/node:[0-9][0-9A-Za-z.-]*/g))];
     expect(named).toEqual([image]);
+  });
+});
+
+// upgrade.sh run for real, in a copy of deploy/ in a temporary directory, against a stand-in for `docker` that
+// keeps, in files, which services have a container, in which state and on which image, writes down how it was
+// called, and refuses what a test tells it to refuse. What the real docker does is walked on a machine with
+// docker (the pull request says how).
+const stages: string[] = [];
+afterAll(() => stages.forEach((d) => rmSync(d, { recursive: true, force: true })));
+
+const STAND_IN = `#!/bin/sh
+S=$STAGE/state
+printf 'KE_TAG=%s %s\\n' "\${KE_TAG:-}" "$*" >> "$STAGE/docker-calls"
+refuse() { echo "Error response from daemon: $1" >&2; exit 1; }
+among() { case " $1 " in *" $2 "* | *" all "*) return 0 ;; esac; return 1; }
+for svc; do :; done
+put() { echo "$2" > "$S/$1.state"; [ -z "\${3:-}" ] || echo "$3" > "$S/$1.image"; }
+case "$*" in
+  "image inspect keepessence-core:"*) among "\${NO_IMAGE:-}" "\${3#keepessence-core:}" && exit 1 ;;
+  "inspect --format {{.Config.Image}} "*) cat "$S/\${4#id-}.image" ;;
+  "inspect --format {{.RestartCount}} "*) echo 0 ;;
+  "compose "*" ps -a --format {{.State}} "*) [ -f "$S/$svc.state" ] && cat "$S/$svc.state" ;;
+  "compose "*" ps -a -q "*) [ -f "$S/$svc.state" ] && echo "id-$svc" ;;
+  "compose "*" up --no-start "*)
+    [ -z "\${REFUSE_MAKE:-}" ] || refuse 'invalid mount config for type "bind": bind source path does not exist: /srv/not-there'
+    put "$svc" created "keepessence-core:$KE_TAG" ;;
+  "compose "*"/layout-before.yml "*" up -d "*)
+    [ -z "\${REFUSE_BEFORE:-}" ] || refuse "the layout before is refused"
+    put app running "keepessence-core:$KE_TAG" ;;
+  "compose "*" up -d --no-deps app")
+    [ -z "\${REFUSE_PROXY:-}" ] || refuse "driver failed programming external connectivity: port is already allocated"
+    put app running caddy:2.11.9-alpine ;;
+  "compose "*" up -d "*)
+    # As docker does: the container is made anew, and it is the start that is refused.
+    among "\${REFUSE_START:-}" "$KE_TAG" && { put "$svc" created "keepessence-core:$KE_TAG"; [ -z "\${BLOCK_UPSTREAM_AT_REFUSAL:-}" ] || mkdir -p "$BLOCK_UPSTREAM_AT_REFUSAL"; refuse "failed to set up container networking"; }
+    put "$svc" running "keepessence-core:$KE_TAG" ;;
+  "compose "*" stop "*) [ -f "$S/$svc.state" ] && [ "$(cat "$S/$svc.state")" != created ] && put "$svc" exited ;;
+  "compose "*" rm -f "*) rm -f "$S/$svc.state" "$S/$svc.image" ;;
+  "compose "*" start "*)
+    [ -z "\${REFUSE_AGAIN:-}" ] || refuse "cannot start it again"
+    put "$svc" running ;;
+  "compose "*" exec -T app caddy reload "*)
+    echo x >> "$S/reloads"
+    [ -z "\${RELOAD_REFUSED_FROM:-}" ] || [ "$(wc -l < "$S/reloads")" -lt "$RELOAD_REFUSED_FROM" ] || exit 1 ;;
+  "compose "*" exec -T "*" node -e "*)
+    while [ "$1" != -T ]; do shift; done
+    [ "$(cat "$S/$2.state" 2> /dev/null)" = running ] || exit 1
+    image=$(cat "$S/$2.image")
+    among "\${SILENT:-}" "\${image#keepessence-core:}" && exit 1 ;;
+  "compose "*" exec -T app wget "*)
+    echo x >> "$S/asked-through-the-proxy"
+    [ "$(wc -l < "$S/asked-through-the-proxy")" -gt "\${PROXY_SILENT_FOR:-0}" ] || exit 1 ;;
+  "compose "*" run --rm --no-deps -T app caddy validate "*) [ -z "\${REFUSE_PROXY_CHECK:-}" ] || refuse "pull access denied for caddy" ;;
+esac
+exit 0
+`;
+
+interface UpgradeStage {
+  envFile: string;
+  upstream: () => string | null;
+  /** Every call of the stand-in docker that does something (not the ones that only ask), as `KE_TAG=… arguments` without the compose flags. */
+  acts: () => string[];
+  state: (service: string) => string;
+  image: (service: string) => string;
+  run: (args: string[], more?: Record<string, string>) => { status: number | null; out: string; err: string };
+}
+
+/** `serving`: the colour that serves on abc1234 behind the proxy. `before`: the layout before the proxy, `app` on abc1234. */
+function upgradeStage(layout: "blue" | "green" | "before"): UpgradeStage {
+  const root = mkdtempSync(join(tmpdir(), "ke-test-upgrade-"));
+  stages.push(root);
+  for (const d of ["deploy/proxy", "bin", "state"]) mkdirSync(join(root, d), { recursive: true });
+  for (const f of ["upgrade.sh", "layout-before.yml", "docker-compose.yml", "proxy/Caddyfile"]) copyFileSync(join("deploy", f), join(root, "deploy", f));
+  chmodSync(join(root, "deploy/upgrade.sh"), 0o755);
+  writeFileSync(join(root, "bin/docker"), STAND_IN);
+  chmodSync(join(root, "bin/docker"), 0o755);
+  const envFile = join(root, "deploy/.env");
+  writeFileSync(join(root, "deploy/app.env"), "");
+  const put = (service: string, state: string, image: string) => {
+    writeFileSync(join(root, "state", `${service}.state`), `${state}\n`);
+    writeFileSync(join(root, "state", `${service}.image`), `${image}\n`);
+  };
+  if (layout === "before") {
+    writeFileSync(envFile, "KE_TAG=abc1234\nKE_UID=10001\n");
+    put("app", "running", "keepessence-core:abc1234");
+  } else {
+    writeFileSync(envFile, `KE_TAG=abc1234\nKE_UID=10001\nCOMPOSE_PROFILES=${layout}\n`);
+    put("app", "running", "caddy:2.11.9-alpine");
+    put(`core-${layout}`, "running", "keepessence-core:abc1234");
+    writeFileSync(join(root, "deploy/proxy/upstream"), `to core-${layout}:8801\n`);
+  }
+  const read = (file: string) => (existsSync(join(root, file)) ? readFileSync(join(root, file), "utf8") : null);
+  return {
+    envFile,
+    upstream: () => read("deploy/proxy/upstream"),
+    acts: () =>
+      (read("docker-calls") ?? "")
+        .split("\n")
+        .filter((c) => / (up|stop|start|run|reload|rm) /.test(`${c} `))
+        .map((c) => c.replace(/compose -f \S*\/(\S+) --env-file \S+/, (_, file: string) => (file === "docker-compose.yml" ? "compose" : `compose[${file}]`)).replace(/ node -e .*/, " node")),
+    state: (service) => (read(`state/${service}.state`) ?? "").trim(),
+    image: (service) => (read(`state/${service}.image`) ?? "").trim(),
+    run: (args, more = {}) => {
+      const r = spawnSync("bash", [join(root, "deploy/upgrade.sh"), ...args], {
+        encoding: "utf8",
+        env: { PATH: `${join(root, "bin")}:${process.env.PATH}`, STAGE: root, KE_UPGRADE_DRAIN: "0", ...more },
+      });
+      return { status: r.status, out: r.stdout, err: r.stderr };
+    },
+  };
+}
+
+describe("deploy/upgrade.sh --stop-first, when docker refuses the new one", () => {
+  it.skipIf(!hasFlock)("what docker would not make is found before anything is stopped: nothing is changed", () => {
+    const s = upgradeStage("blue");
+    const env = readFileSync(s.envFile, "utf8");
+    const r = s.run(["--stop-first", "def5678"], { REFUSE_MAKE: "1" });
+    expect(r.status).toBe(1);
+    expect(r.err).toContain("bind source path does not exist");
+    expect(r.err).toContain("docker would not make core-green on def5678");
+    expect(r.err).toContain("Nothing was stopped and nothing was changed: core-blue (abc1234) serves");
+    // Asked once, on the new tag; nothing else was done.
+    expect(s.acts()).toEqual(["KE_TAG=def5678 compose up --no-start --no-deps --force-recreate core-green"]);
+    expect([s.state("core-blue"), s.upstream(), readFileSync(s.envFile, "utf8")]).toEqual(["running", "to core-blue:8801\n", env]);
+    // The same command again says the same: core-blue serves, and it does.
+    expect(s.run(["--stop-first", "def5678"], { REFUSE_MAKE: "1" }).err).toContain("core-blue (abc1234) serves");
+  });
+
+  it("the check comes before the proxy is moved and before the old one is stopped, in the script's text", () => {
+    const stopFirst = /elif \[ "\$stop_first" = 1 \]; then\n([\s\S]*?)\nelse\n/.exec(upgrade)![1]!;
+    expect(stopFirst.indexOf("can_be_made ||")).toBeGreaterThanOrEqual(0);
+    for (const act of ['point "$new"', "compose stop", 'write_upstream "$new"', "start_new"]) {
+      expect(stopFirst.indexOf(act)).toBeGreaterThan(stopFirst.indexOf("can_be_made ||"));
+    }
+    expect(stopFirst.indexOf("proxy_can_be_made ||")).toBeLessThan(stopFirst.indexOf("compose stop"));
+    // No start in that branch can end the script by itself: each is asked whether it worked.
+    expect(stopFirst).not.toMatch(/^\s*(start_new|compose up[^\n]*)$/m);
+    expect(stopFirst).toContain("if ! start_new; then");
+    expect(stopFirst).toContain("if ! compose up -d --no-deps app; then");
+  });
+
+  it.skipIf(!hasFlock)("docker refuses to start the new image: the image before is started in its place, as when the new one does not answer", () => {
+    const s = upgradeStage("blue");
+    const r = s.run(["--stop-first", "def5678"], { REFUSE_START: "def5678" });
+    expect(r.status).toBe(1);
+    expect(r.err).toContain("failed to set up container networking");
+    expect(r.err).toContain("core-green on def5678 could not be started (what docker said is above). core-green now runs the image that served before (abc1234) and answers");
+    expect([s.state("core-green"), s.image("core-green"), s.state("core-blue"), s.upstream()]).toEqual(["running", "keepessence-core:abc1234", "exited", "to core-green:8801\n"]);
+    expect(readFileSync(s.envFile, "utf8")).toBe("KE_TAG=abc1234\nKE_UID=10001\nCOMPOSE_PROFILES=green\n");
+    expect(s.acts().slice(1)).toEqual([
+      "KE_TAG=def5678 compose exec -T app caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile",
+      "KE_TAG=def5678 compose stop core-blue",
+      "KE_TAG=def5678 compose up -d --no-deps --force-recreate core-green",
+      "KE_TAG=abc1234 compose up -d --no-deps --force-recreate core-green",
+    ]);
+  });
+
+  for (const [what, more, said] of [
+    ["docker starts it on neither image", { REFUSE_START: "all" }, "core-green on def5678 could not be started (what docker said is above), and on abc1234 it could not be started (what docker said is above)"],
+    ["it answers on neither image", { SILENT: "def5678", REFUSE_START: "abc1234", KE_UPGRADE_WAIT: "1" }, "core-green on def5678 did not answer in time, and on abc1234 it could not be started (what docker said is above)"],
+  ] as const) {
+    it.skipIf(!hasFlock)(`${what}: the proxy goes back to the old colour, which is started again as it was; deploy/.env is as it was`, () => {
+      const s = upgradeStage("blue");
+      const env = readFileSync(s.envFile, "utf8");
+      const r = s.run(["--stop-first", "def5678"], more);
+      expect(r.status).toBe(1);
+      expect(r.err).toContain(said);
+      expect(r.err).toContain("The proxy is back on core-blue, which is started again as it was and answers");
+      expect(r.err).toContain("the requests held meanwhile were answered 502. deploy/.env is unchanged");
+      expect(r.err).not.toContain("NOTHING SERVES");
+      expect([s.state("core-blue"), s.image("core-blue"), s.upstream(), readFileSync(s.envFile, "utf8")]).toEqual(["running", "keepessence-core:abc1234", "to core-blue:8801\n", env]);
+      // The new colour's container was last made for a start docker refused: it never ran, and is gone.
+      expect(s.state("core-green")).toBe("");
+      expect(s.acts()).toContain("KE_TAG=def5678 compose rm -f core-green");
+      // The proxy first, then the old one: what arrives in between is held for it.
+      const acts = s.acts();
+      const back = acts.lastIndexOf("KE_TAG=def5678 compose exec -T app caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile");
+      expect(acts.slice(back)).toEqual([acts[back], "KE_TAG=def5678 compose start core-blue"]);
+      expect(acts.filter((c) => c.includes("caddy reload"))).toHaveLength(2);
+      // Run again with nothing corrected: it begins by saying what is true, and ends the same way.
+      const again = s.run(["--stop-first", "def5678"], more);
+      expect(again.out).toContain("core-blue (abc1234) serves. Stop first");
+      expect([again.status, s.state("core-blue"), s.upstream(), readFileSync(s.envFile, "utf8")]).toEqual([1, "running", "to core-blue:8801\n", env]);
+    });
+  }
+
+  it.skipIf(!hasFlock)("says that nothing serves only when that is so: the old colour could not be started again either", () => {
+    const s = upgradeStage("green");
+    const r = s.run(["--stop-first", "def5678"], { REFUSE_START: "all", REFUSE_AGAIN: "1" });
+    expect(r.status).toBe(1);
+    expect(r.err).toContain("The proxy was sent back to core-green, and core-green could not be started again. NOTHING SERVES");
+    expect(s.upstream()).toBe("to core-green:8801\n");
+  });
+
+  it.skipIf(!hasFlock)("says that the old colour is started again and answers only after a request through the proxy was answered 200", () => {
+    // The proxy does not answer the first two times it is asked (it is still looking for the colour that was stopped).
+    const s = upgradeStage("blue");
+    const r = s.run(["--stop-first", "def5678"], { REFUSE_START: "all", PROXY_SILENT_FOR: "2" });
+    expect(r.status).toBe(1);
+    expect(r.err).toContain("The proxy is back on core-blue, which is started again as it was and answers");
+    expect(readFileSync(s.envFile.replace(/deploy\/\.env$/, "state/asked-through-the-proxy"), "utf8")).toBe("x\nx\nx\n");
+    // And when it never does within the wait: that is not "answers".
+    const t = upgradeStage("blue");
+    const never = t.run(["--stop-first", "def5678"], { REFUSE_START: "all", PROXY_SILENT_FOR: "999", KE_UPGRADE_WAIT: "2" });
+    expect(never.status).toBe(1);
+    expect(never.err).not.toContain("started again as it was and answers");
+    expect(never.err).toContain("The proxy was sent back to core-blue, and core-blue answers in its container, but no request through the proxy was answered 200 in time (see 'logs app'). NOTHING SERVES");
+    // A new colour that ran and did not answer (on the image before too, here) stays, stopped, for its log.
+    const ran = upgradeStage("blue");
+    ran.run(["--stop-first", "def5678"], { SILENT: "all", KE_UPGRADE_WAIT: "1" });
+    expect([ran.state("core-green"), ran.acts().some((c) => c.includes(" rm "))]).toEqual(["exited", false]);
+    const back = /\nback_on_the_old_one\(\) \{\n([\s\S]*?)\n\}\n/.exec(upgrade)![1]!;
+    expect(back.indexOf('answers_through_the_proxy "$until"')).toBeGreaterThan(back.indexOf('wait_until_it_answers "$old" "$until"'));
+    // The image before, in the new colour's place, is asked the same way, after it answers in its container.
+    const image = /\nback_on_the_image_before\(\) \{\n([\s\S]*?)\n\}\n/.exec(upgrade)![1]!;
+    expect(image.indexOf('answers_through_the_proxy "$until"')).toBeGreaterThan(image.indexOf('wait_until_it_answers "$new" "$until"'));
+    expect(upgrade).toContain("answers_through_the_proxy() {\n  until through_the_proxy; do");
+  });
+});
+
+describe("deploy/upgrade.sh, either way of upgrading, when the colour the proxy is on was not running", () => {
+  it.skipIf(!hasFlock)("it is not said to serve: not at the start, and not at the end when the new one does not come up beside it (the overlap)", () => {
+    for (const args of [["--stop-first", "def5678"], ["def5678"]]) {
+      const s = upgradeStage("blue");
+      writeFileSync(s.envFile.replace(/deploy\/\.env$/, "state/core-blue.state"), "exited\n");
+      const r = s.run(args);
+      expect(r.out).not.toContain("serves.");
+      expect(r.out).toContain("the proxy is on core-blue, which is not running (exited): nothing serves now.");
+      expect([r.status, s.state("core-green"), s.upstream()]).toEqual([0, "running", "to core-green:8801\n"]);
+      expect(readFileSync(s.envFile, "utf8")).toBe("KE_TAG=def5678\nKE_UID=10001\nCOMPOSE_PROFILES=green\n");
+    }
+    // And when the new one does not come up beside it, the end does not say that it served all along.
+    const s = upgradeStage("blue");
+    writeFileSync(s.envFile.replace(/deploy\/\.env$/, "state/core-blue.state"), "exited\n");
+    const r = s.run(["def5678"], { SILENT: "def5678", KE_UPGRADE_WAIT: "1" });
+    expect(r.status).toBe(1);
+    expect(r.err).not.toContain("served all along");
+    expect(r.err).toContain("core-blue was not running when this began and still is not: NOTHING SERVES, as before this run");
+    // The same when docker refuses to start the new one beside it.
+    const t = upgradeStage("blue");
+    writeFileSync(t.envFile.replace(/deploy\/\.env$/, "state/core-blue.state"), "exited\n");
+    const refused = t.run(["def5678"], { REFUSE_START: "def5678" });
+    expect(refused.status).toBe(1);
+    expect(refused.err).not.toContain("served all along");
+    expect(refused.err).toContain("core-green could not be started on def5678 (what docker said is above");
+    expect(refused.err).toContain("core-blue was not running when this began and still is not: NOTHING SERVES, as before this run");
+    expect(readFileSync(t.envFile, "utf8")).toBe("KE_TAG=abc1234\nKE_UID=10001\nCOMPOSE_PROFILES=blue\n");
+  });
+});
+
+describe("deploy/upgrade.sh: the image before is the one the container has, and the proxy's file names the colour the proxy is on", () => {
+  const RELOAD = "compose exec -T app caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile";
+
+  it.skipIf(!hasFlock)("deploy/.env names another tag than the one that serves: the image started in the new one's place is the container's, and KE_TAG is set to it", () => {
+    const s = upgradeStage("blue");
+    writeFileSync(s.envFile, "KE_TAG=zzz9999\nKE_UID=10001\nCOMPOSE_PROFILES=blue\n");
+    // The image deploy/.env names is not even on this machine: nothing asks for it.
+    const r = s.run(["--stop-first", "def5678"], { REFUSE_START: "def5678", NO_IMAGE: "zzz9999" });
+    expect(r.status).toBe(1);
+    expect(r.out).toContain("core-blue (abc1234) serves (KE_TAG of deploy/.env says zzz9999; the container is what counts). Stop first");
+    expect(r.err).toContain("core-green now runs the image that served before (abc1234) and answers");
+    expect(r.err).toContain("KE_TAG of deploy/.env, which said zzz9999, now says abc1234. If def5678 ran a migration before it failed, abc1234 is now on the changed database");
+    expect([s.state("core-green"), s.image("core-green")]).toEqual(["running", "keepessence-core:abc1234"]);
+    expect(s.acts().at(-1)).toBe("KE_TAG=abc1234 compose up -d --no-deps --force-recreate core-green");
+    expect(readFileSync(s.envFile, "utf8")).toBe("KE_TAG=abc1234\nKE_UID=10001\nCOMPOSE_PROFILES=green\n");
+    expect(s.acts().some((c) => c.includes("zzz9999"))).toBe(false);
+
+    // The overlap says the container's tag too, when the new one is refused beside it.
+    const o = upgradeStage("blue");
+    writeFileSync(o.envFile, "KE_TAG=zzz9999\nKE_UID=10001\nCOMPOSE_PROFILES=blue\n");
+    const refused = o.run(["def5678"], { REFUSE_START: "def5678" });
+    expect(refused.err).toContain("core-blue (abc1234) served all along; nothing was changed");
+    expect(readFileSync(o.envFile, "utf8")).toBe("KE_TAG=zzz9999\nKE_UID=10001\nCOMPOSE_PROFILES=blue\n");
+    // The container docker refused to start is not left behind.
+    expect([o.state("core-green"), o.acts().at(-1)]).toEqual(["", "KE_TAG=def5678 compose rm -f core-green"]);
+
+    // The move from the layout before the proxy: the image app had, behind the proxy and as app alike.
+    const l = upgradeStage("before");
+    writeFileSync(l.envFile, "KE_TAG=zzz9999\nKE_UID=10001\n");
+    const moved = l.run(["def5678"], { REFUSE_START: "def5678", NO_IMAGE: "zzz9999" });
+    expect(moved.err).toContain("core-blue now runs the image that served before (abc1234) and answers");
+    expect([l.state("core-blue"), l.image("core-blue")]).toEqual(["running", "keepessence-core:abc1234"]);
+    expect(readFileSync(l.envFile, "utf8")).toBe("KE_TAG=abc1234\nKE_UID=10001\nCOMPOSE_PROFILES=blue\n");
+  });
+
+  it.skipIf(!hasFlock)("the colour the proxy is on has no container: there is no image before, and the end says so instead of naming KE_TAG", () => {
+    const s = upgradeStage("blue");
+    for (const f of ["state", "image"]) rmSync(s.envFile.replace(/deploy\/\.env$/, `state/core-blue.${f}`));
+    const r = s.run(["--stop-first", "def5678"], { REFUSE_START: "def5678", REFUSE_AGAIN: "1" });
+    expect(r.status).toBe(1);
+    expect(r.out).toContain("the proxy is on core-blue, which is not running (it has no container): nothing serves now.");
+    expect(r.err).toContain("core-green on def5678 could not be started (what docker said is above), and the image before has no container to say which image that was.");
+    // Nothing was started on the tag of deploy/.env in its place.
+    expect(s.acts().filter((c) => c.startsWith("KE_TAG=abc1234 "))).toEqual([]);
+  });
+
+  it.skipIf(!hasFlock)("stop first, and the proxy refuses the move: its file names the old colour again, nothing was stopped, and the container made for the check is gone", () => {
+    const s = upgradeStage("blue");
+    const env = readFileSync(s.envFile, "utf8");
+    const r = s.run(["--stop-first", "def5678"], { RELOAD_REFUSED_FROM: "1" });
+    expect(r.status).toBe(1);
+    expect(r.err).toContain("the proxy did not take core-green as its upstream (see 'logs app'). Nothing was stopped and nothing was changed: core-blue (abc1234) serves");
+    expect([s.upstream(), s.state("core-blue"), s.state("core-green"), readFileSync(s.envFile, "utf8")]).toEqual(["to core-blue:8801\n", "running", "", env]);
+    expect(s.acts()).toEqual(["KE_TAG=def5678 compose up --no-start --no-deps --force-recreate core-green", `KE_TAG=def5678 ${RELOAD}`, "KE_TAG=def5678 compose rm -f core-green"]);
+    expect(s.run(["--live"]).out).toBe("core-blue\n");
+    // The next run goes the same way round: blue is the old one, green the new one.
+    const again = s.run(["--stop-first", "def5678"]);
+    expect([again.status, s.upstream(), s.state("core-blue"), s.image("core-green")]).toEqual([0, "to core-green:8801\n", "exited", "keepessence-core:def5678"]);
+  });
+
+  it.skipIf(!hasFlock)("the overlap, and the proxy refuses the move: the new one is stopped again, the file names the old colour, which served all along", () => {
+    const s = upgradeStage("green");
+    const env = readFileSync(s.envFile, "utf8");
+    const r = s.run(["def5678"], { RELOAD_REFUSED_FROM: "1" });
+    expect(r.status).toBe(1);
+    expect(r.err).toContain("core-blue on def5678 answers, but the proxy did not take core-blue as its upstream (see 'logs app'). core-blue is stopped again. core-green (abc1234) served all along; nothing was changed");
+    expect([s.upstream(), s.state("core-green"), s.state("core-blue"), readFileSync(s.envFile, "utf8")]).toEqual(["to core-green:8801\n", "running", "exited", env]);
+    expect(s.acts().at(-1)).toBe("KE_TAG=def5678 compose stop core-blue");
+    expect(s.acts().some((c) => c.endsWith("stop core-green"))).toBe(false);
+  });
+
+  it.skipIf(!hasFlock)("the proxy took the move and refuses the way back: its file names the colour it is still on, and the end says that nothing serves", () => {
+    const s = upgradeStage("blue");
+    const r = s.run(["--stop-first", "def5678"], { REFUSE_START: "all", RELOAD_REFUSED_FROM: "2" });
+    expect(r.status).toBe(1);
+    expect(r.err).toContain("The proxy was sent back to core-blue, and core-blue answers, but the proxy did not take core-blue as its upstream (see 'logs app') and is still on core-green. NOTHING SERVES");
+    expect([s.upstream(), s.state("core-blue")]).toEqual(["to core-green:8801\n", "running"]);
+    expect(s.run(["--live"]).out).toBe("core-green\n");
+  });
+
+  it.skipIf(!hasFlock)("the proxy's file cannot be written: the proxy is not taken to have moved, nothing that serves is stopped, and the end says so", () => {
+    // Two ways of not being written: deploy/proxy has no write permission (root writes all the same, so not as
+    // root), and the name of the copy is taken by a directory (which stops root too). A full disk is the second
+    // kind: the copy cannot be written whole, and the file is not replaced by it.
+    const ways: [string, (proxy: string) => void, (proxy: string) => void][] = [["a copy that cannot be made", (d) => mkdirSync(join(d, "upstream.new")), (d) => rmSync(join(d, "upstream.new"), { recursive: true })]];
+    if (process.getuid?.() !== 0) ways.push(["no write permission", (d) => chmodSync(d, 0o555), (d) => chmodSync(d, 0o755)]);
+    const WHY = /the proxy was not moved: \S+\/deploy\/proxy\/upstream could not be written \(is \S+\/deploy\/proxy writable by \S+\? is the disk full\? what failed is above\)/;
+    for (const [way, close, open] of ways) {
+      for (const args of [["def5678"], ["--stop-first", "def5678"]]) {
+        const s = upgradeStage("blue");
+        const proxy = s.envFile.replace(/\.env$/, "proxy");
+        const env = readFileSync(s.envFile, "utf8");
+        close(proxy);
+        const r = s.run(args);
+        const told = `${way}, ${args.join(" ")}`;
+        expect(r.status, told).toBe(1);
+        expect(r.err, told).toMatch(WHY);
+        expect(r.err, told).toContain(args.length === 1 ? "core-green is stopped again. core-blue (abc1234) served all along; nothing was changed" : "Nothing was stopped and nothing was changed: core-blue (abc1234) serves");
+        expect(r.out + r.err, told).not.toContain("done:");
+        // The old colour runs, the file names it, the proxy was asked nothing, deploy/.env is as it was.
+        expect([s.state("core-blue"), s.upstream(), readFileSync(s.envFile, "utf8")], told).toEqual(["running", "to core-blue:8801\n", env]);
+        expect(s.acts().filter((c) => c.includes("reload") || c.endsWith("stop core-blue")), told).toEqual([]);
+        expect(s.state("core-green"), told).toBe(args.length === 1 ? "exited" : "");
+        // With the file writable again the same command goes through.
+        open(proxy);
+        const again = s.run(args);
+        expect([again.status, s.upstream(), s.state("core-blue"), s.state("core-green")], told).toEqual([0, "to core-green:8801\n", "exited", "running"]);
+      }
+      // The move from the layout before the proxy: asked before app is stopped.
+      const l = upgradeStage("before");
+      const proxy = l.envFile.replace(/\.env$/, "proxy");
+      close(proxy);
+      const r = l.run(["def5678"]);
+      expect(r.status, way).toBe(1);
+      expect(r.err, way).toMatch(WHY);
+      expect(r.err, way).toContain("Nothing was stopped: app (keepessence-core:abc1234) serves as before");
+      expect([l.state("app"), l.image("app"), l.state("core-blue"), l.upstream()], way).toEqual(["running", "keepessence-core:abc1234", "", null]);
+      expect(l.acts().filter((c) => c.includes(" stop ")), way).toEqual([]);
+      open(proxy);
+    }
+  });
+
+  it.skipIf(!hasFlock)("the way back to the old colour, and the file cannot be written back: the end says that the proxy was not moved and that nothing serves", () => {
+    const s = upgradeStage("blue");
+    const proxy = s.envFile.replace(/\.env$/, "proxy");
+    // The copy's name is taken once the new colour is refused: the move there was written, the move back is not.
+    const r = s.run(["--stop-first", "def5678"], { REFUSE_START: "all", BLOCK_UPSTREAM_AT_REFUSAL: join(proxy, "upstream.new") });
+    expect(r.status).toBe(1);
+    expect(r.err).toMatch(/The proxy was sent back to core-blue, and core-blue answers, but the proxy was not moved: \S+ could not be written \([^)]*\) and is still on core-green\. NOTHING SERVES/);
+    expect([s.upstream(), s.run(["--live"]).out]).toEqual(["to core-green:8801\n", "core-green\n"]);
+    expect(s.acts().filter((c) => c.includes("reload")).length).toBe(1);
+  });
+
+  it.skipIf(!hasFlock)("a run killed between moving the proxy and starting the new colour: the same command again goes through, and the container that was made and never started is not left beside it", () => {
+    const s = upgradeStage("blue");
+    const root = s.envFile.replace(/deploy\/\.env$/, "");
+    // As the killed run left it: the proxy's file names green, green's container was made and not started, blue still runs.
+    writeFileSync(join(root, "deploy/proxy/upstream"), "to core-green:8801\n");
+    writeFileSync(join(root, "state/core-green.state"), "created\n");
+    writeFileSync(join(root, "state/core-green.image"), "keepessence-core:def5678\n");
+    const r = s.run(["--stop-first", "def5678"]);
+    expect(r.status).toBe(0);
+    expect(r.out).toContain("the proxy is on core-green, which is not running (created): nothing serves now");
+    expect([s.upstream(), s.state("core-blue"), s.image("core-blue"), s.state("core-green")]).toEqual(["to core-blue:8801\n", "running", "keepessence-core:def5678", ""]);
+    expect(s.acts().at(-1)).toBe("KE_TAG=def5678 compose rm -f core-green");
+    // A colour that ran and was stopped stays: it is the way back.
+    const t = upgradeStage("blue");
+    expect(t.run(["def5678"]).status).toBe(0);
+    expect([t.state("core-blue"), t.acts().some((c) => c.includes(" rm "))]).toEqual(["exited", false]);
+  });
+
+  it.skipIf(!hasFlock)("says that the image before took over and answers only after a request through the proxy was answered 200", () => {
+    const s = upgradeStage("blue");
+    const r = s.run(["--stop-first", "def5678"], { REFUSE_START: "def5678", PROXY_SILENT_FOR: "2" });
+    expect(r.status).toBe(1);
+    expect(r.err).toContain("core-green now runs the image that served before (abc1234) and answers");
+    expect(readFileSync(s.envFile.replace(/deploy\/\.env$/, "state/asked-through-the-proxy"), "utf8")).toBe("x\nx\nx\n");
+    // Never a 200 through the proxy: that is not "answers". The way back goes on to the old colour, and says what it found there.
+    const t = upgradeStage("blue");
+    const never = t.run(["--stop-first", "def5678"], { REFUSE_START: "def5678", PROXY_SILENT_FOR: "999", KE_UPGRADE_WAIT: "2" });
+    expect(never.status).toBe(1);
+    expect(never.err).not.toContain("now runs the image that served before");
+    expect(never.err).toContain("and on abc1234 it answers in its container, but no request through the proxy was answered 200 in time (see 'logs app'). The proxy was sent back to core-blue");
+    expect(never.err).toContain("NOTHING SERVES");
+  });
+
+  it("the script's text: every move of the proxy is asked whether it worked, and none ends the script from inside", () => {
+    const point = /\npoint\(\) \{\n([\s\S]*?)\n\}\n/.exec(upgrade)![1]!;
+    expect(point).not.toContain("die ");
+    expect(point).toContain('if [ -n "$on" ]; then write_upstream "$on"; else rm -f "$upstream"; fi');
+    const moves = upgrade.split("\n").filter((l) => /(^|[\s(!])point "\$(new|old)"/.test(l) && !l.trim().startsWith("#"));
+    expect(moves.map((l) => l.trim().replace(/ \|\| .*$/, " || …"))).toEqual(['point "$old" || …', 'point "$new" || …', 'if ! point "$new"; then', 'if ! point "$new"; then']);
+    // Each of them runs where the shell does not stop at a step that fails: the file's writing is asked too, at
+    // every call, and the writing itself is one chain that ends at the first step that fails.
+    const writes = upgrade.split("\n").filter((l) => /(^|[\s!;])write_upstream "\$/.test(l) && !l.trim().startsWith("#"));
+    expect(writes.map((l) => l.trim().replace(/( \|\| |; then ).*$/, "$1…"))).toEqual(['if ! write_upstream "$1"; then …', 'if [ -n "$on" ]; then …', 'write_upstream "$new" || …']);
+    expect(point).toContain('fi || proxy_why="$proxy_why; $upstream could not be put back either');
+    const write = /\nwrite_upstream\(\) \{\n([\s\S]*?)\n\}\n/.exec(upgrade)![1]!;
+    expect(write).toContain(`if printf 'to core-%s:8801\\n' "$1" > "$upstream.new" && chmod 644 "$upstream.new" && mv -f "$upstream.new" "$upstream" && [ "$(live)" = "$1" ]; then`);
+  });
+});
+
+describe("deploy/upgrade.sh, the move from the layout before the proxy, when the new layout does not come up", () => {
+  const before = readFileSync("deploy/layout-before.yml", "utf8");
+
+  it("deploy/layout-before.yml is the application as the service app, with the proxy's port: the service core, started and restarted like a colour", () => {
+    expect(before).toMatch(/^name: keepessence$/m);
+    expect(before).toMatch(/\n  app:\n    extends:\n      file: docker-compose\.yml\n      service: core\n    profiles: !reset \[\]\n    restart: unless-stopped\n    ports:\n      - "127\.0\.0\.1:\$\{KE_PORT:-8801\}:8801"\n$/);
+    // The same port line as the proxy's, and no service but that one.
+    expect(service("app")).toContain('- "127.0.0.1:${KE_PORT:-8801}:8801"');
+    expect(before.match(/^ {2}[a-z-]+:$/gm)).toEqual(["  app:"]);
+    // The script reads it by itself, beside docker-compose.yml, with the same deploy/.env.
+    expect(upgrade).toContain('docker compose -f "$here/layout-before.yml" --env-file "$envfile"');
+  });
+
+  it.skipIf(!hasFlock)("the image, a directory or the proxy that is missing is found while app still serves: nothing is stopped", () => {
+    for (const [more, said, acts] of [
+      [{ NO_IMAGE: "def5678" }, "there is no image keepessence-core:def5678 on this machine", []],
+      [{ REFUSE_MAKE: "1" }, "docker would not make core-blue on def5678", ["KE_TAG=def5678 compose up --no-start --no-deps --force-recreate core-blue"]],
+      [
+        { REFUSE_PROXY_CHECK: "1" },
+        "the proxy could not be run on deploy/proxy/Caddyfile (what docker said is above). Nothing was stopped: app (keepessence-core:abc1234) serves as before",
+        // The container made for the check was never started: it is taken away again.
+        ["KE_TAG=def5678 compose up --no-start --no-deps --force-recreate core-blue", "KE_TAG=def5678 compose run --rm --no-deps -T app caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile", "KE_TAG=def5678 compose rm -f core-blue"],
+      ],
+    ] as const) {
+      const s = upgradeStage("before");
+      const env = readFileSync(s.envFile, "utf8");
+      const r = s.run(["def5678"], more);
+      expect([r.status, r.out]).toEqual([1, ""]);
+      expect(r.err).toContain(said);
+      expect(s.acts()).toEqual(acts);
+      expect([s.state("app"), s.image("app"), s.upstream(), readFileSync(s.envFile, "utf8")]).toEqual(["running", "keepessence-core:abc1234", null, env]);
+      expect(s.state("core-blue")).toBe("");
+    }
+  });
+
+  for (const [what, more, said] of [
+    ["the proxy cannot be started", { REFUSE_PROXY: "1" }, "the proxy could not be started (what docker said is above). The application runs again as app (keepessence-core:abc1234), as before this run, and answers"],
+    [
+      "docker starts core-blue on neither image",
+      { REFUSE_START: "all" },
+      "core-blue on def5678 could not be started (what docker said is above), and on abc1234 it could not be started (what docker said is above). The application runs again as app (keepessence-core:abc1234), in the layout before the proxy, and answers",
+    ],
+    [
+      "core-blue answers on neither image",
+      { SILENT: "def5678", REFUSE_START: "abc1234", KE_UPGRADE_WAIT: "1" },
+      "core-blue on def5678 did not answer in time, and on abc1234 it could not be started (what docker said is above). The application runs again as app (keepessence-core:abc1234), in the layout before the proxy, and answers",
+    ],
+  ] as const) {
+    it.skipIf(!hasFlock)(`${what}: the application is started again as app, on the image app had; deploy/.env is as it was`, () => {
+      const s = upgradeStage("before");
+      const env = readFileSync(s.envFile, "utf8");
+      const r = s.run(["def5678"], more);
+      expect(r.status).toBe(1);
+      expect(r.err).toContain(said);
+      expect(r.err).toContain("deploy/.env is unchanged");
+      expect(r.err).not.toContain("NOTHING SERVES");
+      // From the file of that layout, on the tag app had (not the one asked for), and it was the last thing done.
+      expect(s.acts().at(-1)).toBe("KE_TAG=abc1234 compose[layout-before.yml] up -d --no-deps --force-recreate app");
+      expect([s.state("app"), s.image("app"), readFileSync(s.envFile, "utf8")]).toEqual(["running", "keepessence-core:abc1234", env]);
+      // A core-blue that was only made, or that docker refused to start, is gone.
+      expect(s.state("core-blue")).toBe("");
+      expect(s.acts()).toContain("KE_TAG=def5678 compose rm -f core-blue");
+      // No proxy reads the upstream now: --live does not name a colour, and the next run sees the layout before.
+      expect(s.upstream()).toBeNull();
+      expect(s.run(["--live"]).err).toContain("nothing serves yet");
+      const again = s.run(["def5678"]);
+      expect(again.out).toContain("the layout before the proxy (app is keepessence-core:abc1234)");
+      expect([again.status, s.image("app"), s.state("core-blue"), s.upstream()]).toEqual([0, "caddy:2.11.9-alpine", "running", "to core-blue:8801\n"]);
+      expect(readFileSync(s.envFile, "utf8")).toBe("KE_TAG=def5678\nKE_UID=10001\nCOMPOSE_PROFILES=blue\n");
+    });
+  }
+
+  it.skipIf(!hasFlock)("docker refuses to start the new image only: the image before is started behind the proxy, which answers what it held", () => {
+    const s = upgradeStage("before");
+    const r = s.run(["def5678"], { REFUSE_START: "def5678" });
+    expect(r.status).toBe(1);
+    expect(r.err).toContain("core-blue on def5678 could not be started (what docker said is above). core-blue now runs the image that served before (abc1234) and answers");
+    expect([s.image("app"), s.state("core-blue"), s.image("core-blue"), s.upstream()]).toEqual(["caddy:2.11.9-alpine", "running", "keepessence-core:abc1234", "to core-blue:8801\n"]);
+    expect(readFileSync(s.envFile, "utf8")).toBe("KE_TAG=abc1234\nKE_UID=10001\nCOMPOSE_PROFILES=blue\n");
+    expect(s.acts().some((c) => c.includes("layout-before.yml"))).toBe(false);
+  });
+
+  it.skipIf(!hasFlock)("says that nothing serves when the application cannot be started again as app either", () => {
+    const s = upgradeStage("before");
+    const r = s.run(["def5678"], { REFUSE_PROXY: "1", REFUSE_BEFORE: "1" });
+    expect(r.status).toBe(1);
+    expect(r.err).toContain("the proxy could not be started (what docker said is above), and the application could not be started again as app (what docker said is above). NOTHING SERVES");
   });
 });
