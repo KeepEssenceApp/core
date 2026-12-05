@@ -27,6 +27,7 @@ import { serve, type HttpBindings } from "@hono/node-server";
 import { runHourly, runMinute } from "../cron";
 import type { Env } from "../env";
 import { handle } from "../index";
+import { flushRequestCounts } from "../services/request-log";
 import { tickWork } from "./cron-claim";
 import { NodeD1Database } from "./d1";
 import { closeToOthers, unfinishedRestore } from "./data-dir";
@@ -123,6 +124,8 @@ const server = serve(
 // minute, and the hour, before running its work, and only the one that got the claim runs it (cron-claim.ts).
 let timer: NodeJS.Timeout | undefined;
 function tick(): void {
+  // The 401s and 429s of the minute that is over, in one line (services/request-log.ts).
+  flushRequestCounts();
   for (const started of tickWork(env.DB, Date.now(), { minute: () => runMinute(env), hourly: () => runHourly(env) })) keep(started);
   schedule();
 }
@@ -157,6 +160,7 @@ async function stop(signal: string): Promise<void> {
   await closed;
   clearInterval(idle);
   clearTimeout(cut);
+  flushRequestCounts(true); // what was counted in the minute that will not end here
   await Promise.allSettled([...background]);
   db.close();
   process.exit(0);

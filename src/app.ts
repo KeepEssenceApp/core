@@ -18,6 +18,7 @@ import { ADMIN_ROUTES, runAdmin } from "./handlers/admin";
 import { getMeta, requestLoginCode, signIn } from "./handlers/signin";
 import { handleMcp } from "./mcp";
 import { authAssistant, authDevice, bearerOf, tierAllows } from "./services/accounts";
+import { noteDevice, noteRoute } from "./services/request-log";
 import type { Cx, Handler, Result } from "./types";
 import { assertValid, coerce } from "./validate";
 
@@ -163,6 +164,7 @@ async function run(op: ContractOperation, handler: Handler, env: Env, request: R
     // Who is calling, and may they.
     if (op.auth === "device") {
       const { device, user } = await authDevice(env, cx.bearer ?? null);
+      noteDevice(request, device);
       cx.device = device;
       cx.user = user;
       if (!header) cx.lang = lang = user.lang;
@@ -207,6 +209,7 @@ export function buildApp(): Hono<{ Bindings: Env }> {
     const handler = HANDLERS[op.operationId];
     if (!handler) continue; // the route test fails loudly when a handler is missing
     app.on(op.method, honoPath(op.path), (c) => {
+      noteRoute(c.req.raw, op.path);
       let exec: ExecutionContext | undefined;
       try {
         exec = c.executionCtx as ExecutionContext;
@@ -216,7 +219,8 @@ export function buildApp(): Hono<{ Bindings: Env }> {
       return run(op, handler, c.env, c.req.raw, c.req.param() as Record<string, string>, exec);
     });
   }
-  const guarded = (fn: (env: Env, request: Request, id: string) => Promise<Response>) => async (c: any) => {
+  const guarded = (route: string, fn: (env: Env, request: Request, id: string) => Promise<Response>) => async (c: any) => {
+    noteRoute(c.req.raw, route);
     try {
       return await fn(c.env, c.req.raw, c.req.param("id") ?? "");
     } catch (e) {
@@ -225,10 +229,11 @@ export function buildApp(): Hono<{ Bindings: Env }> {
       return errorResponse(e, pickLang(c.req.header("accept-language")));
     }
   };
-  app.put("/v1/uploads/:id", guarded(handleUpload));
-  app.get("/v1/downloads/:id", guarded(handleDownload));
+  app.put("/v1/uploads/:id", guarded("/v1/uploads/{id}", handleUpload));
+  app.get("/v1/downloads/:id", guarded("/v1/downloads/{id}", handleDownload));
   for (const route of ADMIN_ROUTES) {
     app.on(route.method, honoPath(route.path), async (c) => {
+      noteRoute(c.req.raw, route.path);
       try {
         return await runAdmin(route, c.env, c.req.raw, c.req.param() as Record<string, string>);
       } catch (e) {

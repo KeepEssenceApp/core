@@ -3,6 +3,7 @@ import { buildApp, errorResponse } from "./app";
 import { runHourly, runMinute } from "./cron";
 import type { Env } from "./env";
 import { err, pickLang } from "./errors";
+import { logAnswer } from "./services/request-log";
 
 const app = buildApp();
 
@@ -47,7 +48,14 @@ function corsHeaders(env: Env, request: Request, path: string): Record<string, s
   };
 }
 
+/** Answers the request, and says in the log when the answer is 4xx or 5xx (services/request-log.ts). */
 export async function handle(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  const response = await answer(request, env, ctx);
+  logAnswer(request, response.status);
+  return response;
+}
+
+async function answer(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const url = new URL(request.url);
   const lang = pickLang(request.headers.get("accept-language"));
   // HTTPS only. Plain http is redirected (reads) or refused (writes); local development may opt out.
