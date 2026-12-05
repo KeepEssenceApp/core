@@ -135,6 +135,8 @@ export class NodeD1Database {
   #cache = new Map<string, { statement: StatementSync; parameters: number; columns: string[] }>();
   #counters!: StatementSync;
   #changes!: StatementSync;
+  #commits = 0;
+  #inTransaction = false;
 
   constructor(path: string) {
     this.#path = path;
@@ -180,6 +182,19 @@ export class NodeD1Database {
     return { journalMode: String(one("PRAGMA journal_mode")), synchronous: Number(one("PRAGMA synchronous")) };
   }
 
+  /**
+   * How many commits of this connection changed the database: a batch or a script that changed something, or one
+   * statement on its own that did. Each is one sync to the disk; a read, or a write that changes no row, is none.
+   * For tests and measurements: nothing in the service decides by it.
+   */
+  commits(): number {
+    return this.#commits;
+  }
+
+  #total(): number {
+    return Number((this.#counters.get() as { total: number }).total);
+  }
+
   prepare(sql: string): NodeD1Statement {
     return new NodeD1Statement(this, sql, []);
   }
@@ -188,15 +203,21 @@ export class NodeD1Database {
     if (statements.length === 0) throw d1Error("D1_ERROR", "No SQL statements detected.");
     // Everything below is synchronous: nothing else can run between BEGIN and COMMIT.
     this.#db.exec("BEGIN IMMEDIATE");
+    this.#inTransaction = true;
     try {
+      const before = this.#total();
       const out = statements.map((s) => this.execute<T>(s.sql, s.values));
+      const changed = this.#total() !== before;
       this.#db.exec("COMMIT");
+      if (changed) this.#commits++;
       return out;
     } catch (e) {
       try {
         this.#db.exec("ROLLBACK");
       } catch {}
       throw translate(e);
+    } finally {
+      this.#inTransaction = false;
     }
   }
 
@@ -218,6 +239,8 @@ export class NodeD1Database {
     try {
       this.#db.exec(sql);
       this.#db.exec("COMMIT");
+      // A script is a migration: it changes the schema, which the count of changed rows does not show.
+      this.#commits++;
     } catch (e) {
       try {
         this.#db.exec("ROLLBACK");
@@ -271,6 +294,7 @@ export class NodeD1Database {
             });
       }
     }
+    if (changes > 0 && !this.#inTransaction) this.#commits++;
     return { meta: { served_by: "node:sqlite", duration: Date.now() - started, changes, last_row_id: rowid, changed_db: changes > 0 }, rows, columns };
   }
 

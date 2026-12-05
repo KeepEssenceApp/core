@@ -196,16 +196,11 @@ async function takeOverStatements(env: Env, kinds: JobKinds, t: number): Promise
  * - Only kinds this version knows.
  * SQLite has one writer at a time, so two processes never get the same row.
  */
-export async function takeJobs(env: Env, take: Take, kinds: JobKinds = JOB_KINDS): Promise<Lease[]> {
-  const known = Object.keys(kinds);
-  if (known.length === 0 || take.limit <= 0) return [];
-  const t = now();
-  const statements = await takeOverStatements(env, kinds, t);
-  statements.push(
-    env.DB.prepare(
-      `UPDATE jobs SET locked_by = ?1, locked_until = ?2, lease_seq = lease_seq + 1
-       WHERE id IN (
-         SELECT id FROM (
+/**
+ * The rows `takeJobs` would take: one text for the taking and for the look before it, so that the two never differ.
+ * ?1 holder, ?2 the lease's end, ?3 lane, ?4 now, ?5 limit, ?6 the known kinds, ?7 the limit per account.
+ */
+const DUE = `SELECT id FROM (
            SELECT j.id, j.user_id, j.priority, j.run_after,
                   row_number() OVER (PARTITION BY j.user_id ORDER BY j.priority, j.run_after, j.id) AS place,
                   (SELECT count(*) FROM jobs o
@@ -215,7 +210,17 @@ export async function takeJobs(env: Env, take: Take, kinds: JobKinds = JOB_KINDS
               AND j.kind IN (SELECT value FROM json_each(?6))
               AND (j.user_id = '' OR NOT EXISTS (SELECT 1 FROM users u WHERE u.id = j.user_id AND u.suspended_at IS NOT NULL)))
           WHERE user_id = '' OR place + held <= ?7
-          ORDER BY priority, run_after, id LIMIT ?5)
+          ORDER BY priority, run_after, id LIMIT ?5`;
+
+export async function takeJobs(env: Env, take: Take, kinds: JobKinds = JOB_KINDS): Promise<Lease[]> {
+  const known = Object.keys(kinds);
+  if (known.length === 0 || take.limit <= 0) return [];
+  const t = now();
+  const statements = await takeOverStatements(env, kinds, t);
+  statements.push(
+    env.DB.prepare(
+      `UPDATE jobs SET locked_by = ?1, locked_until = ?2, lease_seq = lease_seq + 1
+       WHERE id IN (${DUE})
        RETURNING id, kind, user_id, ref, attempts, lease_seq, payload, priority, run_after`,
     ).bind(take.holder, t + take.leaseMs, take.lane, t, take.limit, JSON.stringify(known), take.perUser),
   );
@@ -224,6 +229,41 @@ export async function takeJobs(env: Env, take: Take, kinds: JobKinds = JOB_KINDS
   return results[results.length - 1]!.results
     .sort((a, b) => a.priority - b.priority || a.run_after - b.run_after || a.id - b.id)
     .map((r) => ({ id: r.id, kind: r.kind, user_id: r.user_id, ref: r.ref, attempts: r.attempts, lease_seq: r.lease_seq, payload: r.payload, holder: take.holder }));
+}
+
+// The looks before taking. They only read: a worker that looks every second and finds nothing writes nothing, and a
+// commit is a sync to the disk.
+
+/** Is there a row `takeJobs` would take in this lane now? The same conditions, read only. */
+export async function jobsDue(env: Env, take: Pick<Take, "lane" | "perUser">, kinds: JobKinds = JOB_KINDS): Promise<boolean> {
+  const known = Object.keys(kinds);
+  if (known.length === 0) return false;
+  const row = await env.DB.prepare(`SELECT ?1 AS holder, ?2 AS until, id FROM (${DUE})`).bind("", 0, take.lane, now(), 1, JSON.stringify(known), take.perUser).first();
+  return row !== null;
+}
+
+/** Is there a lease that ran out, in any lane? Read only. */
+export async function leasesRanOut(env: Env, kinds: JobKinds = JOB_KINDS): Promise<boolean> {
+  const known = Object.keys(kinds);
+  if (known.length === 0) return false;
+  const row = await env.DB.prepare(
+    `SELECT id FROM jobs INDEXED BY jobs_leased
+     WHERE locked_until IS NOT NULL AND locked_until <= ? AND dead_at IS NULL AND kind IN (SELECT value FROM json_each(?)) LIMIT 1`,
+  )
+    .bind(now(), JSON.stringify(known))
+    .first();
+  return row !== null;
+}
+
+/**
+ * Puts back the leases that ran out and takes nothing: what `takeJobs` does first, for a worker that has no room to
+ * take anything now. One batch. Answers how many rows it put back.
+ */
+export async function takeOverJobs(env: Env, kinds: JobKinds = JOB_KINDS): Promise<number> {
+  const statements = await takeOverStatements(env, kinds, now());
+  if (statements.length === 0) return 0;
+  const results = await env.DB.batch(statements);
+  return results.filter((r) => (r.meta.changes ?? 0) > 0).length;
 }
 
 // ---------------------------------------------------------------------------------------------- the holder's writes
