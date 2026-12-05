@@ -3,7 +3,11 @@
 #
 #   deploy/upgrade.sh [--stop-first] [TAG]     TAG: the image keepessence-core:TAG, built before (default: KE_TAG
 #                                              of deploy/.env, which starts the same image again: after a change
-#                                              of deploy/app.env or of the web directory)
+#                                              of deploy/app.env)
+#   deploy/upgrade.sh --web DIR [TAG]          the same, and the new one serves the web app of DIR, an absolute path
+#                                              on the host, in place of KE_WEB_DIR of deploy/.env (deploy/web.sh
+#                                              puts a version of the web app in a directory of its own and calls
+#                                              this). Not with --stop-first: see below
 #   deploy/upgrade.sh --live                   prints the service that serves now: core-blue or core-green
 #
 # The application is two services, core-blue and core-green; one serves, the other is not running. An upgrade:
@@ -33,6 +37,18 @@
 # KE_UPGRADE_WAIT=N makes it N seconds from the start of the new one, in both ways: for a migration that is known
 # to run longer, with --stop-first, where the requests held longer than 90 s are answered 502.
 #
+# --web DIR: the web app is read once, when the application starts, so another version of it is served by starting
+# the application again with that directory mounted: the same overlap as above, with the same image unless a TAG
+# is given too. If the new one does not come up on DIR (no index.html in it, not readable by KE_UID, not there),
+# it is stopped and the one that serves goes on serving the web app it has. KE_WEB_DIR of deploy/.env is written
+# where KE_TAG is, after the new one serves, and KE_WEB_DIR_BEFORE beside it: the directory served until then, the
+# one to go back to (the same command with that directory).
+# --web is refused with --stop-first, and for the one move from the layout before the proxy (which stops first).
+# There, when the new image does not come up, the image before is started in its place while callers wait: it
+# would have to be started on the web app before as well, and a start that failed because of DIR would look like
+# an image that failed, with requests held all the while for a reason the overlap finds out without anyone
+# waiting. An upgrade that has to stop first is one move, the web app another: the image first, then --web.
+#
 # Also the first start (nothing running: starts core-blue and the proxy) and the one move from the layout before
 # the proxy, where the service `app` was the application itself: that one is stopped, the proxy takes its name and
 # holds what arrives until core-blue answers (a moment in between when nothing listens, once). Before `app` is
@@ -44,7 +60,17 @@
 # Going back to the image before is the same command with its tag.
 #
 # Interrupted (Ctrl-C, a closed terminal, a reboot): run the same command again, with the same tag. Without a tag
-# it would start the image before, because deploy/.env still names that one until an upgrade has succeeded.
+# it would start the image before, because deploy/.env still names that one until an upgrade has succeeded. The
+# same for --web: a run with --web that was interrupted is run again with the same --web DIR. Without it the next
+# run starts the application on KE_WEB_DIR of deploy/.env, which is still the web app from before: it would go
+# back to that one without saying so.
+#
+# deploy/.env is written once per run, at the end: every line that changes goes into a copy of the file, the copy
+# is written to the disk and takes the file's name in one step (same directory, same mode, owner and group). A run that
+# ends anywhere before that has left the file as it was, whole. Whether that can be done is asked before anything
+# is touched: a deploy/.env that is a symbolic link, or that belongs to an owner and group the one who runs this
+# cannot give a file to, is refused there. When the file cannot be written at the end (a disk that is full), the
+# switch is done all the same and the script says so, with status 1: the same command again writes it.
 #
 # Settings, from the environment: KE_UPGRADE_WAIT (seconds to wait for the new one, see above),
 # KE_UPGRADE_DRAIN (seconds between moving the proxy and stopping the old one, default 3),
@@ -73,9 +99,52 @@ compose() { docker compose -f "$here/docker-compose.yml" --env-file "$envfile" "
 quiet() { "$@" > /dev/null 2>&1; }
 
 env_get() { sed -n "s/^$1=//p" "$envfile" | tail -n 1; }
-env_set() {
-  if grep -q "^$1=" "$envfile"; then sed -i "s|^$1=.*|$1=$2|" "$envfile"; else printf '%s=%s\n' "$1" "$2" >> "$envfile"; fi
+# Writes NAME=VALUE lines into deploy/.env, all of them at once: a copy of the file with those lines changed (or
+# added at its end), written to the disk, then given the file's name. Nobody reads a file that has some of the
+# lines and not the others, and a value is written as it is, whatever characters are in it.
+env_write() {
+  local copy=$here/.env.upgrade-new line name pair text=
+  local -A new=() written=()
+  for pair in "$@"; do new[${pair%%=*}]=${pair#*=}; done
+  while IFS= read -r line || [ -n "$line" ]; do
+    name=${line%%=*}
+    if [[ "$line" == *=* ]] && [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && [ -n "${new[$name]+set}" ]; then
+      text+="$name=${new[$name]}"$'\n'
+      written[$name]=1
+    else
+      text+="$line"$'\n'
+    fi
+  done < "$envfile"
+  for pair in "$@"; do
+    name=${pair%%=*}
+    [ -n "${written[$name]+set}" ] || text+="$pair"$'\n'
+  done
+  # Each step is asked whether it worked (a disk that is full fails the first that writes): the file keeps its
+  # name until a whole copy, with its mode, owner and group, is on the disk.
+  if : > "$copy" && chmod --reference="$envfile" "$copy" && chown --reference="$envfile" "$copy" \
+    && printf '%s' "$text" > "$copy" && sync "$copy" && mv -f "$copy" "$envfile"; then
+    sync "$here" 2> /dev/null || true
+    return 0
+  fi
+  rm -f "$copy" 2> /dev/null || true
+  return 1
 }
+# Asked before anything is touched: can deploy/.env be replaced by a copy that has its owner and its group? It is
+# a file of its own (a link would be replaced by a file), and whoever runs this can give a file to that owner.
+env_can_be_replaced() {
+  local probe=$here/.env.upgrade-new
+  [ ! -L "$envfile" ] || die "$envfile is a symbolic link. The upgrade replaces the file by a copy of itself, which would put a file where the link is: make it a file of its own in $here. Nothing was changed"
+  [ -w "$envfile" ] && [ -w "$here" ] || die "$envfile, or the directory it is in, cannot be written by $(id -un): the upgrade could not write down what it did. Nothing was changed"
+  if ! { : > "$probe" && chown --reference="$envfile" "$probe"; } 2> /dev/null; then
+    rm -f "$probe" 2> /dev/null || true
+    die "$envfile belongs to $(stat -c %u:%g "$envfile"), and $(id -un) ($(id -u):$(id -g)) cannot give a file to that owner and group: the copy that replaces it at the end would belong to $(id -un). Run this as the file's owner (or as root), or make the file $(id -un)'s. Nothing was changed"
+  fi
+  rm -f "$probe"
+}
+
+# An absolute path that is nothing but a path, as it will stand in deploy/.env: letters, digits and . _ @ + -, no /
+# at its end, and no part that is . or .. (deploy/web.sh prune tells directories by the last part of their path).
+a_web_dir() { [[ "$1" =~ ^/[A-Za-z0-9._/@+-]*[A-Za-z0-9._@+-]$ ]] && [[ "/$1/" != */./* ]] && [[ "/$1/" != */../* ]]; }
 
 # The colour the proxy sends to, from the file it reads. Empty: there is no such file yet.
 live() { [ -f "$upstream" ] && sed -n 's/^to core-\(blue\|green\):8801$/\1/p' "$upstream" | head -n 1 || true; }
@@ -139,9 +208,16 @@ profiles_with() {
 
 stop_first=0
 tag=
-for arg in "$@"; do
+web=
+while [ $# -gt 0 ]; do
+  arg=$1; shift
   case "$arg" in
     --stop-first) stop_first=1 ;;
+    --web)
+      [ $# -gt 0 ] || die "--web needs a directory"
+      web=$1; shift
+      a_web_dir "$web" || die "--web: $web is not an absolute path of letters, digits and . _ @ + - (no / at the end, no part that is . or ..)"
+      ;;
     --live) colour=$(live); [ -n "$colour" ] || die "nothing serves yet: $upstream is not there"; echo "core-$colour"; exit 0 ;;
     -h | --help) sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
     -*) die "unknown option $arg" ;;
@@ -153,12 +229,23 @@ done
 [ -f "$here/app.env" ] || die "$here/app.env is not there (copy deploy/app.env.example)"
 exec 9> "$here/.upgrade.lock"
 flock -n 9 || die "another upgrade is running"
+# What the end of this run needs, asked now: the file can be replaced by a copy of itself.
+env_can_be_replaced
 
 was=$(env_get KE_TAG)
 tag=${tag:-$was}
 [ -n "$tag" ] || die "no tag given and KE_TAG of $envfile is empty"
 quiet docker image inspect "keepessence-core:$tag" || die "there is no image keepessence-core:$tag on this machine. Build it from a checkout of that commit: KE_TAG=$tag docker compose -f deploy/docker-compose.yml --env-file deploy/.env build core"
 export KE_TAG=$tag # what `up` below starts; deploy/.env is changed at the end, when it is true
+web_was=$(env_get KE_WEB_DIR)
+# With --web the directory served until now is written back, as KE_WEB_DIR_BEFORE, and deploy/web.sh prune goes
+# by it: it has to be a path by the same rule as DIR. Empty is in order (nothing to go back to).
+if [ -n "$web" ] && [ -n "$web_was" ] && ! a_web_dir "$web_was"; then
+  die "KE_WEB_DIR of $envfile is \"$web_was\", which is not an absolute path of letters, digits and . _ @ + - (no / at the end, no part that is . or ..): it could not be kept as the directory to go back to. Correct that line by hand (to the directory that is mounted now: deploy/web.sh list), then run this again. Nothing was changed"
+fi
+# The same for the web directory: every container started from here on mounts it, and no other is started when
+# it is given (stop first is refused below).
+if [ -n "$web" ]; then export KE_WEB_DIR=$web; fi
 
 old=$(live)
 legacy=0
@@ -173,6 +260,10 @@ elif [ "$old" = blue ]; then
   new=green
 else
   new=blue
+fi
+if [ -n "$web" ] && [ "$stop_first" = 1 ]; then
+  if [ "$legacy" = 1 ]; then die "--web is not for the move from the layout before the proxy, which stops first: make the move, then run --web"; fi
+  die "--web and --stop-first do not go together: upgrade the image with --stop-first, then run --web (why: the head of this script)"
 fi
 
 # What is said of the colour the proxy is on. It serves only when it runs: after a run that was interrupted, or
@@ -288,7 +379,7 @@ elif [ "$stop_first" = 1 ]; then
   fi
   if [ -n "$failed" ]; then
     if back_on_the_image_before; then
-      env_set COMPOSE_PROFILES "$(profiles_with "$new")"
+      env_write "COMPOSE_PROFILES=$(profiles_with "$new")" || echo "upgrade: deploy/.env could not be written (is the disk full?): COMPOSE_PROFILES still names the other colour. Set it to $(profiles_with "$new") by hand" >&2
       die "core-$new on $tag $failed. core-$new now runs the image that served before ($was) and answers, $((SECONDS - held_since)) s after the proxy began to hold requests (it answers 502 to one it has held for $hold_seconds s); KE_TAG is unchanged. If $tag ran a migration before it failed, $was is now on the changed database"
     fi
     before=$why
@@ -308,7 +399,16 @@ elif [ "$stop_first" = 1 ]; then
   fi
 else
   say "$old_says. Starting core-$new on $tag beside it"
-  start_new
+  if [ -n "$web" ]; then say "core-$new is given the web app of $web (core-$old has ${web_was:-none})"; fi
+  # docker refuses to start it at all (the directory to mount is not there, for one): its own words are above.
+  if ! start_new; then
+    quiet compose stop "core-$new" || true
+    refused="core-$new could not be started on $tag${web:+ with the web app of $web} (what docker said is above; a directory that is not there reads \"bind source path does not exist\")"
+    if [ "$old_runs" = 1 ]; then
+      die "$refused. core-$old ($was) served all along; nothing was changed"
+    fi
+    die "$refused. core-$old was not running when this began and still is not: NOTHING SERVES, as before this run"
+  fi
   if ! wait_until_it_answers "$new" $((SECONDS + wait_seconds)); then
     show_log
     quiet compose stop "core-$new" || true
@@ -326,8 +426,18 @@ fi
 
 through_the_proxy || die "the proxy is on core-$new, but a request through it was not answered 200: see 'logs app' and 'logs core-$new'"
 
-# deploy/.env says what is true now: the tag, and which colour `up`, `ps`, `stop` and `logs` mean.
+# deploy/.env says what is true now: the tag, which colour `up`, `ps`, `stop` and `logs` mean, and, when this run
+# changed it, the web directory, with the one served before it.
 profiles=$(profiles_with "$new")
-env_set KE_TAG "$tag"
-env_set COMPOSE_PROFILES "$profiles"
-say "done: core-$new serves keepessence-core:$tag (deploy/.env: KE_TAG=$tag, COMPOSE_PROFILES=$profiles)"
+lines=("KE_TAG=$tag" "COMPOSE_PROFILES=$profiles")
+if [ -n "$web" ]; then
+  if [ "$web" != "$web_was" ] && [ -n "$web_was" ]; then lines+=("KE_WEB_DIR_BEFORE=$web_was"); fi
+  lines+=("KE_WEB_DIR=$web")
+fi
+# The switch is done by now, whatever becomes of the file.
+env_write "${lines[@]}" || die "THE SWITCH IS DONE: core-$new serves keepessence-core:$tag${web:+ with the web app of $web}${old:+, and core-$old is stopped}. But deploy/.env could not be written (is the disk full? what failed is above), so it still says what was true before: ${lines[*]} are not in it. Make room, then run the same command again: it switches once more, to the same image${web:+ and web app}, and writes the file"
+if [ -n "$web" ]; then
+  say "done: core-$new serves keepessence-core:$tag with the web app of $web (deploy/.env: KE_TAG=$tag, COMPOSE_PROFILES=$profiles, KE_WEB_DIR=$web)"
+else
+  say "done: core-$new serves keepessence-core:$tag (deploy/.env: KE_TAG=$tag, COMPOSE_PROFILES=$profiles)"
+fi

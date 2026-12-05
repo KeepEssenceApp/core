@@ -1,9 +1,10 @@
 // The deployment's example files (deploy/): complete against what the Node entry points read, V1's ordinary
 // settings as wrangler.toml has them, no value for any secret, and in step with docker-compose.yml and the Dockerfile.
-import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 
 const server = readFileSync("src/node/server.ts", "utf8");
@@ -13,6 +14,7 @@ const dockerfile = readFileSync("deploy/Dockerfile", "utf8");
 const steps = readFileSync("deploy/README.md", "utf8");
 const caddyfile = readFileSync("deploy/proxy/Caddyfile", "utf8");
 const upgrade = readFileSync("deploy/upgrade.sh", "utf8");
+const webScript = readFileSync("deploy/web.sh", "utf8");
 /** One service of docker-compose.yml, or the block both colours and the one-off commands share (`x-core`). */
 function service(name: string): string {
   if (name === "x-core") return /\nx-core: &core\n([\s\S]*?\n)\nservices:\n/.exec(compose)![1]!;
@@ -127,11 +129,14 @@ describe("deploy/docker-compose.yml", () => {
   it("every name compose itself asks for is in deploy/compose.env.example, and nothing else is", () => {
     // COMPOSE_PROFILES and COMPOSE_PROJECT_NAME are compose's own: no `${…}` of the file asks for them. They are
     // there, commented out: the first with who writes it, the second for a second instance on the same machine only.
-    const asked = [...new Set([...compose.matchAll(/\$\{([A-Z0-9_]+)/g)].map((m) => m[1]!)), "COMPOSE_PROFILES", "COMPOSE_PROJECT_NAME"].sort();
+    // KE_WEB_DIR_BEFORE is deploy/upgrade.sh's: the web directory served before the one of KE_WEB_DIR.
+    const asked = [...new Set([...compose.matchAll(/\$\{([A-Z0-9_]+)/g)].map((m) => m[1]!)), "COMPOSE_PROFILES", "COMPOSE_PROJECT_NAME", "KE_WEB_DIR_BEFORE"].sort();
     const lines = linesOf(readFileSync("deploy/compose.env.example", "utf8"));
     expect(lines.map((l) => l.name).sort()).toEqual(asked);
     expect(lines.find((l) => l.name === "COMPOSE_PROFILES")).toEqual({ name: "COMPOSE_PROFILES", value: "", active: false });
     expect(lines.find((l) => l.name === "COMPOSE_PROJECT_NAME")).toEqual({ name: "COMPOSE_PROJECT_NAME", value: "", active: false });
+    expect(lines.find((l) => l.name === "KE_WEB_DIR_BEFORE")).toEqual({ name: "KE_WEB_DIR_BEFORE", value: "", active: false });
+    expect(compose).not.toContain("KE_WEB_DIR_BEFORE");
     // The live deployment's name is the compose file's: the steps for a second instance rest on that.
     expect(compose).toMatch(/^name: keepessence$/m);
     expect(readFileSync("deploy/README.md", "utf8")).toContain("COMPOSE_PROJECT_NAME=keepessence-drill");
@@ -196,10 +201,21 @@ describe("deploy/upgrade.sh", () => {
     expect(statSync("deploy/upgrade.sh").mode & 0o111).toBe(0o111);
     const main = upgrade.slice(upgrade.indexOf("\nold=$(live)"));
     expect(main.indexOf("through_the_proxy ||")).toBeGreaterThan(0);
-    expect(main.indexOf("env_set KE_TAG")).toBeGreaterThan(main.indexOf("through_the_proxy ||"));
-    // The tag is written in that one place. (The colour is also written when a stop-first upgrade fell back to the
-    // image before, which then runs in the other colour.)
-    expect(upgrade.match(/env_set KE_TAG /g)).toHaveLength(1);
+    expect(main.indexOf('lines=("KE_TAG=$tag" "COMPOSE_PROFILES=$profiles")')).toBeGreaterThan(main.indexOf("through_the_proxy ||"));
+    expect(main.indexOf('env_write "${lines[@]}"')).toBeGreaterThan(main.indexOf('lines=("KE_TAG=$tag"'));
+    // The tag is written in that one place. (The colour alone is also written when a stop-first upgrade fell back
+    // to the image before, which then runs in the other colour.)
+    expect(upgrade.match(/KE_TAG=\$tag"/g)).toHaveLength(1);
+    expect(upgrade.match(/^\s*env_write /gm)).toHaveLength(2);
+    expect(upgrade).toContain('env_write "COMPOSE_PROFILES=$(profiles_with "$new")"');
+    // The file is never changed where it lies, line by line: a copy, written to the disk, takes its name.
+    const commands = upgrade.split("\n").filter((line) => !line.trim().startsWith("#")).join("\n");
+    expect(commands).not.toMatch(/sed -i|>> ?"\$envfile"|> ?"\$envfile"/);
+    const write = /\nenv_write\(\) \{\n([\s\S]*?)\n\}\n/.exec(upgrade)![1]!;
+    expect(write).toContain("local copy=$here/.env.upgrade-new");
+    expect(write.indexOf('sync "$copy"')).toBeGreaterThan(write.indexOf('>> "$copy"'));
+    expect(write.indexOf('mv -f "$copy" "$envfile"')).toBeGreaterThan(write.indexOf('sync "$copy"'));
+    expect(write.match(/"\$envfile"/g)).toHaveLength(4); // the mode, the owner, what is read, the name it takes
   });
 
   it("moves the proxy before it stops the application that serves, in both ways of upgrading", () => {
@@ -251,8 +267,722 @@ describe("deploy/upgrade.sh", () => {
   });
 });
 
+// The two scripts run for real below, in a copy of deploy/ in a temporary directory, against a stand-in for
+// `docker` that writes down how it was called and does nothing: what they refuse, and what they would ask docker
+// to do. What docker then does is walked on a machine with docker (the pull request says how).
+const made: string[] = [];
+afterAll(() => made.forEach((d) => rmSync(d, { recursive: true, force: true })));
+const hasCurl = spawnSync("curl", ["--version"]).status === 0;
+/** What a fetch left of its temporary directory, wherever it made it by default. */
+const leftBy = (s: { root: string }) => readdirSync(s.root).filter((f) => f.startsWith(".web-fetch."));
+
+interface Stage {
+  root: string;
+  envFile: string;
+  /** Every call of the stand-in docker, one line each. */
+  calls: () => string[];
+  run: (script: "web.sh" | "upgrade.sh", args: string[], more?: Record<string, string>) => { status: number | null; out: string; err: string };
+  /** A release of the web repository: the files of a build, as the tar.gz the release has. Returns its SHA-256. */
+  release: (tag: string, files: Record<string, string>, links?: Record<string, string>) => string;
+}
+
+function stage(): Stage {
+  const root = mkdtempSync(join(tmpdir(), "ke-test-deploy-"));
+  made.push(root);
+  for (const d of ["deploy/proxy", "bin", "data", "downloads", "tmp"]) mkdirSync(join(root, d), { recursive: true });
+  writeFileSync(join(root, "deploy/proxy/Caddyfile"), "");
+  for (const f of ["web.sh", "upgrade.sh"]) {
+    copyFileSync(join("deploy", f), join(root, "deploy", f));
+    chmodSync(join(root, "deploy", f), 0o755);
+  }
+  const envFile = join(root, "deploy/.env");
+  writeFileSync(envFile, `KE_TAG=abc1234\nKE_UID=10001\nKE_GID=10001\nKE_DATA_DIR=${root}/data\nKE_WEB_DIR=${root}/web\nKE_BACKUP_DIR=${root}/backups\n`);
+  writeFileSync(join(root, "deploy/app.env"), "");
+  // The stand-in writes down each call and succeeds, silent, except:
+  //   - `docker run` of the step that puts a build in place ends with $INSTALL_STATUS
+  //   - `docker run … --entrypoint node <image> …` (the check of version.json) runs this machine's node on the
+  //     same arguments and input: the check is the script's own, run for real
+  //   - with $RELEASES_REAL set, `docker run … --entrypoint sh <image> -c <script>` runs that script for real,
+  //     with -e NAME=VALUE in its environment and that directory where the script says /releases
+  //   - `compose … up` ends with $UP_STATUS; asked for a container's state it says running, for its image the proxy's
+  writeFileSync(
+    join(root, "bin/docker"),
+    `#!/bin/sh
+printf '%s\\n' "$(echo "$*" | tr '\\n' ' ')" >> "$DOCKER_CALLS"
+case "$*" in
+  *"cp -R /build"*) exit "\${INSTALL_STATUS:-0}" ;;
+  *"--entrypoint node "*)
+    while [ $# -gt 0 ]; do
+      case "$1" in keepessence-core:*) shift; exec node "$@" ;; esac
+      shift
+    done ;;
+  *"--entrypoint sh "*)
+    if [ -n "\${RELEASES_REAL:-}" ]; then
+      while [ $# -gt 1 ]; do
+        case "$1" in -e) export "$2"; shift ;; esac
+        shift
+      done
+      exec sh -c "$(printf '%s' "$1" | sed "s|/releases|$RELEASES_REAL|g")"
+    fi ;;
+  "compose "*" up -d "*) exit "\${UP_STATUS:-0}" ;;
+  "ps -aq") [ -z "\${PS_IDS:-}" ] || echo "$PS_IDS" ;;
+  "inspect --format {{\\$n := .Name}}"*)
+    [ -z "\${INSPECT_DOWN:-}" ] || { echo "Cannot connect to the Docker daemon at unix:///var/run/docker.sock" >&2; exit 1; }
+    shift 3
+    failed=0
+    for id; do
+      case " \${GONE:-} " in *" $id "*) echo "Error response from daemon: No such object: $id" >&2; failed=1; continue ;; esac
+      [ ! -f "$MOUNTS/$id" ] || printf '/name-%s\t%s\n' "$id" "$(cat "$MOUNTS/$id")"
+    done
+    exit $failed ;;
+  "compose "*" ps -a --format "*) echo running ;;
+  "compose "*" ps -a -q "*) echo c1 ;;
+  "inspect --format {{.Config.Image}} "*) echo caddy:2 ;;
+esac
+exit 0
+`,
+  );
+  chmodSync(join(root, "bin/docker"), 0o755);
+  // chown and sync as they are, unless a test says that they fail: a file that cannot be given to its owner
+  // ($CHOWN_REFUSED), a disk that is full ($SYNC_FAILS). Each call of chown is written down.
+  for (const [name, fails, says] of [["chown", "CHOWN_REFUSED", "Operation not permitted"], ["sync", "SYNC_FAILS", "No space left on device"]] as const) {
+    const real = spawnSync("sh", ["-c", `command -v ${name}`], { encoding: "utf8" }).stdout.trim();
+    writeFileSync(join(root, "bin", name), `#!/bin/sh\necho "$*" >> "$STAGE_ROOT/${name}-calls"\n[ -z "\${${fails}:-}" ] || { echo "${name}: ${says}" >&2; exit 1; }\nexec ${real} "$@"\n`);
+    chmodSync(join(root, "bin", name), 0o755);
+  }
+  mkdirSync(join(root, "mounts"));
+  const log = join(root, "docker-calls");
+  return {
+    root,
+    envFile,
+    calls: () => (existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean) : []),
+    run: (script, args, more = {}) => {
+      const r = spawnSync("bash", [join(root, "deploy", script), ...args], {
+        encoding: "utf8",
+        env: { PATH: `${join(root, "bin")}:${process.env.PATH}`, TMPDIR: join(root, "tmp"), DOCKER_CALLS: log, STAGE_ROOT: root, MOUNTS: join(root, "mounts"), KE_WEB_DOWNLOAD: `file://${root}/downloads`, ...more },
+      });
+      return { status: r.status, out: r.stdout, err: r.stderr };
+    },
+    release: (tag, files, links = {}) => {
+      const build = mkdtempSync(join(root, "build-"));
+      for (const [name, content] of Object.entries(files)) {
+        mkdirSync(dirname(join(build, name)), { recursive: true });
+        writeFileSync(join(build, name), content);
+      }
+      for (const [name, target] of Object.entries(links)) symlinkSync(target, join(build, name));
+      mkdirSync(join(root, "downloads", tag), { recursive: true });
+      const file = join(root, "downloads", tag, `keepessence-web-${tag}.tar.gz`);
+      expect(spawnSync("tar", ["-czf", file, "-C", build, "."]).status).toBe(0);
+      return spawnSync("sha256sum", [file], { encoding: "utf8" }).stdout.split(" ")[0]!;
+    },
+  };
+}
+
+const BUILD = { "index.html": "<!doctype html>", "assets/index-abc.js": "1", "version.json": `{"name":"keepessence-web","version":"1.2.3","commit":"${"c0ffee".repeat(7).slice(0, 40)}"}` };
+
+describe("deploy/upgrade.sh --web", () => {
+  it("writes the web directory where it writes the tag, after the new one serves, and the one before beside it", () => {
+    const end = upgrade.slice(upgrade.indexOf("\nthrough_the_proxy ||"));
+    expect(end.indexOf('lines+=("KE_WEB_DIR=$web")')).toBeGreaterThan(end.indexOf('lines=("KE_TAG=$tag"'));
+    expect(end.indexOf('env_write "${lines[@]}"')).toBeGreaterThan(end.indexOf('lines+=("KE_WEB_DIR=$web")'));
+    expect(upgrade.match(/"KE_WEB_DIR=\$web"/g)).toHaveLength(1);
+    expect(upgrade.match(/"KE_WEB_DIR_BEFORE=\$web_was"/g)).toHaveLength(1);
+    // Every `die` of a new one that did not come up is before that place: none of them is followed by the write.
+    // The two after it: the proxy that does not answer, and the write itself that failed.
+    expect(end.match(/\bdie\b/g)).toHaveLength(2);
+    expect(end).toContain('env_write "${lines[@]}" || die "THE SWITCH IS DONE');
+    // The new container gets the directory through the environment, as it gets the tag.
+    expect(upgrade).toContain('if [ -n "$web" ]; then export KE_WEB_DIR=$web; fi');
+    expect(upgrade.indexOf("export KE_WEB_DIR=$web")).toBeLessThan(upgrade.indexOf("\nold=$(live)"));
+  });
+
+  // core-blue serves; the stand-in docker starts core-green, which answers at once.
+  const serving = (s: Stage, env: string) => {
+    writeFileSync(join(s.root, "deploy/proxy/upstream"), "to core-blue:8801\n");
+    writeFileSync(s.envFile, env);
+    chmodSync(s.envFile, 0o640);
+  };
+  const acted = (s: Stage) => s.calls().filter((c) => / (up|stop|start|exec|run|reload) /.test(` ${c} `));
+
+  it("after the switch deploy/.env is replaced once, by a copy with all four lines: every other line as it was, the mode kept, values written as they are", () => {
+    const s = stage();
+    // Other lines hold what sed would read as more than text; a line without a newline at the end; a comment
+    // that looks like one of the names.
+    const other = "# KE_WEB_DIR=/not/this/one\nKE_UID=10001\nKE_NOTE=a|b&c \\1 d\nKE_PORT=8811";
+    serving(s, `KE_TAG=abc1234\nCOMPOSE_PROFILES=blue,a&b|c\nKE_WEB_DIR=/srv/web-releases/v1.2.2\n${other}`);
+    const inode = statSync(s.envFile).ino;
+    const r = s.run("upgrade.sh", ["--web", "/srv/web-releases/v1.2.3", "def5678"], { KE_UPGRADE_DRAIN: "0" });
+    expect([r.status, r.err]).toEqual([0, ""]);
+    expect(readFileSync(s.envFile, "utf8")).toBe(
+      `KE_TAG=def5678\nCOMPOSE_PROFILES=green,a&b|c,tunnel\nKE_WEB_DIR=/srv/web-releases/v1.2.3\n${other}\nKE_WEB_DIR_BEFORE=/srv/web-releases/v1.2.2\n`,
+    );
+    // Another file under the same name (one rename), with the mode the file had; no copy is left beside it.
+    expect(statSync(s.envFile).ino).not.toBe(inode);
+    expect(statSync(s.envFile).mode & 0o777).toBe(0o640);
+    expect(readdirSync(join(s.root, "deploy")).filter((f) => f.startsWith(".env"))).toEqual([".env"]);
+    // The new one was started and the proxy moved before the file was touched.
+    expect(acted(s).some((c) => c.includes("up -d --no-deps --force-recreate core-green"))).toBe(true);
+    expect(readFileSync(join(s.root, "deploy/proxy/upstream"), "utf8")).toBe("to core-green:8801\n");
+
+    // Going back: the two directories change places, each line written where it stands.
+    const back = s.run("upgrade.sh", ["--web", "/srv/web-releases/v1.2.2"], { KE_UPGRADE_DRAIN: "0" });
+    expect([back.status, back.err]).toEqual([0, ""]);
+    expect(readFileSync(s.envFile, "utf8")).toBe(
+      `KE_TAG=def5678\nCOMPOSE_PROFILES=blue,a&b|c,tunnel\nKE_WEB_DIR=/srv/web-releases/v1.2.2\n${other}\nKE_WEB_DIR_BEFORE=/srv/web-releases/v1.2.3\n`,
+    );
+  });
+
+  it("a KE_WEB_DIR in deploy/.env that is not a path by the rule of --web is refused before anything is touched", () => {
+    for (const was of ["/srv/x|y", "/srv/x&y", "/srv/web releases/v1", "/srv/web/", "/srv/web/.", "/srv/../web", "web", "/srv/$(id)", "/srv/x\\1"]) {
+      const s = stage();
+      const env = `KE_TAG=abc1234\nKE_UID=10001\nCOMPOSE_PROFILES=blue\nKE_WEB_DIR=${was}\n`;
+      serving(s, env);
+      const r = s.run("upgrade.sh", ["--web", "/srv/web-releases/v1.2.3"], { KE_UPGRADE_DRAIN: "0" });
+      expect([was, r.status]).toEqual([was, 1]);
+      expect(r.err).toContain(`KE_WEB_DIR of ${s.envFile} is "${was}", which is not an absolute path`);
+      expect(r.err).toContain("Nothing was changed");
+      expect([was, acted(s)]).toEqual([was, []]);
+      expect(readFileSync(s.envFile, "utf8")).toBe(env);
+      expect(readFileSync(join(s.root, "deploy/proxy/upstream"), "utf8")).toBe("to core-blue:8801\n");
+      // Without --web that line is not written again and an upgrade of the image goes on as before.
+      const plain = s.run("upgrade.sh", [], { KE_UPGRADE_DRAIN: "0" });
+      expect([was, plain.status, plain.err]).toEqual([was, 0, ""]);
+      expect(readFileSync(s.envFile, "utf8")).toBe(`KE_TAG=abc1234\nKE_UID=10001\nCOMPOSE_PROFILES=green,tunnel\nKE_WEB_DIR=${was}\n`);
+    }
+    // No directory before (the first one ever): nothing to keep, nothing to refuse.
+    const s = stage();
+    serving(s, "KE_TAG=abc1234\nCOMPOSE_PROFILES=blue\n");
+    expect(s.run("upgrade.sh", ["--web", "/srv/web-releases/v1.2.3"], { KE_UPGRADE_DRAIN: "0" }).status).toBe(0);
+    expect(readFileSync(s.envFile, "utf8")).toBe("KE_TAG=abc1234\nCOMPOSE_PROFILES=green,tunnel\nKE_WEB_DIR=/srv/web-releases/v1.2.3\n");
+  });
+
+  it("a deploy/.env that could not be replaced at the end is refused at the start", () => {
+    if (process.getuid?.() === 0) return; // root may write anywhere
+    const s = stage();
+    serving(s, "KE_TAG=abc1234\nCOMPOSE_PROFILES=blue\nKE_WEB_DIR=/srv/web\n");
+    chmodSync(s.envFile, 0o440);
+    const r = s.run("upgrade.sh", ["--web", "/srv/web-releases/v1.2.3"]);
+    expect([r.status, r.err]).toEqual([1, expect.stringContaining("cannot be written by")]);
+    expect(acted(s)).toEqual([]);
+  });
+
+  it("deploy/.env keeps its owner and group: a file whoever runs this cannot give to them, or a symbolic link, is refused before anything is touched", () => {
+    const env = "KE_TAG=abc1234\nCOMPOSE_PROFILES=blue\nKE_WEB_DIR=/srv/web\n";
+    // The copy is given the file's owner and group, by reference, and the script asks whether that worked.
+    const ok = stage();
+    serving(ok, env);
+    expect(ok.run("upgrade.sh", ["--web", "/srv/web-releases/v1.2.3"], { KE_UPGRADE_DRAIN: "0" }).status).toBe(0);
+    const given = readFileSync(join(ok.root, "chown-calls"), "utf8").split("\n").filter(Boolean);
+    // Once to find out, at the start, and once for the copy that takes the file's name.
+    expect(given).toEqual([`--reference=${ok.envFile} ${ok.envFile}.upgrade-new`, `--reference=${ok.envFile} ${ok.envFile}.upgrade-new`]);
+    expect(upgrade).not.toMatch(/chown[^\n]*\|\| true/);
+
+    const s = stage();
+    serving(s, env);
+    for (const args of [["--web", "/srv/web-releases/v1.2.3"], ["def5678"], ["--stop-first", "def5678"]]) {
+      const r = s.run("upgrade.sh", args, { CHOWN_REFUSED: "1" });
+      expect([args, r.status, r.out]).toEqual([args, 1, ""]);
+      expect(r.err).toMatch(/deploy\/\.env belongs to \d+:\d+, and \S+ \(\d+:\d+\) cannot give a file to that owner and group/);
+      expect(r.err).toContain("Nothing was changed");
+    }
+    expect(acted(s)).toEqual([]);
+    expect(readFileSync(s.envFile, "utf8")).toBe(env);
+    expect(readdirSync(join(s.root, "deploy")).filter((f) => f.startsWith(".env"))).toEqual([".env"]);
+
+    // A link: a rename would put a file in its place. Refused, and it is still the link.
+    const l = stage();
+    serving(l, env);
+    const kept = join(l.root, "kept.env");
+    writeFileSync(kept, env);
+    rmSync(l.envFile);
+    symlinkSync(kept, l.envFile);
+    const r = l.run("upgrade.sh", ["--web", "/srv/web-releases/v1.2.3"]);
+    expect([r.status, r.out]).toEqual([1, ""]);
+    expect(r.err).toContain("deploy/.env is a symbolic link");
+    expect(r.err).toContain("Nothing was changed");
+    expect(acted(l)).toEqual([]);
+    expect(lstatSync(l.envFile).isSymbolicLink()).toBe(true);
+    expect(readFileSync(kept, "utf8")).toBe(env);
+  });
+
+  it("the switch is done and deploy/.env could not be written (a disk that is full): it says so, with what to do, and the same command again writes it", () => {
+    const s = stage();
+    const env = "KE_TAG=abc1234\nCOMPOSE_PROFILES=blue\nKE_WEB_DIR=/srv/web-releases/v1.2.2\n";
+    serving(s, env);
+    const r = s.run("upgrade.sh", ["--web", "/srv/web-releases/v1.2.3", "def5678"], { KE_UPGRADE_DRAIN: "0", SYNC_FAILS: "1" });
+    expect(r.status).toBe(1);
+    expect(r.err).toContain("sync: No space left on device");
+    expect(r.err).toContain("upgrade: THE SWITCH IS DONE: core-green serves keepessence-core:def5678 with the web app of /srv/web-releases/v1.2.3, and core-blue is stopped");
+    expect(r.err).toContain("deploy/.env could not be written");
+    expect(r.err).toContain("KE_TAG=def5678 COMPOSE_PROFILES=green,tunnel KE_WEB_DIR_BEFORE=/srv/web-releases/v1.2.2 KE_WEB_DIR=/srv/web-releases/v1.2.3 are not in it");
+    expect(r.err).toContain("run the same command again");
+    expect(r.out).not.toContain("done:");
+    // The file is whole and as it was; no copy is left; the proxy is on the new one.
+    expect(readFileSync(s.envFile, "utf8")).toBe(env);
+    expect(readdirSync(join(s.root, "deploy")).filter((f) => f.startsWith(".env"))).toEqual([".env"]);
+    expect(readFileSync(join(s.root, "deploy/proxy/upstream"), "utf8")).toBe("to core-green:8801\n");
+    // The same command again, with room on the disk.
+    const again = s.run("upgrade.sh", ["--web", "/srv/web-releases/v1.2.3", "def5678"], { KE_UPGRADE_DRAIN: "0" });
+    expect([again.status, again.err]).toEqual([0, ""]);
+    expect(readFileSync(s.envFile, "utf8")).toBe("KE_TAG=def5678\nCOMPOSE_PROFILES=blue,tunnel\nKE_WEB_DIR=/srv/web-releases/v1.2.3\nKE_WEB_DIR_BEFORE=/srv/web-releases/v1.2.2\n");
+  });
+
+  it("docker refuses to start the new one (the directory is not there): it ends saying that nothing was changed", () => {
+    const s = stage();
+    const env = "KE_TAG=abc1234\nCOMPOSE_PROFILES=blue\nKE_WEB_DIR=/srv/web\n";
+    serving(s, env);
+    const r = s.run("upgrade.sh", ["--web", "/srv/web-releases/v9.9.9"], { UP_STATUS: "1" });
+    expect(r.status).toBe(1);
+    expect(r.err).toContain("core-green could not be started on abc1234 with the web app of /srv/web-releases/v9.9.9");
+    expect(r.err).toContain("core-blue (abc1234) served all along; nothing was changed");
+    expect(readFileSync(s.envFile, "utf8")).toBe(env);
+    expect(readFileSync(join(s.root, "deploy/proxy/upstream"), "utf8")).toBe("to core-blue:8801\n");
+    expect(acted(s).filter((c) => c.includes(" stop ")).map((c) => c.trim().split(" ").pop())).toEqual(["core-green"]);
+  });
+
+  it("is refused with --stop-first, and for the move from the layout before the proxy, before anything is touched", () => {
+    const refusal = upgrade.indexOf('if [ -n "$web" ] && [ "$stop_first" = 1 ]; then');
+    expect(refusal).toBeGreaterThan(upgrade.indexOf("legacy=1; stop_first=1"));
+    // Nothing is started, stopped or moved before it: the first of those is further down.
+    for (const act of ["start_new\n", "compose stop", 'point "$new"', "write_upstream \"$new\"\n    #"]) {
+      expect(upgrade.indexOf(act, upgrade.indexOf("\nold=$(live)"))).toBeGreaterThan(refusal);
+    }
+    const s = stage();
+    const before = readFileSync(s.envFile, "utf8");
+    const r = s.run("upgrade.sh", ["--stop-first", "--web", "/srv/web-releases/v1.2.3"]);
+    expect([r.status, r.err]).toEqual([1, expect.stringContaining("--web and --stop-first do not go together")]);
+    expect(s.calls().filter((c) => / (up|stop|start|exec|run) /.test(` ${c} `))).toEqual([]);
+    expect(readFileSync(s.envFile, "utf8")).toBe(before);
+  });
+
+  it("takes an absolute path that is nothing but a path, and says so before anything else", () => {
+    const s = stage();
+    for (const dir of ["web-releases/v1.2.3", "/srv/web releases/v1", "/srv/x|y", "/srv/x&y", "/srv/$HOME", "/srv/x/", "/", "--stop-first", "/srv/web-releases/v1.2.3/.", "/srv/./web", "/srv/web-releases/../x", "/..", "/srv/.."]) {
+      const r = s.run("upgrade.sh", ["--web", dir]);
+      expect([dir, r.status]).toEqual([dir, 1]);
+      expect(r.err).toContain("is not an absolute path");
+    }
+    expect(s.run("upgrade.sh", ["--web"]).err).toContain("--web needs a directory");
+    expect(s.calls()).toEqual([]);
+  });
+});
+
+describe("deploy/web.sh", () => {
+  it("can be run, and uses nothing the server's host lacks: no git, no rsync, no sudo, no Node of the host", () => {
+    expect(statSync("deploy/web.sh").mode & 0o111).toBe(0o111);
+    const commands = webScript.split("\n").filter((line) => !line.trim().startsWith("#")).join("\n");
+    // None of them where a command stands: at the start of a line, after ; & | ( or in $( ).
+    expect(commands).not.toMatch(/(^|[;&|(]|\$\()\s*(git|rsync|sudo|npm|npx|node|jq|python3?)\s/m);
+    // The one mention of sudo is in a message: how the directory is made, once, by hand.
+    expect(commands.match(/\bsudo\b/g)).toHaveLength(1);
+    expect(commands).toContain("Once: sudo install -d");
+  });
+
+  it("neither script calls git or rsync, and the README says how its git steps run on a host that has no git", () => {
+    for (const script of [webScript, upgrade]) {
+      const commands = script.split("\n").filter((line) => !line.trim().startsWith("#")).join("\n");
+      expect(commands).not.toMatch(/(^|[;&|(]|\$\()\s*(git|rsync)\s/m);
+    }
+    const readme = readFileSync("deploy/README.md", "utf8");
+    // One definition; every `git …` line after it is the same text with and without git on the host.
+    expect(readme).toContain('git() { docker run --rm --user "$(stat -c %u:%g .)" -e HOME=/tmp -v "$PWD":"$PWD" -w "$PWD" alpine/git:v2.54.1 "$@"; }');
+    // No step clones into a path given to git: the function sees the current directory only.
+    expect(readme).not.toMatch(/git clone \S+ \//);
+    // rsync is named only to say that it is not used, and what not to do with it.
+    const rsync = readme.split("\n").filter((line) => line.includes("rsync"));
+    expect(rsync.length).toBeGreaterThan(0);
+    for (const line of rsync) expect(line).toMatch(/用不到|不用 git、rsync|需要 rsync|不要往正在用的目录里换文件/);
+  });
+
+  it("works inside web-releases only in a container: as the owner of the directory, no network, nothing else writable", () => {
+    const run = /\nin_releases\(\) \{\n([\s\S]*?)\n\}\n/.exec(webScript)![1]!;
+    for (const part of ["--rm", "--network none", "--read-only", "--cap-drop ALL", '--user "$uid:$gid"', '"type=bind,source=$releases,target=/releases"']) expect(run).toContain(part);
+    // Nothing else of the script changes a file under it: no command of the host that writes is given a path there.
+    expect(webScript).not.toMatch(/\b(cp|mv|rm|chmod|chown|mkdir|ln|tar|touch)\s[^\n;|]*\$releases/);
+  });
+
+  it("the files it refuses a build for are the ones the application refuses to start on", () => {
+    const refused = /^const CONFIG_FILES = \[(.*)\];$/m.exec(readFileSync("src/node/web.ts", "utf8"))![1]!.replace(/[" ]/g, "").split(",");
+    expect(/^config_files="(.*)"$/m.exec(webScript)![1]!.split(" ")).toEqual(refused);
+  });
+
+  it.skipIf(!hasCurl)("fetch: a build whose SHA-256 and content are right is handed over to be put in web-releases/<tag>, as 10001", () => {
+    const s = stage();
+    const sha = s.release("v1.2.3", BUILD);
+    const r = s.run("web.sh", ["fetch", "v1.2.3", `sha256:${sha.toUpperCase()}`]);
+    expect([r.status, r.err]).toEqual([0, ""]);
+    expect(r.out).toContain(`sha256 matches: ${sha}`);
+    expect(r.out).toContain(`3 files, version 1.2.3, commit ${"c0ffee".repeat(7).slice(0, 40)}`);
+    expect(r.out).toContain(`ready: ${s.root}/web-releases/v1.2.3`);
+    const install = s.calls().filter((c) => c.includes("cp -R /build"));
+    expect(install).toHaveLength(1);
+    for (const part of ["run --rm --network none --read-only --cap-drop ALL --user 10001:10001", `type=bind,source=${s.root}/web-releases,target=/releases`, "-e TAG=v1.2.3", ",target=/build,readonly", "--entrypoint sh keepessence-core:abc1234", 'mv -T "/releases/.tmp-$TAG" "/releases/$TAG"']) {
+      expect(install[0]).toContain(part);
+    }
+    // Nothing that runs was touched, and nothing is left in the temporary directory.
+    expect(s.calls().filter((c) => c.startsWith("compose"))).toEqual([]);
+    expect(leftBy(s)).toEqual([]);
+    // version.json went to node of the application's image on its input: no network, nothing mounted.
+    const check = s.calls().filter((c) => c.includes("--entrypoint node"));
+    expect(check).toHaveLength(1);
+    expect(check[0]).toContain("run --rm -i --network none --read-only --cap-drop ALL --user 10001:10001 --entrypoint node keepessence-core:abc1234 -e");
+    expect(check[0]).not.toMatch(/--mount|-v /);
+  });
+
+  it.skipIf(!hasCurl)("fetch: works beside web-releases, or where KE_WEB_TMP says, never in the system's temporary directory; what a killed fetch left is removed", () => {
+    const s = stage();
+    const sha = s.release("v1.2.3", BUILD);
+    // Left by a fetch that was killed, with a folder nobody may enter.
+    mkdirSync(join(s.root, ".web-fetch.killed/build/assets"), { recursive: true });
+    chmodSync(join(s.root, ".web-fetch.killed/build"), 0o000);
+    expect(s.run("web.sh", ["fetch", "v1.2.3", sha]).status).toBe(0);
+    const mounted = (c: string) => /type=bind,source=(\S+)\/build,target=\/build,readonly/.exec(c)![1]!;
+    const first = mounted(s.calls().filter((c) => c.includes("cp -R /build"))[0]!);
+    expect(dirname(first)).toBe(s.root); // beside web-releases
+    expect(leftBy(s)).toEqual([]);
+    const elsewhere = join(s.root, "elsewhere");
+    mkdirSync(elsewhere);
+    expect(s.run("web.sh", ["fetch", "v1.2.3", sha], { KE_WEB_TMP: elsewhere }).status).toBe(0);
+    expect(dirname(mounted(s.calls().filter((c) => c.includes("cp -R /build"))[1]!))).toBe(elsewhere);
+    expect(readdirSync(elsewhere)).toEqual([]);
+    expect(readdirSync(join(s.root, "tmp"))).toEqual([]);
+    const none = s.run("web.sh", ["fetch", "v1.2.3", sha], { KE_WEB_TMP: join(s.root, "not-there") });
+    expect([none.status, none.err]).toEqual([1, expect.stringContaining("KE_WEB_TMP")]);
+  });
+
+  it.skipIf(!hasCurl)("fetch: a package larger than the limit, packed or unpacked, is refused before anything of it is unpacked; a folder of mode 000 in it is no obstacle to the checks or to cleaning up", () => {
+    const s = stage();
+    const big = { ...BUILD, "assets/big.bin": "\0".repeat(3 * 1048576) };
+    const sha = s.release("v1.2.3", big);
+    const unpacked = s.run("web.sh", ["fetch", "v1.2.3", sha], { KE_WEB_MAX_UNPACKED_MB: "2" });
+    expect([unpacked.status, unpacked.err]).toEqual([1, expect.stringContaining("unpacks to more than 2 MB (KE_WEB_MAX_UNPACKED_MB). Nothing was unpacked")]);
+    expect(s.run("web.sh", ["fetch", "v1.2.3", sha], { KE_WEB_MAX_UNPACKED_MB: "4" }).status).toBe(0);
+    // Not compressible: 2 MB of it stay 2 MB.
+    const noise = { ...BUILD, "assets/noise.bin": randomBytes(2 * 1048576).toString("latin1") };
+    const packed = s.run("web.sh", ["fetch", "v1.2.3", s.release("v1.2.3", noise)], { KE_WEB_MAX_DOWNLOAD_MB: "1" });
+    expect([packed.status, packed.err]).toEqual([1, expect.stringMatching(/could not download|more than 1 MB \(KE_WEB_MAX_DOWNLOAD_MB\)/)]);
+    for (const bad of ["0", "abc", "1.5", "123456"]) {
+      expect(s.run("web.sh", ["fetch", "v1.2.3", sha], { KE_WEB_MAX_DOWNLOAD_MB: bad }).err).toContain("KE_WEB_MAX_DOWNLOAD_MB is a number of megabytes");
+    }
+    expect(s.calls().filter((c) => c.includes("cp -R /build"))).toHaveLength(1);
+    expect(leftBy(s)).toEqual([]);
+
+    // A folder nobody may enter, as a package can have it: the checks see into it, and it is cleaned up after.
+    const closed = stage();
+    const pack = (links: Record<string, string>) => {
+      const dir = mkdtempSync(join(closed.root, "closed-"));
+      for (const [name, content] of Object.entries(BUILD)) {
+        mkdirSync(dirname(join(dir, name)), { recursive: true });
+        writeFileSync(join(dir, name), content);
+      }
+      for (const [name, target] of Object.entries(links)) symlinkSync(target, join(dir, name));
+      mkdirSync(join(closed.root, "downloads/v1.2.3"), { recursive: true });
+      const tar = join(dir, "..", "closed.tar");
+      const file = join(closed.root, "downloads/v1.2.3/keepessence-web-v1.2.3.tar.gz");
+      rmSync(tar, { force: true });
+      rmSync(file, { force: true });
+      // The folder's own entry says mode 000; what is in it follows, as tar writes any folder.
+      expect(spawnSync("tar", ["-cf", tar, "-C", dir, "--no-recursion", "--mode=000", "./assets"]).status).toBe(0);
+      expect(spawnSync("tar", ["-rf", tar, "-C", dir, ...readdirSync(join(dir, "assets")).map((f) => `./assets/${f}`), "./index.html", "./version.json"]).status).toBe(0);
+      expect(spawnSync("sh", ["-c", 'gzip -c "$0" > "$1"', tar, file]).status).toBe(0);
+      expect(spawnSync("tar", ["-tvzf", file], { encoding: "utf8" }).stdout).toMatch(/^d--------- .* \.\/assets\/$/m);
+      return spawnSync("sha256sum", [file], { encoding: "utf8" }).stdout.split(" ")[0]!;
+    };
+    const linked = closed.run("web.sh", ["fetch", "v1.2.3", pack({ "assets/link.js": "/etc/passwd" })]);
+    expect([linked.status, linked.err]).toEqual([1, expect.stringMatching(/neither a file nor a folder.*assets\/link\.js/)]);
+    expect(leftBy(closed)).toEqual([]);
+    const r = closed.run("web.sh", ["fetch", "v1.2.3", pack({})]);
+    expect([r.status, r.err]).toEqual([0, ""]);
+    expect(r.out).toContain("the build is in order: 3 files");
+    expect(leftBy(closed)).toEqual([]);
+  });
+
+  it.skipIf(!hasCurl)("fetch: refuses, before anything is handed over to be put in place, a file with another SHA-256 and a build that is not in order", () => {
+    const s = stage();
+    const refusedFor = (tag: string, files: Record<string, string>, why: RegExp, links?: Record<string, string>) => {
+      const r = s.run("web.sh", ["fetch", tag, s.release(tag, files, links)]);
+      expect([tag, r.status, r.err]).toEqual([tag, 1, expect.stringMatching(why)]);
+    };
+    const { "index.html": _page, ...noIndex } = BUILD;
+    const { "version.json": _version, ...noVersion } = BUILD;
+    refusedFor("v1.2.3", noIndex, /no index\.html/);
+    for (const name of ["_headers", "_redirects", ".assetsignore", "_worker.js"]) refusedFor("v1.2.3", { ...BUILD, [name]: "x" }, new RegExp(`has ${name.replace(".", "\\.")} at its top`));
+    refusedFor("v1.2.3", BUILD, /neither a file nor a folder.*assets\/link\.js/, { "assets/link.js": "/etc/passwd" });
+    refusedFor("v1.2.3", noVersion, /no version\.json/);
+    refusedFor("v1.2.4", BUILD, /version\.json says version "1\.2\.3", the tag is v1\.2\.4/);
+    refusedFor("v1.2.3", { ...BUILD, "version.json": "{}" }, /version\.json says version ""/);
+    // The file is parsed. Text that holds the three names and values but is not JSON, or not an object, is not it.
+    const said = BUILD["version.json"];
+    refusedFor("v1.2.3", { ...BUILD, "version.json": `not json ${said.slice(1, -1)}` }, /version\.json is not JSON/);
+    refusedFor("v1.2.3", { ...BUILD, "version.json": `${said} trailing` }, /version\.json is not JSON/);
+    refusedFor("v1.2.3", { ...BUILD, "version.json": `// ${said}\n{}` }, /version\.json is not JSON/);
+    refusedFor("v1.2.3", { ...BUILD, "version.json": "" }, /version\.json is not JSON/);
+    refusedFor("v1.2.3", { ...BUILD, "version.json": `[${said}]` }, /version\.json is JSON, but not an object/);
+    refusedFor("v1.2.3", { ...BUILD, "version.json": "null" }, /version\.json is JSON, but not an object/);
+    refusedFor("v1.2.3", { ...BUILD, "version.json": `{"x":${said}}` }, /version\.json says version ""/);
+    refusedFor("v1.2.3", { ...BUILD, "version.json": '{"name":"keepessence-web","version":1.2,"commit":"' + "a".repeat(40) + '"}' }, /version\.json says version 1\.2, the tag is v1\.2\.3/);
+    refusedFor("v1.2.3", { ...BUILD, "version.json": '{"name":"keepessence-web","version":"1.2.3","commit":["' + "a".repeat(40) + '"]}' }, /version\.json says commit \["a{40}"\]/);
+    refusedFor("v1.2.3", { ...BUILD, "version.json": '{"name":"keepessence-web","version":"1.2.3","commit":"' + "A".repeat(40) + '"}' }, /which is not the full id of a commit/);
+    refusedFor("v1.2.3", { ...BUILD, "version.json": `{"name":"keepessence-web","version":"1.2.3","commit":"${"a".repeat(40)}","pad":"${"x".repeat(70000)}"}` }, /version\.json is larger than 64 kB/);
+    // What the web repository's release writes, and nothing that only resembles it (web#100): the name and a commit's full id.
+    refusedFor("v1.2.3", { ...BUILD, "version.json": '{"name":"something-else","version":"1.2.3","commit":"' + "a".repeat(40) + '"}' }, /version\.json says name "something-else", not "keepessence-web"/);
+    refusedFor("v1.2.3", { ...BUILD, "version.json": '{"version":"1.2.3"}' }, /version\.json says name ""/);
+    refusedFor("v1.2.3", { ...BUILD, "version.json": '{"name":"keepessence-web","version":"1.2.3","commit":"abc1234"}' }, /version\.json says commit "abc1234", which is not the full id of a commit/);
+    refusedFor("v1.2.3", { ...BUILD, "version.json": '{"name":"keepessence-web","version":"1.2.3"}' }, /version\.json says commit ""/);
+
+    s.release("v1.2.3", BUILD);
+    const other = s.run("web.sh", ["fetch", "v1.2.3", "0".repeat(64)]);
+    expect([other.status, other.err]).toEqual([1, expect.stringMatching(/SHA-256 does not match: the file is [0-9a-f]{64}, expected 0{64}\. Nothing was unpacked/)]);
+    const missing = s.run("web.sh", ["fetch", "v9.9.9", "0".repeat(64)]);
+    expect([missing.status, missing.err]).toEqual([1, expect.stringContaining("could not download")]);
+
+    // docker was asked whether the image and the directory are there, and to read version.json: nothing else.
+    expect(s.calls().filter((c) => !c.startsWith("image inspect ") && !c.includes("test -d /releases") && !c.includes("--entrypoint node"))).toEqual([]);
+    expect(leftBy(s)).toEqual([]);
+    expect(readdirSync(join(s.root, "tmp"))).toEqual([]);
+    expect(existsSync(join(s.root, "web-releases"))).toBe(false);
+  });
+
+  it.skipIf(!hasCurl)("fetch: a version that is there already is refused, not written over", () => {
+    const s = stage();
+    const sha = s.release("v1.2.3", BUILD);
+    const r = s.run("web.sh", ["fetch", "v1.2.3", sha], { INSTALL_STATUS: "4" });
+    expect([r.status, r.err]).toEqual([1, expect.stringContaining("web-releases/v1.2.3 is there already")]);
+    // The check and the copy are one run of one script, under the lock: the check comes first in it.
+    const script = /\n  in_releases '\n([\s\S]*?)\n  ' -e "TAG=\$tag"/.exec(webScript)![1]!;
+    expect(script.indexOf('if [ -e "/releases/$TAG" ] || [ -L "/releases/$TAG" ]; then exit 4; fi')).toBeGreaterThan(0);
+    expect(script.indexOf("exit 4")).toBeLessThan(script.indexOf("rm -rf"));
+    expect(script.indexOf("exit 4")).toBeLessThan(script.indexOf("cp -R"));
+  });
+
+  it("a tag is a version of the web repository and a SHA-256 is 64 hex digits: nothing else gets as far as a download", () => {
+    const s = stage();
+    for (const tag of ["1.2.3", "v1.2", "../v1.2.3", "v1.2.3/..", "-v1.2.3", "v1.2.3 x", "latest", ""]) {
+      const r = s.run("web.sh", ["fetch", tag, "0".repeat(64)]);
+      expect([tag, r.status, r.err]).toEqual([tag, 1, expect.stringContaining("is not a tag like v1.12.15")]);
+      expect(s.run("web.sh", ["use", tag || "x"]).status).toBe(1);
+    }
+    for (const sha of ["", "abc", "0".repeat(63), "g".repeat(64), `${"0".repeat(64)} x`]) {
+      expect([sha, s.run("web.sh", ["fetch", "v1.2.3", sha]).err]).toEqual([sha, expect.stringContaining("64 hex digits")]);
+    }
+    expect(s.run("web.sh", ["fetch", "v1.2.3"]).status).toBe(1);
+    expect(s.run("web.sh", ["nonsense"]).err).toContain("unknown command");
+    expect(s.calls()).toEqual([]);
+  });
+
+  it("use: hands the version's directory to deploy/upgrade.sh --web, and that is the only way it changes what is served", () => {
+    const use = /\nuse\(\) \{\n([\s\S]*?)\n\}\n/.exec(webScript)![1]!;
+    expect(use).toContain('"$here/upgrade.sh" --web "$dir"');
+    expect(use).toContain("dir=$releases/$target");
+    // Nothing in the script starts, stops or recreates a container of the deployment, or writes deploy/.env.
+    expect(webScript).not.toMatch(/compose (up|stop|start|restart|down|rm|run)\b/);
+    expect(webScript).not.toMatch(/env_set|>> ?"\$envfile"|sed -i/);
+  });
+
+  it("prune: never the directory deploy/.env names, the one before it, or one a container has mounted; the newest of the rest stay", () => {
+    const held = /\nheld\(\) \{\n([\s\S]*?)\n\}\n/.exec(webScript)![1]!;
+    for (const part of ["env_get KE_WEB_DIR)", "env_get KE_WEB_DIR_BEFORE)", '<<< "$mounts"']) expect(held).toContain(part);
+    // Every container, running or not, of any compose project.
+    expect(/\nmounted\(\) \{\n([\s\S]*?)\n\}\n/.exec(webScript)![1]!).toContain("docker ps -aq");
+    const prune = /\nprune\(\) \{\n([\s\S]*?)\n\}\n/.exec(webScript)![1]!;
+    expect(prune).toContain("local keep=2");
+    expect(prune.indexOf('if [ -n "$why" ]; then say "keep')).toBeLessThan(prune.indexOf('remove+=("$name")\n  done'));
+    // Not beside an upgrade, which may be starting a container on a directory nothing names yet.
+    expect(prune).toContain('exec 9> "$here/.upgrade.lock"');
+    expect(prune.indexOf("flock -n 9")).toBeLessThan(prune.indexOf("rm -rf"));
+  });
+
+  // web-releases as a real directory, and the scripts that run in the container run on it for real.
+  const releasesOf = (s: Stage, names: string[]) => {
+    const dir = join(s.root, "web-releases");
+    for (const name of names) {
+      mkdirSync(join(dir, name, "assets"), { recursive: true });
+      writeFileSync(join(dir, name, "index.html"), name);
+      writeFileSync(join(dir, name, "version.json"), `{"name":"keepessence-web","version":"${name.slice(1)}","commit":"${"a".repeat(40)}"}`);
+      chmodSync(join(dir, name, "index.html"), 0o400);
+      chmodSync(join(dir, name, "assets"), 0o500);
+      chmodSync(join(dir, name), 0o500);
+    }
+    return dir;
+  };
+  const open = (dir: string) => spawnSync("chmod", ["-R", "u+rwx", dir]);
+
+  it("prune --keep takes a number of one to four digits and nothing else: a number too large to count to removes nothing", () => {
+    const s = stage();
+    const dir = releasesOf(s, ["v1.0.0", "v1.0.1", "v1.0.2", "v1.0.3", "v1.0.4", "v1.0.5"]);
+    writeFileSync(s.envFile, `${readFileSync(s.envFile, "utf8")}KE_WEB_DIR=${dir}/v1.0.5\nKE_WEB_DIR_BEFORE=${dir}/v1.0.0\n`);
+    const real = { RELEASES_REAL: dir };
+    for (const keep of ["99999999999999999999", "9223372036854775808", "12345", "-1", "1.5", "2x", " 2", "", "--dry-run"]) {
+      for (const args of [["--keep", keep], ["--keep", keep, "--dry-run"], ["--dry-run", "--keep", keep]]) {
+        const r = s.run("web.sh", ["prune", ...args], real);
+        expect([keep, r.status, r.out]).toEqual([keep, 1, ""]);
+        expect(r.err).toContain("--keep needs a number, 0 to 9999: nothing was removed");
+      }
+    }
+    expect(s.run("web.sh", ["prune", "--keep"], real).err).toContain("--keep needs a number");
+    // Refused before the directory, docker or the lock were looked at.
+    expect(s.calls()).toEqual([]);
+    expect(readdirSync(dir).sort()).toEqual(["v1.0.0", "v1.0.1", "v1.0.2", "v1.0.3", "v1.0.4", "v1.0.5"]);
+
+    // The largest it takes keeps everything; 0008 is eight, not a number the shell stumbles over.
+    for (const keep of ["9999", "0008", "4"]) {
+      const r = s.run("web.sh", ["prune", "--keep", keep, "--dry-run"], real);
+      expect([keep, r.status, r.err]).toEqual([keep, 0, ""]);
+      expect(r.out).not.toMatch(/^remove /m);
+      expect(r.out).toContain("nothing to remove");
+    }
+    // The default: the two newest of the four that nothing holds.
+    const dry = s.run("web.sh", ["prune", "--dry-run"], real);
+    expect(dry.out.split("\n").filter((l) => /^(keep|remove) /.test(l))).toEqual([
+      "keep    v1.0.5 (deploy/.env names it)",
+      "keep    v1.0.4 (one of the 2 newest of the rest)",
+      "keep    v1.0.3 (one of the 2 newest of the rest)",
+      "remove  v1.0.2",
+      "remove  v1.0.1",
+      "keep    v1.0.0 (the one before)",
+    ]);
+    expect(readdirSync(dir)).toHaveLength(6);
+    const r = s.run("web.sh", ["prune", "--keep", "0"], real);
+    expect([r.status, r.err]).toEqual([0, ""]);
+    expect(readdirSync(dir).sort()).toEqual(["v1.0.0", "v1.0.5"]);
+    open(dir);
+  });
+
+  it("prune removes a symbolic link in web-releases as a link: what it points to keeps its files and its modes", () => {
+    const s = stage();
+    const dir = releasesOf(s, ["v1.0.0", "v1.0.1"]);
+    const served = releasesOf({ ...s, root: join(s.root, "served") }, ["v2.0.0"]);
+    writeFileSync(s.envFile, `${readFileSync(s.envFile, "utf8")}KE_WEB_DIR=${served}/v2.0.0\n`);
+    // Put there by hand: a link to the version that is served, one to nothing, and a fetch's leftover that is a link.
+    symlinkSync(join(served, "v2.0.0"), join(dir, "v0.9.0"));
+    symlinkSync(join(s.root, "not-there"), join(dir, "v0.8.0"));
+    symlinkSync(join(served, "v2.0.0"), join(dir, ".tmp-v3.0.0"));
+    const modes = () => ["", "index.html", "assets"].map((f) => statSync(join(served, "v2.0.0", f)).mode & 0o777);
+    expect(modes()).toEqual([0o500, 0o400, 0o500]);
+    const r = s.run("web.sh", ["prune", "--keep", "0"], { RELEASES_REAL: dir });
+    expect([r.status, r.err]).toEqual([0, ""]);
+    expect(r.out).toContain("removed 5");
+    expect(readdirSync(dir)).toEqual([]);
+    expect(modes()).toEqual([0o500, 0o400, 0o500]);
+    expect(readFileSync(join(served, "v2.0.0/index.html"), "utf8")).toBe("v2.0.0");
+    // A link whose name deploy/.env names stays, like a directory of that name.
+    symlinkSync(join(served, "v2.0.0"), join(dir, "v2.0.0"));
+    const kept = s.run("web.sh", ["prune", "--keep", "0"], { RELEASES_REAL: dir });
+    expect(kept.out).toContain("keep    v2.0.0 (deploy/.env names it)");
+    expect(readdirSync(dir)).toEqual(["v2.0.0"]);
+    expect(s.run("web.sh", ["list"], { RELEASES_REAL: dir }).out).toMatch(/v2\.0\.0\s+version link\s+deploy\/\.env names it/);
+    open(served);
+  });
+
+  it.skipIf(!hasCurl)("fetch: a file with holes in it does not get past the limit on what a package unpacks to", () => {
+    const s = stage();
+    // 3 MB as a reader sees it, a few bytes in the package and on the disk: tar writes it as a sparse entry.
+    const build = mkdtempSync(join(s.root, "sparse-"));
+    for (const [name, content] of Object.entries(BUILD)) {
+      mkdirSync(dirname(join(build, name)), { recursive: true });
+      writeFileSync(join(build, name), content);
+    }
+    expect(spawnSync("truncate", ["-s", "3M", join(build, "assets/holes.bin")]).status).toBe(0);
+    mkdirSync(join(s.root, "downloads/v1.2.3"), { recursive: true });
+    const file = join(s.root, "downloads/v1.2.3/keepessence-web-v1.2.3.tar.gz");
+    expect(spawnSync("tar", ["-S", "-czf", file, "-C", build, "."]).status).toBe(0);
+    expect(statSync(file).size).toBeLessThan(2000);
+    // What comes out of gzip is far below the limit: the first measure lets it through.
+    const stream = spawnSync("sh", ["-c", 'gzip -dc "$0" | wc -c', file], { encoding: "utf8" }).stdout.trim();
+    expect(Number(stream)).toBeLessThan(1048576);
+    const sha = spawnSync("sha256sum", [file], { encoding: "utf8" }).stdout.split(" ")[0]!;
+    const r = s.run("web.sh", ["fetch", "v1.2.3", sha], { KE_WEB_MAX_UNPACKED_MB: "1" });
+    expect([r.status, r.err]).toEqual([1, expect.stringMatching(/the file unpacks to 3\d{6} bytes as a reader counts them \(files with holes in them\), more than 1 MB \(KE_WEB_MAX_UNPACKED_MB\)\. Nothing was put in place/)]);
+    expect(s.calls().filter((c) => c.includes("cp -R /build") || c.includes("--entrypoint node"))).toEqual([]);
+    expect(leftBy(s)).toEqual([]);
+    // With room for it, the same package is a build like any other.
+    expect(s.run("web.sh", ["fetch", "v1.2.3", sha], { KE_WEB_MAX_UNPACKED_MB: "4" }).status).toBe(0);
+  });
+
+  it.skipIf(!hasCurl)("fetch: KE_WEB_TMP is an absolute path that is nothing but a path, and is refused before anything is looked at or downloaded", () => {
+    const s = stage();
+    const sha = s.release("v1.2.3", BUILD);
+    for (const dir of ["a,b", "a b"]) mkdirSync(join(s.root, dir));
+    for (const tmp of ["tmp", "./tmp", "../tmp", join(s.root, "a,b"), join(s.root, "a b"), `${s.root}/tmp/`, `${s.root}/./tmp`]) {
+      const r = s.run("web.sh", ["fetch", "v1.2.3", sha], { KE_WEB_TMP: tmp });
+      expect([tmp, r.status, r.out]).toEqual([tmp, 1, ""]);
+      expect(r.err).toContain(`web: KE_WEB_TMP: ${tmp} is not an absolute path`);
+      expect(r.err).toContain("Nothing was downloaded");
+    }
+    // docker was not asked anything, and no lock was taken.
+    expect(s.calls()).toEqual([]);
+    expect(existsSync(join(s.root, "deploy/.web.lock"))).toBe(false);
+    for (const ignore of [".gitignore", ".dockerignore"]) expect(readFileSync(ignore, "utf8")).toContain("deploy/.web-fetch.*\n");
+  });
+
+  it.skipIf(!hasCurl)("fetch: the temporary directory of a fetch that is at work is not taken for one left behind: two deployments may share KE_WEB_TMP", async () => {
+    const s = stage();
+    const sha = s.release("v1.2.3", BUILD);
+    const shared = join(s.root, "shared-tmp");
+    // Another deployment's fetch, at work: it holds the lock on its directory. And one that was killed.
+    for (const name of [".web-fetch.atwork", ".web-fetch.killed"]) mkdirSync(join(shared, name, "build"), { recursive: true });
+    const other = spawn("flock", [join(shared, ".web-fetch.atwork"), "sleep", "60"], { stdio: "ignore" });
+    try {
+      const held = () => spawnSync("flock", ["-n", join(shared, ".web-fetch.atwork"), "true"]).status !== 0;
+      for (let i = 0; i < 100 && !held(); i++) await new Promise((r) => setTimeout(r, 50));
+      expect(held()).toBe(true);
+      const r = s.run("web.sh", ["fetch", "v1.2.3", sha], { KE_WEB_TMP: shared });
+      expect([r.status, r.err]).toEqual([0, ""]);
+      expect(readdirSync(shared)).toEqual([".web-fetch.atwork"]);
+      expect(readdirSync(join(shared, ".web-fetch.atwork"))).toEqual(["build"]);
+    } finally {
+      other.kill("SIGKILL");
+    }
+  });
+
+  it("list and prune: a container that is gone between the listing and the question is left out; when docker cannot be asked, nothing is removed", () => {
+    const s = stage();
+    const dir = releasesOf(s, ["v1.0.0", "v1.0.1", "v1.0.2"]);
+    writeFileSync(s.envFile, `${readFileSync(s.envFile, "utf8")}KE_WEB_DIR=${dir}/v1.0.2\n`);
+    writeFileSync(join(s.root, "mounts/c1"), `${dir}/v1.0.0`);
+    const real = { RELEASES_REAL: dir, PS_IDS: "c1 c2 c3" };
+    // c2 was listed and is gone when it is asked about: the others are still asked, one by one.
+    const list = s.run("web.sh", ["list"], { ...real, GONE: "c2" });
+    expect([list.status, list.err]).toEqual([0, ""]);
+    expect(list.out).toMatch(/v1\.0\.0\s+version 1\.0\.0\s+mounted by name-c1\n/);
+    const asked = s.calls().filter((c) => c.startsWith("inspect --format {{$n"));
+    expect(asked.map((c) => c.split("}} ").pop())).toEqual(["c1 c2 c3 ", "c1 ", "c2 ", "c3 "]);
+    const dry = s.run("web.sh", ["prune", "--keep", "0", "--dry-run"], { ...real, GONE: "c2" });
+    expect([dry.status, dry.err]).toEqual([0, ""]);
+    expect(dry.out.split("\n").filter((l) => /^(keep|remove) /.test(l))).toEqual(["keep    v1.0.2 (deploy/.env names it)", "remove  v1.0.1", "keep    v1.0.0 (mounted by name-c1)"]);
+
+    // docker does not answer at all: which directory is mounted is not known, so none goes.
+    for (const command of [["prune", "--keep", "0"], ["list"]]) {
+      const r = s.run("web.sh", command, { ...real, INSPECT_DOWN: "1" });
+      expect([command[0], r.status]).toEqual([command[0], 1]);
+      expect(r.err).toContain("could not ask docker what container c1 has mounted (Cannot connect to the Docker daemon at unix:///var/run/docker.sock): nothing was removed");
+      expect(r.out).not.toMatch(/^(keep|remove) /m);
+    }
+    expect(readdirSync(dir).sort()).toEqual(["v1.0.0", "v1.0.1", "v1.0.2"]);
+
+    // And with the container gone, the real thing: the one nothing holds is removed, the mounted one stays.
+    const done = s.run("web.sh", ["prune", "--keep", "0"], { ...real, GONE: "c2" });
+    expect([done.status, done.err]).toEqual([0, ""]);
+    expect(readdirSync(dir).sort()).toEqual(["v1.0.0", "v1.0.2"]);
+    open(dir);
+  });
+
+  it("a directory is told by the last part of its path, so no path with a part that is . or .. is taken: not for web-releases either", () => {
+    const s = stage();
+    for (const releases of ["/srv/web-releases/.", "/srv/../web-releases", "/srv/./web-releases", "/srv/web-releases/"]) {
+      const r = s.run("web.sh", ["list"], { KE_WEB_RELEASES: releases });
+      expect([releases, r.status, r.err]).toEqual([releases, 1, expect.stringContaining("is not an absolute path")]);
+    }
+    for (const dir of ["/srv/web-releases/v1.2.3/.", "/srv/web-releases/../v1.2.3"]) {
+      const r = s.run("web.sh", ["use", dir]);
+      expect([dir, r.status, r.err]).toEqual([dir, 1, expect.stringContaining("is not an absolute path")]);
+    }
+    expect(s.calls()).toEqual([]);
+  });
+});
+
 describe("deploy/Dockerfile", () => {
-  it("pins one exact Node version, the one the steps build the web app with", () => {
+  it("pins one exact Node version, the one the steps name where a version of the web app has to be built by hand", () => {
     const image = /^ARG NODE_IMAGE=(\S+)$/m.exec(dockerfile)![1]!;
     expect(image).toMatch(/^node:26\.\d+\.\d+-bookworm-slim$/);
     const named = [...new Set(steps.match(/node:[0-9][0-9A-Za-z.-]*/g))];
