@@ -3,7 +3,7 @@
 import { describe, expect, it } from "vitest";
 import { advance, MINUTE } from "../src/clock";
 import { runMinute } from "../src/cron";
-import { setting, SETTING_NAMES, SETTINGS, SETTINGS_KEY } from "../src/services/settings";
+import { setting, SETTING_NAMES, SETTINGS, SETTINGS_KEY, TEXT_SETTING_NAMES } from "../src/services/settings";
 import { ADMIN, builtinModel, call, db, LLM, makeEnv, saveText, signIn } from "./helpers";
 
 const PATH = "/admin/assistants/settings";
@@ -28,7 +28,7 @@ describe("assistant settings: where a number comes from", () => {
     const env = await withTexts(NONE);
     expect(await values(env)).toEqual({ triage_batch: 5, analysis_batch: 2, analysis_budget_ms: 40_000, analysis_per_user_per_day: 200, digest_per_user_per_day: 1 });
     const view = (await admin(env, "GET")).json;
-    expect(Object.keys(view.settings)).toEqual(SETTING_NAMES);
+    expect(Object.keys(view.settings)).toEqual([...SETTING_NAMES, ...TEXT_SETTING_NAMES]);
     for (const name of SETTING_NAMES) {
       expect(view.settings[name]).toEqual({ value: SETTINGS[name].fallback, source: "default", without_runtime: SETTINGS[name].fallback, default: SETTINGS[name].fallback, min: SETTINGS[name].min, max: SETTINGS[name].max });
     }
@@ -97,7 +97,7 @@ describe("assistant settings: changing them", () => {
       { analysis_per_user_per_day: -1 },
       { digest_per_user_per_day: 11 },
       { triage_users_per_run: 2 },
-      { llm_model_worker: "x" },
+      { llm_model: "x" },
       { triage_batch: 9, analysis_batch: 99 }, // one good, one bad: neither is stored
     ]) {
       const r = await admin(env, "PUT", body);

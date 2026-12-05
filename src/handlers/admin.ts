@@ -14,8 +14,11 @@ import { CRON_KEYS } from "../cron";
 import type { Env } from "../env";
 import { err } from "../errors";
 import { releaseAllClaimsStatements } from "../services/accounts";
-import { modelFor } from "../services/model";
-import { loadSettingsRow, loadStoredSettings, saveSettingsStatements, SETTING_NAMES, SETTINGS, settingSourceWithoutRuntime, settingsSaved, settingsWereSaved, settingWithoutRuntime, validSetting, type SettingDef, type SettingName, type StoredSettings } from "../services/settings";
+import { modelFor, modelInForce, modelSourceFor, ROLE_DEFAULTS, tryModel, type Effort, type ModelRole } from "../services/model";
+import {
+  EFFORT_OPTIONS, loadSettingsRow, loadStoredSettings, MODEL_NAME_MAX, saveSettingsStatements, SETTING_NAMES, SETTINGS, settingSourceWithoutRuntime, settingsSaved, settingsWereSaved,
+  settingWithoutRuntime, TEXT_SETTING_NAMES, TEXT_SETTINGS, validSetting, validTextSetting, type SettingDef, type SettingName, type StoredSettings, type TextSettingDef, type TextSettingName,
+} from "../services/settings";
 import { likePattern } from "../services/work";
 import { addDays, localDay } from "../time";
 import { b64url, fromB64url, iso, newId, parseJson, safeEqual } from "../util";
@@ -244,11 +247,23 @@ const putFetch: AdminHandler = async (env, request) => {
   return json(await fetchView(env, s));
 };
 
-// ---------------------------------------------------------------- the built-in assistants' numbers
+// ---------------------------------------------------------------- the built-in assistants' numbers, models and efforts
 
-/** Every number with the value in force, where it comes from, and what it would be without the runtime setting. */
+type NumberView = { value: number; source: "runtime" | "env" | "default"; without_runtime: number; default: number; min: number; max: number };
+type TextView = { value: string; source: "runtime" | "env" | "default"; without_runtime: string; default: string; options?: readonly string[]; max_length?: number };
+
+const ROLES: ModelRole[] = ["triage", "worker"];
+const textName = (role: ModelRole, what: "model" | "effort") => `llm_${what}_${role}` as TextSettingName;
+
+/** The model and the effort a kind of job uses with `stored` as the runtime settings. */
+function modelWith(env: Env, stored: StoredSettings, role: ModelRole): { model: string; effort: Effort } {
+  const base = modelFor(env, role);
+  return { model: stored[textName(role, "model")] ?? base.model, effort: (stored[textName(role, "effort")] as Effort | undefined) ?? base.effort };
+}
+
+/** Every setting with the value in force, where it comes from, and what it would be without the runtime setting. */
 function assistantSettingsView(env: Env, stored: StoredSettings) {
-  const settings: Record<string, { value: number; source: "runtime" | "env" | "default"; without_runtime: number; default: number; min: number; max: number }> = {};
+  const settings: Record<string, NumberView | TextView> = {};
   for (const name of SETTING_NAMES) {
     const def: SettingDef = SETTINGS[name];
     const without = settingWithoutRuntime(env, name);
@@ -261,26 +276,57 @@ function assistantSettingsView(env: Env, stored: StoredSettings) {
       max: def.max,
     };
   }
+  for (const name of TEXT_SETTING_NAMES) {
+    const def: TextSettingDef = TEXT_SETTINGS[name];
+    const without = modelFor(env, def.role)[def.what];
+    settings[name] = {
+      value: stored[name] ?? without,
+      source: stored[name] !== undefined ? "runtime" : modelSourceFor(env, def.role)[def.what],
+      without_runtime: without,
+      default: ROLE_DEFAULTS[def.role][def.what],
+      ...(def.what === "effort" ? { options: EFFORT_OPTIONS } : { max_length: MODEL_NAME_MAX }),
+    };
+  }
   return { settings };
 }
 
 /** Read from the database, not from this process's 30 seconds: the operator sees what is stored. */
 const getAssistantSettings: AdminHandler = async (env) => json(assistantSettingsView(env, await loadStoredSettings(env)));
 
+type Trial = { model: string; effort: Effort; ok: true; effort_refused: boolean };
+
 /**
- * Any of the numbers: a whole number inside its range sets it, `null` takes the runtime setting away (the
- * environment or the default applies again), a name left out is kept. One bad value and nothing is stored.
- * This process uses the new numbers at once, another one on the same database within 30 seconds.
+ * Any of the settings: a value that is allowed sets it (a whole number inside its range; low, medium or high; a
+ * model's name), `null` takes the runtime setting away (the environment or the default applies again), a name left
+ * out is kept. One bad value and nothing is stored. This process uses the new settings at once, another one on the
+ * same database within 30 seconds.
+ *
+ * A model or an effort is tried before it is stored: one request with made-up content, for the kind of job whose
+ * setting is being set, with the model and the effort that job would use after the save. Only a usable answer
+ * lets the save through; otherwise nothing of the request is stored and the answer says what the trial gave.
+ * Taking a setting away (`null`) is not tried: going back to what the environment says must stay possible while
+ * the gateway is down.
  *
  * The row is stored whole, so two saves at the same moment must not both start from the row as it was: the save
  * names the row it read as its condition. When somebody else saved in between, the row is read again and the
  * request applied to that, once; if that happens a second time the answer is 409 and nothing of this request is
- * stored.
+ * stored. A pair of model and effort is tried once per request: read again, the same pair is not asked again.
  */
 const putAssistantSettings: AdminHandler = async (env, request) => {
   const b = await readBody(request);
   const asked: [SettingName, number | null][] = [];
+  const askedText: [TextSettingName, string | null][] = [];
   for (const [key, value] of Object.entries(b)) {
+    if (TEXT_SETTING_NAMES.includes(key as TextSettingName)) {
+      const name = key as TextSettingName;
+      if (value !== null && !validTextSetting(name, value)) {
+        throw TEXT_SETTINGS[name].what === "effort"
+          ? err("bad_request", `${name} 要是 low、medium、high 之一，或 null。`, `${name} must be low, medium or high, or null.`)
+          : err("bad_request", `${name} 要是模型的名字（不带空格，最长 ${MODEL_NAME_MAX} 个字符），或 null。`, `${name} must be a model's name (no spaces, ${MODEL_NAME_MAX} characters at most), or null.`);
+      }
+      askedText.push([name, value]);
+      continue;
+    }
     if (!SETTING_NAMES.includes(key as SettingName)) throw err("bad_request", `没有 ${key} 这一项。`, `There is no setting named ${key}.`);
     const name = key as SettingName;
     const def: SettingDef = SETTINGS[name];
@@ -289,6 +335,8 @@ const putAssistantSettings: AdminHandler = async (env, request) => {
     }
     asked.push([name, value]);
   }
+  const action: AuditAction = "assistants.settings";
+  const tried = new Map<string, Trial>();
   for (let attempt = 0; attempt < 2; attempt++) {
     const { raw, stored } = await loadSettingsRow(env);
     const next: StoredSettings = { ...stored };
@@ -302,12 +350,47 @@ const putAssistantSettings: AdminHandler = async (env, request) => {
         next[name] = value;
       }
     }
+    const toTry = new Set<ModelRole>();
+    for (const [name, value] of askedText) {
+      if (value === null) {
+        if (stored[name] !== undefined) changed.push(`${name} ${stored[name]} -> unset`);
+        delete next[name];
+      } else {
+        if (stored[name] !== value) {
+          changed.push(`${name} ${stored[name] ?? "unset"} -> ${value}`);
+          toTry.add(TEXT_SETTINGS[name].role);
+        }
+        next[name] = value;
+      }
+    }
     if (changed.length === 0) return json(assistantSettingsView(env, next));
-    const action: AuditAction = "assistants.settings";
+    const trials: Record<string, Trial> = {};
+    for (const role of ROLES) {
+      if (!toTry.has(role)) continue;
+      const use = modelWith(env, next, role);
+      const key = `${role} ${use.model} ${use.effort}`;
+      let trial = tried.get(key);
+      if (!trial) {
+        const result = await tryModel(env, role, use);
+        if (!result.ok) {
+          // The operator had the core ask the gateway: that is on record even though nothing was stored.
+          await auditStatement(env, action, "assistants", `nothing stored (asked: ${changed.join("; ")}); trial ${role} ${use.model}/${use.effort} failed: ${result.failure}`).run();
+          throw err(
+            "bad_request",
+            `试调没有通过，设置没有保存。${role} 用 ${use.model}（${use.effort}）试了一次：${result.failure}。`,
+            `The trial did not pass and nothing was stored. ${role} was tried once with ${use.model} (${use.effort}): ${result.failure}.`,
+          );
+        }
+        trial = { model: use.model, effort: use.effort, ok: true, effort_refused: result.effortRefused };
+        tried.set(key, trial);
+      }
+      trials[role] = trial;
+      changed.push(`trial ${role} ${use.model}/${use.effort} passed${trial.effort_refused ? " (the gateway refused the effort field)" : ""}`);
+    }
     const results = await env.DB.batch(saveSettingsStatements(env, raw, next, { id: newId("aud"), action, target: "assistants", detail: changed.join("; ") }));
     if (settingsWereSaved(results)) {
       settingsSaved(env, next);
-      return json(assistantSettingsView(env, next));
+      return json({ ...assistantSettingsView(env, next), ...(Object.keys(trials).length ? { trials } : {}) });
     }
   }
   throw err("conflict", "这些设置刚被别的请求改过，请重试。", "The settings were changed by another request just now. Try again.");
@@ -456,8 +539,9 @@ const getOverview: AdminHandler = async (env) => {
   const mailLast = mailRow ? { at: iso(Number(mailRow.updated_at)), result: String(mailRow.value).slice(0, 200) } : null;
   // What the two kinds of job really use. `config.model` stays one string for what reads it as before: the model when both
   // jobs use the same one, else both named, so it never shows the sort's model as if it were the analysis's.
-  const triage = modelFor(env, "triage");
-  const worker = modelFor(env, "worker");
+  // The pair in force: the runtime setting when there is one, else the environment, else the default.
+  const triage = await modelInForce(env, "triage");
+  const worker = await modelInForce(env, "worker");
   const modelLabel = triage.model === worker.model ? triage.model : `${triage.model} (triage), ${worker.model} (analysis, digest)`;
   return json({
     users: { total: one(users).total ?? 0, active_7d: one(active7d).n ?? 0, suspended: one(users).suspended ?? 0 },

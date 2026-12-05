@@ -2,6 +2,7 @@
 // format, with a hard time limit. Returns null on any failure; the caller then leaves the work
 // for later (or for the core's defaults).
 import { outbound, type Env } from "../env";
+import { textSetting } from "./settings";
 
 export interface ModelReply {
   text: string;
@@ -43,6 +44,8 @@ export interface ModelRequest {
   timeoutMs: number;
   /** Shared with the other requests for the same piece of work: the time limit is the least of `timeoutMs` and what is left of it. */
   budget?: ModelBudget;
+  /** Ask this model at this effort, whatever is in force: the trial of a setting before it is saved (tryModel). */
+  use?: { model: string; effort: Effort };
   /** Do not send the `effort` field (an earlier request found that the gateway refuses it). */
   noEffort?: boolean;
   /** Told why there is no reply (for the log). Never contains content or the key. */
@@ -64,7 +67,12 @@ export const ROLE_DEFAULTS: Record<ModelRole, { model: string; effort: Effort }>
 const EFFORTS: readonly string[] = ["low", "medium", "high"];
 
 /**
- * The model and the effort for a job. The model: the job's own variable (`LLM_MODEL_TRIAGE`, `LLM_MODEL_WORKER`), else
+ * How long one request of each kind of job may take. The trial of a setting uses the same limit as the job.
+ */
+export const ROLE_TIMEOUT_MS: Record<ModelRole, number> = { triage: 10_000, worker: 25_000 };
+
+/**
+ * What the environment and the code give for a job, without the runtime settings (see modelInForce). The model: the job's own variable (`LLM_MODEL_TRIAGE`, `LLM_MODEL_WORKER`), else
  * `LLM_MODEL` (the one variable of before: one model for every job, so an existing set-up keeps what it asked for), else
  * the default above. The effort: `LLM_EFFORT_TRIAGE` / `LLM_EFFORT_WORKER` when it is low, medium or high, else the default.
  * An empty or unknown value counts as not set.
@@ -76,6 +84,28 @@ export function modelFor(env: Env, role: ModelRole): { model: string; effort: Ef
     model: own?.trim() || env.LLM_MODEL?.trim() || ROLE_DEFAULTS[role].model,
     effort: effort && EFFORTS.includes(effort) ? (effort as Effort) : ROLE_DEFAULTS[role].effort,
   };
+}
+
+/**
+ * Where each of the two comes from when no runtime setting gives it: "env" only when a variable is what modelFor
+ * actually takes (a blank model or an unknown effort is not used, so that is "default").
+ */
+export function modelSourceFor(env: Env, role: ModelRole): { model: "env" | "default"; effort: "env" | "default" } {
+  const own = role === "triage" ? env.LLM_MODEL_TRIAGE : env.LLM_MODEL_WORKER;
+  const effort = (role === "triage" ? env.LLM_EFFORT_TRIAGE : env.LLM_EFFORT_WORKER)?.trim().toLowerCase();
+  return { model: own?.trim() || env.LLM_MODEL?.trim() ? "env" : "default", effort: effort && EFFORTS.includes(effort) ? "env" : "default" };
+}
+
+/**
+ * The model and the effort a job really uses: the runtime setting (src/services/settings.ts, changed through
+ * PUT /admin/assistants/settings and kept by each process for 30 seconds), then what modelFor gives. With nothing
+ * stored it is modelFor, to the letter.
+ */
+export async function modelInForce(env: Env, role: ModelRole): Promise<{ model: string; effort: Effort }> {
+  const base = modelFor(env, role);
+  const model = await textSetting(env, role === "triage" ? "llm_model_triage" : "llm_model_worker");
+  const effort = await textSetting(env, role === "triage" ? "llm_effort_triage" : "llm_effort_worker");
+  return { model: model ?? base.model, effort: (effort as Effort | undefined) ?? base.effort };
 }
 
 export function modelConfigured(env: Env): boolean {
@@ -120,7 +150,7 @@ export async function askModel(env: Env, req: ModelRequest): Promise<ModelAnswer
   const none = (failure: string): ModelAnswer => ({ reply: null, cost: null, failure });
   if (!env.LLM_API_KEY) return none("no credential");
   const base = (env.LLM_BASE_URL || "https://api.anthropic.com").replace(/\/+$/, "");
-  const { model, effort } = modelFor(env, req.role);
+  const { model, effort } = req.use ?? (await modelInForce(env, req.role));
   const timeoutMs = req.budget ? Math.min(req.timeoutMs, req.budget.until - Date.now()) : req.timeoutMs;
   if (timeoutMs <= 0) return none("time budget spent");
   const abort = new AbortController();
@@ -187,6 +217,35 @@ export async function askModel(env: Env, req: ModelRequest): Promise<ModelAnswer
   } finally {
     clearTimeout(timer);
   }
+}
+
+export interface ModelTrial {
+  ok: boolean;
+  /** Why not, in the model client's own words (a status, a timeout): never content or the key. */
+  failure?: string;
+  /** The gateway refused the `effort` field and answered without it: that passes, as it does for a job. */
+  effortRefused: boolean;
+}
+
+/**
+ * One request with made-up content, to see whether `use` gets a usable answer for this kind of job before it is
+ * saved as a setting. Through askModel, so with the same gateway, credential, headers, effort field and resend
+ * without it as a job, and the job's own time limit. Nothing is written: no usage row (there is no account to put
+ * it on, and it is the operator who asked), so it is not in any count either.
+ *
+ * The limit on requests in flight at once (the pool of M3's PR 5) goes into askModel: this call then takes a place
+ * in it like any other. Until then there is no pool to take from.
+ */
+export async function tryModel(env: Env, role: ModelRole, use: { model: string; effort: Effort }): Promise<ModelTrial> {
+  const answer = await askModel(env, {
+    role,
+    use,
+    timeoutMs: ROLE_TIMEOUT_MS[role],
+    maxTokens: 200,
+    system: 'This is a test of the connection, with made-up content. Answer with JSON only: {"ok": true}',
+    content: JSON.stringify({ item: { kind: "text", title: "A made-up note about tides", opening: "The sea rises twice a day." } }),
+  });
+  return answer.reply ? { ok: true, effortRefused: Boolean(answer.reply.effortRefused) } : { ok: false, failure: answer.failure ?? "no reply", effortRefused: false };
 }
 
 /** The usable reply, or null (the caller then leaves the work for later). For the jobs that do not account for an answer they cannot use. */
