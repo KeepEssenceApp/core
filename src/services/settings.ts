@@ -130,6 +130,9 @@ async function storedSettings(env: Env): Promise<StoredSettings> {
   // `t < hit.at`: the clock was set back (tests); what was read "later" is not kept.
   if (hit && t >= hit.at && t - hit.at < SETTINGS_CACHE_MS) return hit.stored;
   const stored = await loadStoredSettings(env);
+  // A save (or another read) put something newer here while this read was on its way: that stays.
+  const since = cache.get(env.DB);
+  if (since && since !== hit) return since.stored;
   cache.set(env.DB, { at: t, stored });
   return stored;
 }

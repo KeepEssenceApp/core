@@ -225,6 +225,78 @@ describe("assistant settings: two saves at the same moment", () => {
   });
 });
 
+/**
+ * `env` with a database whose first read of the settings row gets its answer and then waits for `release`: a read
+ * that is still on its way while something else happens. Later reads are not held.
+ */
+function withFirstReadHeld(env: any) {
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  let reached!: () => void;
+  const read = new Promise<void>((r) => (reached = r));
+  let first = true;
+  const statement = (inner: any): any =>
+    new Proxy(inner, {
+      get(target, property) {
+        const value = Reflect.get(target, property, target);
+        if (typeof value !== "function") return value;
+        if (property === "bind") return (...args: unknown[]) => statement(target.bind(...args));
+        if (property !== "first" || !first) return value.bind(target);
+        first = false;
+        return async (...args: unknown[]) => {
+          const row = await target.first(...args);
+          reached();
+          await held;
+          return row;
+        };
+      },
+    });
+  const DB = new Proxy(env.DB, {
+    get(target, property) {
+      const value = Reflect.get(target, property, target);
+      if (typeof value !== "function") return value;
+      if (property !== "prepare") return value.bind(target);
+      return (sql: string) => (/SELECT value FROM core_state/.test(sql) ? statement(target.prepare(sql)) : target.prepare(sql));
+    },
+  });
+  return { env: { ...env, DB }, read, release };
+}
+
+describe("assistant settings: a save while a read is on its way", () => {
+  it("the read that comes back with the row from before the save does not put the old numbers back in memory", async () => {
+    const base = makeEnv(NONE);
+    expect((await admin(base, "PUT", { analysis_batch: 4 })).status).toBe(200);
+    // In this order: the read gets the row (4) and is held; the save stores 7 and remembers it; the read comes back.
+    const { env, read, release } = withFirstReadHeld(base);
+    const onItsWay = setting(env, "analysis_batch");
+    await read;
+    expect((await admin(env, "PUT", { analysis_batch: 7, triage_batch: 9 })).status).toBe(200);
+    release();
+    // The read itself answers with what was saved meanwhile, and so does every read after it, without waiting for
+    // what this process remembers to run out.
+    expect(await onItsWay).toBe(7);
+    expect(await values(env)).toMatchObject({ analysis_batch: 7, triage_batch: 9 });
+    expect((await admin(env, "GET")).json.settings).toMatchObject({ analysis_batch: { value: 7, source: "runtime" }, triage_batch: { value: 9, source: "runtime" } });
+    advance(MINUTE);
+    expect(await values(env)).toMatchObject({ analysis_batch: 7, triage_batch: 9 });
+  });
+
+  it("with no save in between, the read is kept as before: the database is not asked again inside the half minute", async () => {
+    const base = makeEnv(NONE);
+    expect((await admin(base, "PUT", { analysis_batch: 4 })).status).toBe(200);
+    const { env, read, release } = withFirstReadHeld(base);
+    const onItsWay = setting(env, "analysis_batch");
+    await read;
+    release();
+    expect(await onItsWay).toBe(4);
+    // Changed behind this process's back (another process): not seen until what is remembered runs out.
+    await db(base, "UPDATE core_state SET value = ? WHERE key = ?", JSON.stringify({ analysis_batch: 6 }), SETTINGS_KEY);
+    expect(await setting(env, "analysis_batch")).toBe(4);
+    advance(MINUTE);
+    expect(await setting(env, "analysis_batch")).toBe(6);
+  });
+});
+
 // The two tests below are one check, in this order: the first leaves 9 in this process's memory at T0; the second
 // starts on an emptied database at the same T0 and must read the default, not the 9.
 describe("assistant settings: what a process remembers does not outlive the database", () => {
