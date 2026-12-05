@@ -193,8 +193,9 @@ export function userView(u: UserRow) {
   return { id: u.id, timezone: u.timezone, lang: u.lang };
 }
 
+/** Manage devices that can act. One approved from a code and not collected yet has no credential and does not count. */
 export async function liveManageDevices(env: Env, userId: string): Promise<DeviceRow[]> {
-  const rows = await env.DB.prepare("SELECT * FROM devices WHERE user_id = ? AND tier = 'manage' AND revoked_at IS NULL")
+  const rows = await env.DB.prepare("SELECT * FROM devices WHERE user_id = ? AND tier = 'manage' AND revoked_at IS NULL AND credential_hash IS NOT NULL")
     .bind(userId)
     .all<DeviceRow>();
   return rows.results.filter(deviceIsLive);
