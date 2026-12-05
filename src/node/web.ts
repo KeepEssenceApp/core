@@ -34,6 +34,9 @@ import mime from "mime";
 
 const CACHE_CONTROL = "public, max-age=0, must-revalidate";
 
+/** What a version in version.json may look like: 1.12.15, 1.13.0-beta.2, 0.0.0-development. */
+const VERSION = /^[0-9A-Za-z][0-9A-Za-z.+-]{0,63}$/;
+
 /**
  * Files that configure the asset server on Workers and are never served. This server implements none of them, so
  * a directory that has one is refused: the app would behave differently from what the file says.
@@ -94,6 +97,12 @@ export class WebApp {
   private readonly assets = new Map<string, Asset>();
   private readonly byETag = new Map<string, Asset>();
   readonly bytes: number;
+  /**
+   * The version the build says it is: `version` of /version.json, which the web repository's release writes into
+   * the dist. Undefined when there is no such file (a build from before that, or made by hand), or when it does
+   * not say: the app is served all the same.
+   */
+  readonly version: string | undefined;
 
   constructor(dir: string) {
     const root = realpathSync(dir);
@@ -124,6 +133,7 @@ export class WebApp {
     walk(root);
     this.bytes = bytes;
     if (!this.assets.has("/index.html")) throw new Error(`WEB_DIR: ${root} has no index.html`);
+    this.version = versionOf(this.assets.get("/version.json")?.content);
   }
 
   get count(): number {
@@ -190,9 +200,23 @@ export class WebApp {
   }
 }
 
-/** The web app of `dir` as the binding the core forwards to: only `fetch` is ever called (src/index.ts). */
-export function openWeb(dir: string): Fetcher {
+function versionOf(content: Uint8Array | undefined): string | undefined {
+  if (!content) return undefined;
+  try {
+    const version = (JSON.parse(new TextDecoder().decode(content)) as { version?: unknown } | null)?.version;
+    return typeof version === "string" && VERSION.test(version) ? version : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The web app of `dir` as the binding the core forwards to: only `fetch` is ever called (src/index.ts). `version`
+ * is what the build says it is, for the operator's overview (WebApp.version).
+ */
+export function openWeb(dir: string): Fetcher & { readonly version: string | undefined } {
   const app = new WebApp(dir);
-  console.log(`web app: ${app.count} files, ${app.bytes} bytes, read from ${realpathSync(dir)}`);
-  return { fetch: (input: Request) => Promise.resolve(app.fetch(input)) } as unknown as Fetcher;
+  const version = app.version === undefined ? "" : `version ${app.version}, `;
+  console.log(`web app: ${app.count} files, ${app.bytes} bytes, ${version}read from ${realpathSync(dir)}`);
+  return { fetch: (input: Request) => Promise.resolve(app.fetch(input)), version: app.version } as unknown as Fetcher & { version: string | undefined };
 }
