@@ -304,7 +304,7 @@ DATA_DIR=/path/to/new-data ... node dist/server.mjs        # 其余环境变量�
 
 ### 部署
 
-用 Docker Compose：一个镜像，在服务器上从这个仓库的某个提交构建，不在宿主机上装 Node。`Dockerfile`、`docker-compose.yml`、设置文件的样例（密钥没有值），以及第一次部署、从空库起步、带着 V1 的数据启动、测试地址、升级、回退、备份、恢复、迁移、打开隧道的步骤都在 [`deploy/`](deploy/README.md)。
+用 Docker Compose：一个镜像，在服务器上从这个仓库的某个提交构建，不在宿主机上装 Node。`Dockerfile`、`docker-compose.yml`、设置文件的样例（密钥没有值），以及第一次部署、从空库起步、带着 V1 的数据启动、测试地址、升级、回退、备份、恢复、迁移、打开隧道的步骤都在 [`deploy/`](deploy/README.md)。这份步骤是给官方服务写的。
 
 ## 测试
 
@@ -322,38 +322,11 @@ npm run typecheck   # 类型检查
 
 ## 部署
 
-需要一个 Cloudflare 账号（Workers、D1、R2）。模型的密钥可选；没有它就没有内置助手的解读和每日摘要。
+用 Docker Compose 部署在一台 Linux 机器上，前面接 Cloudflare 隧道；宿主机上只需要 Docker（带 compose 插件）和 git，不用装 Node。给自己部署的人的说明正在重写。<!-- 等说明写好后换成链接 -->
 
-1. 登录：`npx wrangler login`。
-2. 建数据库和存储桶：
+不再支持部署到 Cloudflare 的 Workers、D1、R2。
 
-   ```sh
-   npx wrangler d1 create keepessence-core
-   npx wrangler r2 bucket create keepessence-core-files
-   ```
-
-3. 改 `wrangler.toml`：
-   - 把 `database_id` 换成上一步打印出来的 id；存储桶换了名字的话把 `bucket_name` 也改掉。两处都标了 `PLACEHOLDER`。
-   - `APP_ORIGIN` 改成网页应用的地址，例如 `https://你的域名`。
-   - 用自己的域名：去掉 `routes` 那一行的注释，填上域名（域名要已经在这个 Cloudflare 账号里）。
-   - 网页应用是另一个 Worker 时：去掉 `[[services]]` 那一段的注释，填它的名字。不是接口的请求会转给它；不配就回 404。
-   - 模型不是直连官方接口时，把 `LLM_BASE_URL` 改成你的网关地址（要兼容 Anthropic Messages API）。
-   - 内置助手的模型和思考强度按工作分开配（`[vars]`）：初筛用 `LLM_MODEL_TRIAGE` / `LLM_EFFORT_TRIAGE`（缺省 `claude-haiku-5-5` / `low`），解读和每日摘要用 `LLM_MODEL_WORKER` / `LLM_EFFORT_WORKER`（缺省 `claude-sonnet-5-5` / `medium`）。网关上没有这些模型就改成它有的；只想用一个模型，就只写旧的 `LLM_MODEL`，没有单独配的工作都用它。强度只认 `low`、`medium`、`high`，别的值当没配。网关不认强度这个字段（回 400）时，核心去掉它重发一次，不会再多发。换模型名之前，先用编造的内容对网关试一次，见 `docs/pitfalls.md`。
-4. 设密钥。密钥只放在 Cloudflare 上，不写进任何文件：
-
-   ```sh
-   npx wrangler secret put ADMIN_SECRET        # 管理接口的口令，自己编一个长的
-   npx wrangler secret put SIGNING_KEY         # 给上传、下载地址签名用，自己编一个长的随机串
-   npx wrangler secret put LLM_API_KEY         # 模型的密钥（可选）
-   npm run gen:vapid                           # 生成一对通知用的密钥，把打印的两个值分别存进去：
-   npx wrangler secret put VAPID_PUBLIC_KEY
-   npx wrangler secret put VAPID_PRIVATE_KEY
-   npx wrangler secret put RESEND_API_KEY      # 可选：配了它和 EMAIL_FROM，验证码就发邮件
-   npx wrangler secret put EMAIL_FROM          # 可选：例如 "Sign in <login@你的域名>"
-   ```
-
-5. 建表并部署：`npm run deploy`。它先跑迁移，再发布。
-6. 邀请自己：照「本地开发」里那几条 `curl`，把地址换成线上的，`ADMIN_SECRET` 换成第 4 步设的。
+模型的密钥可选；没有它就没有内置助手的解读和每日摘要。
 
 ### 可以调的数
 
