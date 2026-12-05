@@ -191,3 +191,18 @@ describe("SIGTERM while requests keep coming", () => {
     expect(s.items()).toBe(1);
   });
 });
+
+// core#72: removing archived items cannot be undone, so a value of ARCHIVE_RETENTION_DAYS that is not a whole
+// number of days above zero turns nothing on, and the server says so once, when it starts.
+describe("ARCHIVE_RETENTION_DAYS at the start", () => {
+  it.each(["abc", "30d", "0", "-3"])("%j: one warning that names the variable and says the clean-up stays off", async (value) => {
+    const s = await start({ ARCHIVE_RETENTION_DAYS: value });
+    const lines = s.out().split("\n").filter((l) => l.includes("ARCHIVE_RETENTION_DAYS"));
+    expect(lines).toEqual([`ARCHIVE_RETENTION_DAYS is ${JSON.stringify(value)}, which is not a whole number of days above zero: archived items are kept, the clean-up stays off`]);
+  });
+
+  it.each([undefined, "", "7"])("%j: no warning", async (value) => {
+    const s = await start(value === undefined ? {} : { ARCHIVE_RETENTION_DAYS: value });
+    expect(s.out()).not.toContain("ARCHIVE_RETENTION_DAYS");
+  });
+});

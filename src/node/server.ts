@@ -30,7 +30,7 @@ import "./globals";
 import type { Server, ServerResponse } from "node:http";
 import { join, resolve } from "node:path";
 import { serve, type HttpBindings } from "@hono/node-server";
-import { runHourly, runMinute } from "../cron";
+import { archiveRetention, runHourly, runMinute } from "../cron";
 import type { Env } from "../env";
 import { handle } from "../index";
 import { jobsOn } from "../services/job-runner";
@@ -93,6 +93,9 @@ for (const name of SETTINGS) {
   const value = process.env[name];
   if (value !== undefined) env[name] = value;
 }
+// A value that turns nothing on is said once, here, and not every hour.
+const retention = archiveRetention(env.ARCHIVE_RETENTION_DAYS);
+if (retention.warning) console.warn(retention.warning);
 
 // Work that outlives its request or timer tick. Kept so that a shutdown can wait for it.
 const background = new Set<Promise<unknown>>();

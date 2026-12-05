@@ -572,8 +572,10 @@ describe("K7 attachments: a removal and another request at the same time", () =>
   // `whileDeleting`: `step` runs once, when a DELETE has read the item and before it writes anything.
   // `whileCleaning`: the same for the hourly clean-up, when it has read the archived copies that are due.
   const whileDeleting = (env: Env, step: () => Promise<unknown>) => afterFirst(env, "SELECT * FROM items WHERE id = ? AND user_id = ? AND archived_at IS NULL", step);
+  const DUE_COPIES =
+    "SELECT id, user_id, asset_id FROM items WHERE archived_at IS NOT NULL AND archived_at <= ? AND user_id NOT IN (SELECT id FROM users WHERE suspended_at IS NOT NULL) ORDER BY archived_at, id LIMIT 20";
   const whileCleaning = (env: Env, step: () => Promise<unknown>) =>
-    afterFirst(env, "SELECT id, user_id, asset_id FROM items WHERE archived_at IS NOT NULL AND archived_at <= ? LIMIT 20", step);
+    afterFirst(env, DUE_COPIES, step);
   const remove = (env: Env, token: string, itemId: string) => call(env, "DELETE", `/v1/items/${itemId}`, { token });
   async function shared(env: Env, token: string, bytes: Uint8Array) {
     const file = await upload(env, token, bytes);
