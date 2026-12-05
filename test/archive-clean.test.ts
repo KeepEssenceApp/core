@@ -304,6 +304,48 @@ describe("archive clean-up (core#72)", () => {
     expect(await object(env, ann, bytes)).not.toBeNull();
   });
 
+  it("the file's row went and the look for a new row of the same bytes fails: the object is kept, the line says the old row is removed and the delete was skipped, by the error's code only", async () => {
+    const env = makeEnv(KEPT);
+    const ann = await signIn(env);
+    const bytes = PNG([6, 2, 6]);
+    const assetId = await upload(env, ann.token, bytes);
+    const itemId = await saveWith(env, ann.token, assetId);
+    await remove(env, ann.token, itemId);
+    advance(7 * DAY);
+    const said = listen();
+    let deletes = 0;
+    const failing = {
+      ...env,
+      DB: {
+        prepare: (sql: string) => {
+          // Only the question asked after the row went: is there a new row for the same bytes?
+          if (!/^SELECT id FROM assets WHERE user_id = \? AND sha256 = \?$/.test(sql)) return env.DB.prepare(sql);
+          const failed = Object.assign(new Error(`D1_ERROR: database is locked: ${ann.userId}`), { code: "D1_ERROR" });
+          return { bind: () => ({ first: async () => Promise.reject(failed) }) };
+        },
+        batch: (statements: any[]) => env.DB.batch(statements),
+      } as unknown as D1Database,
+      FILES: { ...env.FILES, get: env.FILES.get.bind(env.FILES), put: env.FILES.put.bind(env.FILES), delete: async (key: string) => (deletes++, env.FILES.delete(key)) } as unknown as Env["FILES"],
+    };
+    await cleanArchive(failing);
+    expect(await items(env)).toEqual([]);
+    expect(said.error).toEqual([
+      `cron archive: item ${itemId} removed, its file's old row is removed, whether a new row has the same file could not be read (D1_ERROR): the stored object is kept, its delete was skipped`,
+    ]);
+    expect(said.error.join("\n")).not.toMatch(new RegExp(`${ann.userId}|database is locked|failed`));
+    expect(said.log).toEqual([line(1, 0, 0)]);
+    // The row went with its bytes; the file store was not asked to delete anything.
+    expect(await file(env, assetId)).toEqual([]);
+    expect(await counted(env, ann.userId)).toBe(0);
+    expect(deletes).toBe(0);
+    expect(await object(env, ann, bytes)).not.toBeNull();
+    // No row names the object, so the clean-up of unreferenced files does not take it either.
+    vi.restoreAllMocks();
+    advance(3 * DAY);
+    await runHourly(env);
+    expect(await object(env, ann, bytes)).not.toBeNull();
+  });
+
   it("the file's row cannot be removed after its item went: the run goes on, the line has the error's code only, and the row is taken by the clean-up of unreferenced files", async () => {
     const env = makeEnv(KEPT);
     const ann = await signIn(env);

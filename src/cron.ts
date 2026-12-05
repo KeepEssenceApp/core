@@ -6,7 +6,7 @@ import { DAY, MINUTE, now } from "./clock";
 import { analyseForUser, digestForUser, dispatchForUser, modelConfigured } from "./builtin";
 import { LIMITS, num, type Env } from "./env";
 import { purgeItemStatements } from "./handlers/items";
-import { cleanAssets, deleteIfUnreferenced, errorCode, ObjectNotDeleted } from "./services/assets";
+import { cleanAssets, deleteIfUnreferenced, errorCode, ObjectNotDeleted, SuccessorUnknown } from "./services/assets";
 import { keepHandledLines } from "./services/digests";
 import { loadFetchSettings } from "./services/fetchers";
 import { fetchItemContent, WAITING_STATES } from "./services/items";
@@ -226,6 +226,11 @@ export async function cleanArchive(env: Env): Promise<void> {
         // cleanAssets will not find it. It stays on disk until the same bytes are uploaded again; this line is
         // the only trace of it.
         console.error(`cron archive: item ${item.id} removed, delete of its stored object failed (${e.code}): the object is left, no row names it`);
+      } else if (e instanceof SuccessorUnknown) {
+        // The asset's row and its bytes in the quota went; whether the same bytes were uploaded again since could
+        // not be read, so the object was not deleted: it may be the new row's. If there is no new row, it is left
+        // like the one above, with no row to find it by.
+        console.error(`cron archive: item ${item.id} removed, its file's old row is removed, whether a new row has the same file could not be read (${e.code}): the stored object is kept, its delete was skipped`);
       } else {
         // The database step failed: the asset's row is still there with no reference, and cleanAssets takes it.
         console.error(`cron archive: item ${item.id} removed, removing its file's row failed (${errorCode(e)}): left for the clean-up of unreferenced files`);
