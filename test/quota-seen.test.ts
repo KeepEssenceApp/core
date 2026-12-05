@@ -16,7 +16,7 @@ const NOTE_FULL = {
   zh: "空间满了，这条笔记带的图片或文件放不下，所以还没存上。删掉一些带图片或文件的条目，再存一次。",
   en: "Your storage is full and the images or files with this note won’t fit, so the note hasn’t been saved. Delete some items with images or files, then save it again.",
 };
-const IMAGE_FULL = "Your storage is full and this image won’t fit. Delete a few items with images or files, then save it again.";
+const IMAGE_FULL = "Your storage is full and this image won’t fit. Delete some items with images or files, then save it again.";
 
 const ask = async (env: Env, token: string, bytes: Uint8Array) =>
   call(env, "POST", "/v1/assets", { token, body: { sha256: await sha(bytes), bytes: bytes.byteLength, content_type: "image/png" } });
@@ -117,7 +117,7 @@ describe("the quota counts what the user still sees (core#97)", () => {
     expect((await paste(env, ann.token, [id])).status).toBe(201);
     await remove(env, ann.token, itemId);
     expect(await used(env, ann.token)).toBe(100);
-    // Another user's note with the same id in its list changes nothing for this one.
+    // Another user, who has saved nothing, is counted nothing for it.
     const bob = await signIn(env, "bob@example.com");
     expect(await used(env, bob.token)).toBe(0);
   });
