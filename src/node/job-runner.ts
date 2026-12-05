@@ -54,8 +54,14 @@ export class JobRunner {
     this.#onEnd = options.onEnd;
     for (const lane of Object.keys(LANES) as Lane[]) this.#running.set(lane, new Map());
     this.#inUse = (Object.keys(LANES) as Lane[]).filter((lane) => Object.values(this.#kinds).some((kind) => kind.lane === lane));
-    for (const kind of Object.keys(this.#kinds)) {
+    for (const [kind, def] of Object.entries(this.#kinds)) {
       if (!this.#handlers[kind]) throw new Error(`the kind of job ${kind} has no handler`);
+      // A wait of 0 after a failure: a lease that ran out would be put back and taken again in one round of taking,
+      // and a kind that always fails and is never given up would run without a pause, one commit each time.
+      const jitter = def.jitter ?? 0;
+      if (!def.backoff.every((ms) => Number.isFinite(ms) && ms > 0) || !(jitter >= 0 && jitter < 1)) {
+        throw new Error(`the kind of job ${kind} has a wait of 0 after a failure: every wait must be more than 0 ms, and its jitter less than 1`);
+      }
     }
   }
 
@@ -132,6 +138,8 @@ export class JobRunner {
    * The process is stopping. Nothing more is taken. What is being run has `ms` to end by itself. Then the handlers
    * are told to stop and the leases still held are given back in one batch, under the fence: not a failure, due
    * when they were, so the next process goes on with them. A handler that does not listen is not waited for.
+   * When that batch fails (another process holds the write lock for too long), nothing is given back and the log
+   * says so: the leases run out and are counted as failures.
    */
   async stop(ms: number): Promise<{ ended: number; givenBack: number }> {
     this.#stopping = true;
@@ -146,13 +154,15 @@ export class JobRunner {
     const left = all().map(([lease]) => lease);
     if (left.length > 0) {
       this.#letGo.abort();
+      const which = left.map((l) => `${l.id} ${l.kind}`).join(", ");
       try {
         await this.#env.DB.batch(left.map((lease) => releaseStatement(this.#env, lease)));
       } catch (e) {
         // The leases stay and run out: the next taking counts each as a failure.
-        console.error(`${left.length} job(s) could not be given back`, e);
+        console.error(`${left.length} job(s) still running after ${ms} ms could not be given back: they stay held until their leases run out (${which})`, e);
+        return { ended: held.length - left.length, givenBack: 0 };
       }
-      console.log(`${left.length} job(s) still running after ${ms} ms: given back (${left.map((l) => `${l.id} ${l.kind}`).join(", ")})`);
+      console.log(`${left.length} job(s) still running after ${ms} ms: given back (${which})`);
     }
     return { ended: held.length - left.length, givenBack: left.length };
   }

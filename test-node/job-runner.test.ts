@@ -166,6 +166,17 @@ describe("how much a worker takes", () => {
   it("a kind with no handler is refused when the worker is made, not when its first job comes", () => {
     expect(() => new JobRunner(env, { kinds: KINDS, handlers: {} })).toThrow("the kind of job t.page has no handler");
   });
+
+  it("a kind whose wait after a failure can be 0 is refused when the worker is made", () => {
+    const g = gated();
+    const made = (kind: Partial<JobKinds[string]>) => () => new JobRunner(env, { kinds: { ...KINDS, "t.page": { ...KINDS["t.page"]!, ...kind } }, handlers: g.handlers });
+    for (const kind of [{ backoff: [0] }, { backoff: [MINUTE, 0] }, { backoff: [-1] }, { backoff: [Number.NaN] }, { jitter: 1 }, { jitter: -0.1 }]) {
+      expect(made(kind), JSON.stringify(kind)).toThrow("the kind of job t.page has a wait of 0 after a failure");
+    }
+    // 1 ms is a wait, and so is the default when no wait is named.
+    expect(made({ backoff: [1], jitter: 0.99 })).not.toThrow();
+    expect(made({ backoff: [] })).not.toThrow();
+  });
 });
 
 describe("the numbers of the lanes are runtime settings", () => {
@@ -408,6 +419,21 @@ describe("stopping", () => {
     const next = worker(g.handlers, { holder: "w2" });
     await next.look();
     expect((await rows("locked_by = 'w2' AND lease_seq = 2 AND attempts = 0")).length).toBe(5);
+  });
+
+  it("when giving back fails, the log does not say given back, and the rows stay held", async () => {
+    await queue("t.page", [{ ref: "p0" }, { ref: "p1" }]);
+    const g = gated();
+    const w = worker(g.handlers);
+    await w.look();
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(env.DB, "batch").mockRejectedValueOnce(new Error("database is locked"));
+    expect(await w.stop(0)).toEqual({ ended: 0, givenBack: 0 });
+    expect(log.mock.calls.flat().join("\n")).not.toContain("given back");
+    expect(error.mock.calls.map((c) => c[0])).toEqual([expect.stringMatching(/^2 job\(s\) still running after 0 ms could not be given back: they stay held until their leases run out \(\d+ t\.page, \d+ t\.page\)$/)]);
+    expect(g.running().every((l) => g.signalOf(l.id).aborted)).toBe(true);
+    expect((await rows("locked_by = 'w1' AND locked_until IS NOT NULL AND lease_seq = 1")).length).toBe(2);
   });
 
   it("a handler that ends after its job was given back and taken by the next worker changes nothing", async () => {

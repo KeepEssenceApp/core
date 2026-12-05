@@ -23,7 +23,7 @@ export interface JobKind {
   lane: Lane;
   /** The row is given up when its failures reach this. 0: never given up, only put off. */
   maxAttempts: number;
-  /** The wait after the first, second, ... failure, in ms. The last one repeats. */
+  /** The wait after the first, second, ... failure, in ms. The last one repeats. Each more than 0: the worker refuses a kind with a wait of 0. */
   backoff: number[];
   /** Each wait is moved up or down by at most this share of itself (0.2: 20%). Default 0. */
   jitter?: number;
