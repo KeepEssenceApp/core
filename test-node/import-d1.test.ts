@@ -16,7 +16,16 @@ import { NodeD1Database } from "../src/node/d1";
 import { ImportError, classify, exportTables, importD1, main, safe, splitStatements } from "../src/node/import-d1";
 import { applyMigrations, readMigrations } from "../src/node/migrate";
 
-const MIGRATIONS = readMigrations("migrations");
+// The fixtures are exports of a database that stood at 0001..0009, and production stood at 0013 when it was moved.
+// The tests below are about that move, so they run with the files of that day: 0001..0009 and 0013. Files added
+// since (the platform's series from 0100) are left out here; the last test of this file runs an import with every
+// file the repository has today.
+const TODAY = readMigrations("migrations");
+const MIGRATIONS = TODAY.filter((m) => /^(000[1-9]|0013)_/.test(m.name));
+/** The same files in a directory of their own, for the command line (it reads a directory). */
+const MIGRATIONS_DIR = mkdtempSync(join(tmpdir(), "ke-test-import-migrations-"));
+for (const m of MIGRATIONS) cpSync(join("migrations", m.name), join(MIGRATIONS_DIR, m.name));
+afterAll(() => rmSync(MIGRATIONS_DIR, { recursive: true, force: true }));
 const D1 = readFileSync("test-node/fixtures/d1-export.sql", "utf8");
 const CLI = readFileSync("test-node/fixtures/sqlite3-dump.sql", "utf8");
 const dir = mkdtempSync(join(tmpdir(), "ke-test-import-"));
@@ -410,7 +419,7 @@ describe("import: the tables to export", () => {
     const inFixture = new Set(splitStatements(D1).map((s) => classify(s.sql)).filter((c) => c.kind === "create-table").map((c) => c.name));
     expect([...inFixture].sort()).toEqual([...tables].sort());
     const lines: string[] = [];
-    expect(main(["--print-tables"], (l) => void lines.push(l))).toBe(0);
+    expect(main(["--print-tables", "--migrations", MIGRATIONS_DIR], (l) => void lines.push(l))).toBe(0);
     expect(lines).toEqual([tables.map((t) => `--table ${t}`).join(" ")]);
   });
 });
@@ -420,7 +429,7 @@ describe("import: the command line", () => {
     const { sql, out } = place(D1);
     const lines: string[] = [];
     const print = (line: string) => void lines.push(line);
-    expect(main([sql, out, "--migrations", "migrations"], print)).toBe(0);
+    expect(main([sql, out, "--migrations", MIGRATIONS_DIR], print)).toBe(0);
     const text = lines.join("\n");
     expect(text).toMatch(/migrations applied in the export \(9\): 0001_init\.sql, .*, 0009_always_my_language\.sql$/m);
     expect(text).toMatch(/migrations applied now \(1\): 0013_claims_live_user_expiry_assistant\.sql/);
@@ -542,13 +551,13 @@ describe("import: a directory with one JSON file for each table", () => {
   it("the command line takes the directory where it takes the file, and prints the names to write files for", () => {
     const p = jsonPlace();
     const lines: string[] = [];
-    expect(main([p.at, p.out], (l) => void lines.push(l))).toBe(0);
+    expect(main([p.at, p.out, "--migrations", MIGRATIONS_DIR], (l) => void lines.push(l))).toBe(0);
     const text = lines.join("\n");
     expect(text).toMatch(/\(34 files, one for each table\)/);
     expect(text).toMatch(/schema: every file has the columns of its table, and no table is without its file/);
     expect(text).toMatch(/^ +53 {2}in all/m);
     lines.length = 0;
-    expect(main(["--print-names"], (l) => void lines.push(l))).toBe(0);
+    expect(main(["--print-names", "--migrations", MIGRATIONS_DIR], (l) => void lines.push(l))).toBe(0);
     expect(lines).toEqual(exportTables(MIGRATIONS));
     expect(lines.map((n) => `${n}.json`).sort()).toEqual(readdirSync(JSON_DIR).filter((n) => n !== "sqlite_sequence.json").sort());
     const empty = join(dir, `json-${++seq}`);
@@ -757,5 +766,36 @@ describe("import: nothing of a row is in what it says", () => {
     expect(main([good.sql, good.out], (l) => void lines.push(l))).toBe(0);
     expect(lines.join("\n")).not.toContain(SECRET);
     expect(lines.join("\n")).not.toMatch(/@example\.com|usr_/);
+  });
+});
+
+describe("import: with every migration file the repository has today", () => {
+  it("the files the export does not name are applied in the order of their names, and the schema is a new database's; both forms, and the command line by default", () => {
+    const later = TODAY.filter((m) => !MIGRATIONS.slice(0, 9).includes(m)).map((m) => m.name);
+    expect(later.length).toBeGreaterThan(1); // 0013 and what came after the move
+    const fresh = join(dir, "fresh-today.sqlite");
+    const db = new NodeD1Database(fresh);
+    applyMigrations(db, TODAY);
+    db.close();
+    const a = place(D1);
+    const sql = importD1(a.sql, a.out, TODAY);
+    const p = jsonPlace();
+    const json = importD1(p.at, p.out, TODAY);
+    for (const [report, out] of [[sql, a.out], [json, p.out]] as const) {
+      expect(report.appliedBefore).toEqual(MIGRATIONS.slice(0, 9).map((m) => m.name));
+      expect(report.appliedNow).toEqual(later);
+      expect(report.schemaDifferences).toEqual([]);
+      expect(schema(out)).toEqual(schema(fresh));
+      expect(query(out, "SELECT name FROM d1_migrations ORDER BY id").map((r) => r.name)).toEqual(TODAY.map((m) => m.name));
+    }
+    // The rows are the export's, and the columns a later file adds are there.
+    expect(sql.rows.items).toBe(6);
+    expect(query(a.out, "SELECT name FROM pragma_table_info('usage_records')").map((r) => r.name)).toEqual(expect.arrayContaining(["duration_ms", "waited_ms", "outcome", "attempt"]));
+    // The command line reads ./migrations when it is given no directory.
+    const c = place(D1);
+    const lines: string[] = [];
+    expect(main([c.sql, c.out], (l) => void lines.push(l))).toBe(0);
+    expect(lines.join("\n")).toContain(`migrations applied now (${later.length}): ${later.join(", ")}`);
+    expect(schema(c.out)).toEqual(schema(fresh));
   });
 });

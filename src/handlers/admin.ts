@@ -15,7 +15,7 @@ import type { Env } from "../env";
 import { err } from "../errors";
 import { releaseAllClaimsStatements } from "../services/accounts";
 import { modelFor } from "../services/model";
-import { likePattern } from "../services/work";
+import { likePattern, usageCounted } from "../services/work";
 import { addDays, localDay } from "../time";
 import { b64url, fromB64url, iso, newId, parseJson, safeEqual } from "../util";
 import { mailConfigured, mintLoginCode, normalEmail } from "./signin";
@@ -593,7 +593,7 @@ const getUserDetail: AdminHandler = async (env, _request, params) => {
     env.DB.prepare(
       `SELECT r.assistant_id, a.name, a.built_in, SUM(r.calls) AS calls, SUM(r.input_tokens) AS input_tokens, SUM(r.output_tokens) AS output_tokens, SUM(r.items) AS items
        FROM usage_records r LEFT JOIN assistants a ON a.id = r.assistant_id AND a.user_id = r.user_id
-       WHERE r.user_id = ? AND r.created_at >= ? GROUP BY r.assistant_id ORDER BY a.connected_at, a.built_in IS NULL, a.built_in, r.assistant_id`,
+       WHERE r.user_id = ? AND r.created_at >= ? AND ${usageCounted("r")} GROUP BY r.assistant_id ORDER BY a.connected_at, a.built_in IS NULL, a.built_in, r.assistant_id`,
     ).bind(user.id, now() - DETAIL_DAYS * DAY),
   ]);
   const withPush = new Set(pushes.results.map((p: any) => p.device_id));
@@ -787,7 +787,7 @@ const getUsage: AdminHandler = async (env, request) => {
     env.DB.prepare(
       `SELECT r.user_id, u.email, SUM(r.calls) AS calls, SUM(r.input_tokens) AS input_tokens, SUM(r.output_tokens) AS output_tokens
        FROM usage_records r JOIN users u ON u.id = r.user_id
-       WHERE r.self_reported = 0 AND r.created_at >= ? GROUP BY r.user_id
+       WHERE r.self_reported = 0 AND r.created_at >= ? AND ${usageCounted("r")} GROUP BY r.user_id
        ORDER BY SUM(r.input_tokens) + SUM(r.output_tokens) DESC, r.user_id LIMIT 20`,
     ).bind(since),
   ]);
