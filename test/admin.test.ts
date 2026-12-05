@@ -1,6 +1,6 @@
 // The operator (admin) interface, docs/admin-api.md. Each test is named after what it proves.
 import { describe, expect, it } from "vitest";
-import { advance, DAY, HOUR, MINUTE } from "../src/clock";
+import { advance, DAY, HOUR, MINUTE, now } from "../src/clock";
 import { runHourly, runMinute } from "../src/cron";
 import { ADMIN_ROUTES, userTables } from "../src/handlers/admin";
 import {
@@ -777,11 +777,25 @@ describe("admin audit log", () => {
     await admin(env, "POST", `/admin/users/${ann.userId}/sign-out`);
     await admin(env, "DELETE", `/admin/users/${ann.userId}`, { confirm_email: ann.email });
 
-    const stored = JSON.stringify(await db(env, "SELECT * FROM admin_audit"));
-    const served = (await admin(env, "GET", "/admin/audit")).text;
+    // A code is six random digits. Each row's `at` is the clock's thirteen digits, and the id of an invite's entry is
+    // twenty-four random hex characters: about one run in forty thousand makes a code that is in one of them. So the
+    // codes are looked for with each row's own id and `at` taken out, as strings the test reads from the rows.
+    const audit = async () => {
+      const rows = await db(env, "SELECT * FROM admin_audit");
+      const own = rows.flatMap((r) => [`"id":"${r.id}"`, `"at":${r.at},`]);
+      const read = (text: string) => own.reduce((t, s) => t.replaceAll(s, ""), text);
+      const stored = JSON.stringify(rows);
+      const served = (await admin(env, "GET", "/admin/audit")).text;
+      return { stored, served, codeless: [read(stored), read(served)] };
+    };
+    const { stored, served, codeless } = await audit();
+    const inTheClock = String(now()).slice(4, 10);
+    expect(stored).toContain(inTheClock);
+    for (const text of codeless) expect(text).not.toContain(inTheClock);
+    for (const text of codeless) expect(text).not.toContain("aud_");
     expect(JSON.parse(served).entries.filter((e: any) => e.action === "login_code.mint")).toHaveLength(3);
+    for (const text of codeless) for (const code of codes) expect(text).not.toContain(code);
     for (const text of [stored, served]) {
-      for (const code of codes) expect(text).not.toContain(code);
       for (const secret of [ann.token, reader.token, helper.access, helper.refresh, ADMIN]) expect(text).not.toContain(secret);
       expect(text).not.toMatch(/k[dacr]_[A-Za-z0-9_-]{16,}/);
     }
@@ -789,6 +803,9 @@ describe("admin audit log", () => {
     const refused = await admin(env, "POST", "/admin/audit", { action: "portal.note", detail: `copied ${ann.token}` });
     expect(refused.status).toBe(400);
     expect((await admin(env, "POST", "/admin/audit", { action: "portal.note", target: helper.refresh })).status).toBe(400);
+    // The same reading of the rows does find a code once an entry holds one.
+    expect((await admin(env, "POST", "/admin/audit", { action: "portal.note", detail: `said ${codes[0]}` })).status).toBe(201);
+    for (const text of (await audit()).codeless) expect(text).toContain(codes[0]);
   });
 
   it("audit: the portal records its own actions with source portal; the log pages with an opaque cursor", async () => {
