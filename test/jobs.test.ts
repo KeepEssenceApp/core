@@ -168,6 +168,44 @@ describe("taking", () => {
     expect((await take("w", { lane: "deliver", perUser: 1 })).map((l) => l.ref)).toEqual(["m"]);
   });
 
+  // The count of what an account already holds was once worked out for every waiting row, so one take grew with the
+  // square of the rows waiting: 5,000 rows of one account took seconds, inside a write transaction. It is worked out
+  // for the first `perUser` places of each account only. The limits here are far above what it takes now (some tens
+  // of milliseconds) and far below what it took then.
+  it("one take stays short with thousands of rows waiting, and takes the same rows", async () => {
+    const WAITING = 6000;
+    const t0 = now();
+    const fill = (user: string, n: number) =>
+      env.DB.prepare(
+        `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+         INSERT INTO jobs (lane, kind, user_id, ref, priority, run_after, max_attempts, payload, created_at)
+         SELECT 'ingest', 't.fetch', ?2, 'r' || i, 100, ?3 + i, 3, '{}', ?3 FROM n`,
+      ).bind(n, user, t0);
+    await env.DB.batch([fill("u_many", WAITING), fill("u_more", WAITING / 2), fill("", 3)]);
+    setNow(t0 + WAITING + 1);
+    const timed = async <T>(work: () => Promise<T>): Promise<[T, number]> => {
+      const began = performance.now();
+      const out = await work();
+      return [out, performance.now() - began];
+    };
+
+    // Each account's four oldest and the three with no account, the oldest first whichever account they are of.
+    const [first, firstMs] = await timed(() => take("w1", { limit: 50 }));
+    expect(first.map((l) => `${l.user_id}:${l.ref}`)).toEqual(["u_many:r1", "u_more:r1", ":r1", "u_many:r2", "u_more:r2", ":r2", "u_many:r3", "u_more:r3", ":r3", "u_many:r4", "u_more:r4"]);
+    expect(firstMs).toBeLessThan(1500);
+
+    // Both accounts hold their four: nothing more of theirs is taken, with every one of their rows still waiting.
+    const [second, secondMs] = await timed(() => take("w2", { limit: 50 }));
+    expect(second).toEqual([]);
+    expect(secondMs).toBeLessThan(1500);
+
+    // One of them finishes one: its next oldest is taken, and only that.
+    expect(await write(first[0]!, "done", [doneStatement(env, first[0]!)])).toBe(true);
+    const [third, thirdMs] = await timed(() => take("w3", { limit: 50 }));
+    expect(third.map((l) => `${l.user_id}:${l.ref}`)).toEqual(["u_many:r5"]);
+    expect(thirdMs).toBeLessThan(1500);
+  });
+
   it("rows with no account are outside the per-account limit: ten due at once are all taken", async () => {
     for (let i = 0; i < 10; i++) await queue("t.mail", { ref: "f" + i });
     await queue("t.mail", { userId: "ann", ref: "a0" });
