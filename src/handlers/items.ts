@@ -347,21 +347,28 @@ export const updateItem: Handler = async (cx) => {
  * deletes nothing, and it takes nothing off the file either. Taken off by what the caller had read, the reference
  * of another item that shares the file went with it, and the file was removed from under that item (core#69).
  * The caller still asks deleteIfUnreferenced about the file afterwards, which looks at `refs` itself.
+ *
+ * `unlessSuspended` is for the hourly clean-up (core#72): every statement then also asks that the account is not
+ * suspended, as the batch runs. The clean-up picked the item a moment ago, and an administrator may have suspended
+ * the account since; a batch is one transaction, so either all of it finds the account active and the copy goes, or
+ * none of it does and the copy, what hangs on it and the file's reference stay exactly as they were.
  */
-export function purgeItemStatements(env: Env, userId: string, itemId: string): D1PreparedStatement[] {
+export function purgeItemStatements(env: Env, userId: string, itemId: string, options: { unlessSuspended?: boolean } = {}): D1PreparedStatement[] {
+  // No bind of its own: each of these tables has the owner in `user_id`.
+  const active = (column = "user_id") => (options.unlessSuspended ? ` AND ${column} NOT IN (SELECT id FROM users WHERE suspended_at IS NOT NULL)` : "");
   return [
-    keepHandledLines(env, "i.id = ?1 AND i.user_id = ?2", itemId, userId),
-    env.DB.prepare("DELETE FROM analyses WHERE user_id = ? AND item_id = ?").bind(userId, itemId),
-    env.DB.prepare("DELETE FROM item_tags WHERE user_id = ? AND item_id = ?").bind(userId, itemId),
-    env.DB.prepare("DELETE FROM deep_read_queue WHERE user_id = ? AND item_id = ?").bind(userId, itemId),
-    env.DB.prepare("DELETE FROM deep_dive_requests WHERE user_id = ? AND item_id = ?").bind(userId, itemId),
-    env.DB.prepare("DELETE FROM submissions WHERE user_id = ? AND ref = ? AND kind <> 'digest'").bind(userId, itemId),
-    env.DB.prepare("UPDATE assets SET refs = MAX(0, refs - 1) WHERE user_id = ? AND id = (SELECT asset_id FROM items WHERE user_id = ? AND id = ?)").bind(
+    keepHandledLines(env, `i.id = ?1 AND i.user_id = ?2${active("i.user_id")}`, itemId, userId),
+    env.DB.prepare(`DELETE FROM analyses WHERE user_id = ? AND item_id = ?${active()}`).bind(userId, itemId),
+    env.DB.prepare(`DELETE FROM item_tags WHERE user_id = ? AND item_id = ?${active()}`).bind(userId, itemId),
+    env.DB.prepare(`DELETE FROM deep_read_queue WHERE user_id = ? AND item_id = ?${active()}`).bind(userId, itemId),
+    env.DB.prepare(`DELETE FROM deep_dive_requests WHERE user_id = ? AND item_id = ?${active()}`).bind(userId, itemId),
+    env.DB.prepare(`DELETE FROM submissions WHERE user_id = ? AND ref = ? AND kind <> 'digest'${active()}`).bind(userId, itemId),
+    env.DB.prepare(`UPDATE assets SET refs = MAX(0, refs - 1) WHERE user_id = ? AND id = (SELECT asset_id FROM items WHERE user_id = ? AND id = ?)${active()}`).bind(
       userId,
       userId,
       itemId,
     ),
-    env.DB.prepare("DELETE FROM items WHERE user_id = ? AND id = ?").bind(userId, itemId),
+    env.DB.prepare(`DELETE FROM items WHERE user_id = ? AND id = ?${active()}`).bind(userId, itemId),
   ];
 }
 

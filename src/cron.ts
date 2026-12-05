@@ -6,7 +6,7 @@ import { DAY, MINUTE, now } from "./clock";
 import { analyseForUser, digestForUser, dispatchForUser, modelConfigured } from "./builtin";
 import { LIMITS, num, type Env } from "./env";
 import { purgeItemStatements } from "./handlers/items";
-import { cleanAssets, deleteIfUnreferenced } from "./services/assets";
+import { cleanAssets, deleteIfUnreferenced, errorCode, ObjectNotDeleted, SuccessorUnknown } from "./services/assets";
 import { keepHandledLines } from "./services/digests";
 import { loadFetchSettings } from "./services/fetchers";
 import { fetchItemContent, WAITING_STATES } from "./services/items";
@@ -166,19 +166,79 @@ export async function expireItems(env: Env): Promise<number> {
   return res[1].meta.changes ?? 0;
 }
 
-/** archive_retention_days: empty keeps archived items; N removes them N days after they were archived. */
-async function cleanArchive(env: Env): Promise<void> {
-  const days = num(env.ARCHIVE_RETENTION_DAYS, 0);
+/**
+ * ARCHIVE_RETENTION_DAYS as it is set: empty keeps archived items, a whole number N above zero removes them N days
+ * after they were archived. Anything else (`abc`, `30d`, `0`, `-3`, `1.5`) removes nothing either, and `warning`
+ * says so: removing cannot be undone, so a value that is not understood never turns it on. The Node server prints
+ * the warning when it starts (node/server.ts).
+ */
+export function archiveRetention(value: string | undefined): { days: number; warning?: string } {
+  const set = (value ?? "").trim();
+  if (set === "") return { days: 0 };
+  const days = /^\d+$/.test(set) ? Number(set) : 0;
+  if (Number.isSafeInteger(days) && days > 0) return { days };
+  return { days: 0, warning: `ARCHIVE_RETENTION_DAYS is ${JSON.stringify(set)}, which is not a whole number of days above zero: archived items are kept, the clean-up stays off` };
+}
+
+/** How many archived copies one hourly run removes at most. */
+export const ARCHIVE_CLEAN_PER_RUN = 20;
+
+/**
+ * Archived copies whose days are over are removed, the oldest first, at most ARCHIVE_CLEAN_PER_RUN a run. The
+ * copies of a suspended account are passed by and take no place in a run (its data stays as it is); once the
+ * account is active again, the next run takes those that are due. The account is asked about twice: where the
+ * copies are picked, and again in the batch that removes each one, so an account suspended while a run is under
+ * way loses nothing from then on. One copy that cannot be removed does not stop the ones after it. Each run ends
+ * with one line of counts; nothing of an item or its owner is printed but the id of an item that failed.
+ */
+export async function cleanArchive(env: Env): Promise<void> {
+  const { days } = archiveRetention(env.ARCHIVE_RETENTION_DAYS);
   if (days <= 0) return;
-  const rows = await env.DB.prepare("SELECT id, user_id, asset_id FROM items WHERE archived_at IS NOT NULL AND archived_at <= ? LIMIT 20")
-    .bind(now() - days * DAY)
+  const due = `archived_at IS NOT NULL AND archived_at <= ? AND user_id ${NOT_SUSPENDED}`;
+  const cutoff = now() - days * DAY;
+  const rows = await env.DB.prepare(`SELECT id, user_id, asset_id FROM items WHERE ${due} ORDER BY archived_at, id LIMIT ${ARCHIVE_CLEAN_PER_RUN}`)
+    .bind(cutoff)
     .all<{ id: string; user_id: string; asset_id: string | null }>();
+  let removed = 0;
+  let failed = 0;
   for (const item of rows.results) {
-    // The item's reference to its file comes off in the same batch, and only when that batch still finds the item
-    // (purgeItemStatements): the rows above were read a moment ago, and another run may have removed one since.
-    await env.DB.batch(purgeItemStatements(env, item.user_id, item.id));
-    if (item.asset_id) await deleteIfUnreferenced(env, item.user_id, item.asset_id);
+    try {
+      // The rows above were read a moment ago. Since then another run, or the user's own delete, may have removed
+      // the item, and an administrator may have suspended the account. So the batch asks again as it writes
+      // (purgeItemStatements): the item's reference to its file comes off only when the batch still finds the item,
+      // and nothing at all is written when the account is suspended by then.
+      const done = await env.DB.batch(purgeItemStatements(env, item.user_id, item.id, { unlessSuspended: true }));
+      if (!done[done.length - 1]?.meta.changes) continue;
+      removed++;
+    } catch (e) {
+      failed++;
+      console.error(`cron archive: item ${item.id} not removed: ${e instanceof Error ? e.message : String(e)}`);
+      continue;
+    }
+    if (!item.asset_id) continue;
+    try {
+      await deleteIfUnreferenced(env, item.user_id, item.asset_id);
+    } catch (e) {
+      // The item is gone and its reference with it. What is left depends on where the file step stopped, and the
+      // line says which; the error's code only, since the file store's message names a path with the account in it.
+      if (e instanceof ObjectNotDeleted) {
+        // The asset's row and its bytes in the quota went, the object did not: no row names it any more, so
+        // cleanAssets will not find it. It stays on disk until the same bytes are uploaded again; this line is
+        // the only trace of it.
+        console.error(`cron archive: item ${item.id} removed, delete of its stored object failed (${e.code}): the object is left, no row names it`);
+      } else if (e instanceof SuccessorUnknown) {
+        // The asset's row and its bytes in the quota went; whether the same bytes were uploaded again since could
+        // not be read, so the object was not deleted: it may be the new row's. If there is no new row, it is left
+        // like the one above, with no row to find it by.
+        console.error(`cron archive: item ${item.id} removed, its file's old row is removed, whether a new row has the same file could not be read (${e.code}): the stored object is kept, its delete was skipped`);
+      } else {
+        // The database step failed: the asset's row is still there with no reference, and cleanAssets takes it.
+        console.error(`cron archive: item ${item.id} removed, removing its file's row failed (${errorCode(e)}): left for the clean-up of unreferenced files`);
+      }
+    }
   }
+  const left = await env.DB.prepare(`SELECT COUNT(*) AS n FROM items WHERE ${due}`).bind(cutoff).first<{ n: number }>();
+  console.log(`cron archive: ${removed} removed, ${failed} failed, ${left?.n ?? 0} due and still there`);
 }
 
 /** Queue entries and deep-dive requests with no activity for 7 days go away quietly. */
