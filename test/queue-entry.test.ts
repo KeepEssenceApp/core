@@ -46,7 +46,7 @@ describe("K14 one entry of the deep-read queue (core#46)", () => {
     const none = await both(env, ann.token, id);
     expect(none).toEqual(added.json);
     expect(none).toMatchObject({ item_id: id, title: "Tea and water", deep_read: "none", report: null, went_at: null, went_to: null, fetched_at: null, entry: null });
-    expect(Object.keys(none).sort()).toEqual(["added_at", "deep_read", "entry", "fetched_at", "item_id", "report", "title", "went_at", "went_to"]);
+    expect(Object.keys(none).sort()).toEqual(["added_at", "deep_read", "entry", "fetched_at", "item_id", "report", "title", "unreadable", "went_at", "went_to"]);
     // An assistant is set: waiting. The entry itself was not touched; the state is worked out when it is read.
     const helper = await reader(env, ann);
     expect((await both(env, ann.token, id)).deep_read).toBe("waiting");

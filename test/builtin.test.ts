@@ -169,7 +169,7 @@ describe("K12 daily digest", () => {
     const digest = (await call(env, "GET", "/v1/digests/latest", { token: ann.token })).json;
     // Four fixed parts, in this order of the contract: summary, worth, rest, question.
     expect(digest).toMatchObject({ day: "2026-11-24", read: false, summary: "This digest covers 1 things.", question: "What would you brew tomorrow?", counts: { saved: 1, worth: 1 }, rest: [], previous_day: null, next_day: null });
-    expect(digest.worth).toEqual([{ item_id: id, title: "Brewing green tea", line: "Worth it: Brewing green tea", verdict: "worth_deep_dive", available: true, in_queue: false }]);
+    expect(digest.worth).toEqual([{ item_id: id, title: "Brewing green tea", line: "Worth it: Brewing green tea", verdict: "worth_deep_dive", available: true, in_queue: false, unreadable: false }]);
     expect(digest.assistant.name).toBe("Built-in assistant");
     expect((await call(env, "GET", "/v1/status", { token: ann.token })).json.no_digest_reason).toBeNull();
     // The item moved from "today" to "digested".

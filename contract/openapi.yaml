@@ -2155,6 +2155,7 @@ components:
               verdict: { $ref: "#/components/schemas/Verdict" }
               available: { type: boolean, description: False once the item was deleted; the line stays. }
               in_queue: { type: boolean }
+              unreadable: { type: boolean, description: "True when the item could not be read, as `QueueEntry.unreadable` says it. Not there when the item is gone (`available` is false)." }
         rest:
           type: array
           items:
@@ -2167,6 +2168,7 @@ components:
               in_queue: { type: boolean }
               available: { type: boolean }
               can_restore: { type: boolean }
+              unreadable: { type: boolean, description: "True when the item could not be read, as `QueueEntry.unreadable` says it. Not there when the item is gone (`available` is false)." }
         question: { type: string }
         assistant: { $ref: "#/components/schemas/Signature" }
         previous_day: { type: [string, "null"] }
@@ -2185,6 +2187,14 @@ components:
         went_to: { oneOf: [{ $ref: "#/components/schemas/Signature" }, { type: "null" }], description: The assistant the user last went to for this entry. }
         fetched_at: { type: [string, "null"], format: date-time, description: When an assistant last fetched the context. }
         entry: { type: [string, "null"], description: Text the deep-read assistant attached for starting a deep dive with it; usually a link. }
+        unreadable:
+          type: boolean
+          description: >
+            True when the item could not be read: nothing of it was fetched (`Item.content_unavailable`
+            is true), or its analysis says it could not be read (`Analysis.unavailable` is true). False
+            otherwise, also while the item has no analysis yet. The row's `title` does not say it (an
+            item without a title is named by its kind either way), so a device that lists the row marks
+            it from this field. As it is now, not as it was when the item was added.
 
     DeepReadReport:
       type: object

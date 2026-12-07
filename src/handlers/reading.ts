@@ -7,7 +7,7 @@ import { decodeCursor, encodeCursor, iso, parseJson } from "../util";
 import { listAssistants } from "../services/accounts";
 import { DIGEST_HOUR, digestParts, type DigestRow } from "../services/digests";
 import { idempotent } from "../services/guard";
-import { displayTitle, liveItem, namesOf, signature } from "../services/items";
+import { displayTitle, liveItem, namesOf, signature, UNREADABLE_SQL } from "../services/items";
 import { createNote, findNotes, leaveQueueStatements, noteMarkdown, noteSummary, noteView, type NoteRow } from "../services/notes";
 import { recordDeepDive, usageCounted } from "../services/work";
 import type { Env } from "../env";
@@ -45,7 +45,7 @@ export const getDigest: Handler = async (cx) => {
   const row = await loadDigest(cx, cx.path.day);
   const { worth: lines, entries } = digestParts(row);
   const ids = entries.map((e) => e.item_id);
-  const live = new Map<string, { signal: string | null; in_queue: boolean }>();
+  const live = new Map<string, { signal: string | null; in_queue: boolean; unreadable: boolean }>();
   // An archived row still carries the mark it had when it was archived.
   const archived = new Map<string, string>();
   // Items a note of this user came out of. A note stands on its own, so it still counts when its item is gone.
@@ -54,15 +54,17 @@ export const getDigest: Handler = async (cx) => {
     const chunk = ids.slice(i, i + 80);
     const marks = chunk.map(() => "?").join(",");
     // One batch, so both answers are of the same moment: storing a note also takes the item out of the queue.
-    const [items, notes] = await cx.env.DB.batch<{ id: string; signal: string | null; archived_at: number | null; q: string | null }>([
+    const [items, notes] = await cx.env.DB.batch<{ id: string; signal: string | null; archived_at: number | null; q: string | null; unreadable: number }>([
       cx.env.DB.prepare(
-        `SELECT i.id, i.signal, i.archived_at, q.item_id AS q FROM items i LEFT JOIN deep_read_queue q ON q.item_id = i.id AND q.user_id = i.user_id
+        `SELECT i.id, i.signal, i.archived_at, q.item_id AS q, ${UNREADABLE_SQL} AS unreadable
+         FROM items i LEFT JOIN deep_read_queue q ON q.item_id = i.id AND q.user_id = i.user_id
+         LEFT JOIN analyses a ON a.item_id = i.id AND a.user_id = i.user_id
          WHERE i.user_id = ? AND i.id IN (${marks})`,
       ).bind(cx.user!.id, ...chunk),
       cx.env.DB.prepare(`SELECT DISTINCT item_id AS id FROM notes WHERE user_id = ? AND item_id IN (${marks})`).bind(cx.user!.id, ...chunk),
     ]);
     for (const r of items.results) {
-      if (r.archived_at === null) live.set(r.id, { signal: r.signal, in_queue: r.q !== null });
+      if (r.archived_at === null) live.set(r.id, { signal: r.signal, in_queue: r.q !== null, unreadable: r.unreadable === 1 });
       else if (r.signal !== null) archived.set(r.id, r.signal);
     }
     for (const r of notes.results) noted.add(r.id);
@@ -82,7 +84,7 @@ export const getDigest: Handler = async (cx) => {
     const before = state || line === undefined ? undefined : (e.handled ?? (mark ? { signal: mark } : undefined));
     if (line !== undefined && !marked && !hasNote && !before) {
       // A deleted item keeps its line; it just cannot be opened any more.
-      worth.push({ item_id: e.item_id, title: e.title, line, verdict: e.verdict ?? undefined, available: state !== undefined, in_queue: false });
+      worth.push({ item_id: e.item_id, title: e.title, line, verdict: e.verdict ?? undefined, available: state !== undefined, in_queue: false, unreadable: state?.unreadable });
     } else {
       rest.push({
         item_id: e.item_id,
@@ -92,6 +94,7 @@ export const getDigest: Handler = async (cx) => {
         available: state !== undefined,
         // A line a note keeps here would not move when the mark or the queue place is taken back.
         can_restore: line !== undefined && marked && !hasNote,
+        unreadable: state?.unreadable,
       });
     }
   }
@@ -138,10 +141,13 @@ interface QueueJoined {
   title: string;
   kind: string;
   content_unavailable: number;
+  unreadable: number;
 }
 
-const QUEUE_SQL = `SELECT q.*, i.title, i.kind, i.content_unavailable FROM deep_read_queue q
-  JOIN items i ON i.id = q.item_id AND i.user_id = q.user_id WHERE q.user_id = ? AND i.archived_at IS NULL`;
+const QUEUE_SQL = `SELECT q.*, i.title, i.kind, i.content_unavailable, ${UNREADABLE_SQL} AS unreadable FROM deep_read_queue q
+  JOIN items i ON i.id = q.item_id AND i.user_id = q.user_id
+  LEFT JOIN analyses a ON a.item_id = i.id AND a.user_id = i.user_id
+  WHERE q.user_id = ? AND i.archived_at IS NULL`;
 
 function queueView(q: QueueJoined, user: UserRow, names: Map<string, string>) {
   // Only what the core can see: waiting, being read, ready. `none` when nobody is set to read.
@@ -158,6 +164,7 @@ function queueView(q: QueueJoined, user: UserRow, names: Map<string, string>) {
     went_to: q.went_to ? signature(names, q.went_to) : null,
     fetched_at: iso(q.fetched_at),
     entry: q.entry,
+    unreadable: q.unreadable === 1,
   };
 }
 
