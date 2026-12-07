@@ -163,6 +163,10 @@ export const CONTRACT: Contract = {
         "zh": "精读好了",
         "en": "Deep read ready"
       },
+      "title_unreadable": {
+        "zh": "没读出来，存下的还在",
+        "en": "Couldn't read it. Still saved."
+      },
       "one_untitled_link": {
         "zh": "你存的网页",
         "en": "A page you saved"
@@ -195,21 +199,13 @@ export const CONTRACT: Contract = {
         "zh": "{n} 条解读和精读好了。",
         "en": "{n} analyses and deep reads are ready."
       },
-      "one_unreadable": {
-        "zh": "「{title}」没读到内容，存下的还在。",
-        "en": "“{title}” could not be read. What you saved is still here."
-      },
-      "one_unreadable_untitled": {
-        "zh": "有一条没读到内容，存下的还在。",
-        "en": "One item could not be read. What you saved is still here."
-      },
       "many_unreadable": {
-        "zh": "有 {n} 条没读到内容，存下的还在。",
-        "en": "{n} items could not be read. What you saved is still here."
+        "zh": "{n} 条没读出来，存下的还在",
+        "en": "Couldn't read {n} items. Still saved."
       }
     },
     "push_payload": {
-      "description": "The JSON a device receives in a notification. `title` is the heading line of the notification, written by the core: it is there only when the notification is about one item that is ready, and is the line that says what is ready; with several items it is absent. When the key is absent the device shows the name of the app there. `body` is the text under it. `count` is how many items it covers. `item_id` is set when it covers exactly one item (open that item); otherwise open the today view. `kind` is `analysis`, `deep_read` or `mixed`. One item that is ready: `title` is `title_analysis` or `title_deep_read`, and `body` says which item. When the item has a title of its own (`items.title` is not empty once the blanks at its ends are taken off), `body` is that title and nothing else: no quotation marks, nothing before it, no full stop; a line break or a run of blanks in it is one space. When it has none, `body` names the item by its kind (`items.kind`): `one_untitled_link`, `one_untitled_text`, `one_untitled_image` or `one_untitled_file`, and `one_untitled_other` for any other value; no full stop, nothing added. Several items: no `title`, `body` is `many_analysis`, `many_deep_read` or `many_mixed` with their number. An item's title too long for one push message is cut, by whole characters, and ends in `…`; nothing else is ever cut. An analysis that says the content could not be read (nothing was fetched, or it was not read in three tries) is not counted among the ready ones, and while anything readable is left the notification is about that alone. Only when nothing else is left does the notification say so, without a `title`: one such item gets `one_unreadable` (or `one_unreadable_untitled`) with its `item_id`, several get `many_unreadable` without one. `kind` is `analysis` then.\n",
+      "description": "The JSON a device receives in a notification. `title` is the heading line of the notification, written by the core: it is there only when the notification is about one item, and is the line that says how it came out (it is ready, or it could not be read); with several items it is absent. When the key is absent the device shows the name of the app there. `body` is the text under it. `count` is how many items it covers. `item_id` is set when it covers exactly one item (open that item); otherwise open the today view. `kind` is `analysis`, `deep_read` or `mixed`. One item that is ready: `title` is `title_analysis` or `title_deep_read`, and `body` says which item. When the item has a title of its own (`items.title` is not empty once the blanks at its ends are taken off), `body` is that title and nothing else: no quotation marks, nothing before it, no full stop; a line break or a run of blanks in it is one space. When it has none, `body` names the item by its kind (`items.kind`): `one_untitled_link`, `one_untitled_text`, `one_untitled_image` or `one_untitled_file`, and `one_untitled_other` for any other value; no full stop, nothing added. Several items: no `title`, `body` is `many_analysis`, `many_deep_read` or `many_mixed` with their number. An item's title too long for one push message is cut, by whole characters, and ends in `…`; nothing else is ever cut. An analysis that says the content could not be read (nothing was fetched, or it was not read in three tries) is not counted among the ready ones, and while anything readable is left the notification is about that alone. Only when nothing else is left does the notification say so. One such item looks like one item that is ready: `title` is `title_unreadable`, `body` says which item in the same way (its title and nothing else, or the `one_untitled_*` sentence of its kind), with its `item_id`. Several: no `title`, `body` is `many_unreadable` with their number, no `item_id`. `kind` is `analysis` then.\n",
       "fields": [
         "body",
         "count",

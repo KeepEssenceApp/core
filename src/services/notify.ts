@@ -69,15 +69,11 @@ interface One {
 type Lines = Pick<Notification, "body" | "title">;
 
 /**
- * The layout user experience has not settled for content that could not be read (2026-12-07). It is
- * decided here and nowhere else: what the heading line and the body say; `title` in a body is where
- * the item's title goes. Counts, `item_id`, `kind` and the cutting of a long title are not decided here.
+ * The one layout user experience may still move (2026-12-07): several items that could not be read.
+ * It is decided here and nowhere else: what the heading line and the body say. Counts, `item_id`
+ * and `kind` are not decided here.
  */
 const UNSETTLED = {
-  /** Nothing readable is left and one item could not be read: no heading line; the sentence names the item when it has a title. */
-  unreadableOne: (lang: UserRow["lang"], _one: One, title: string): Lines => ({
-    body: title ? sharedText("notifications.one_unreadable", lang).replace("{title}", () => title) : sharedText("notifications.one_unreadable_untitled", lang),
-  }),
   /** Nothing readable is left and several could not be read: no heading line, one sentence with their number. */
   unreadableMany: (lang: UserRow["lang"], n: number): Lines => ({ body: sharedText("notifications.many_unreadable", lang).replace("{n}", String(n)) }),
 };
@@ -86,13 +82,14 @@ const UNSETTLED = {
 const NAMED_KINDS = ["link", "text", "image", "file"];
 
 /**
- * The notification about one item that is ready: the heading line says what is ready, the body says
- * which item. With a title of its own, the body is the title and nothing else. Without one, the body
- * names the item by its kind ("A page you saved").
+ * The notification about one item: the heading line says how it came out (`title_analysis`,
+ * `title_deep_read`, or `title_unreadable` for an analysis that could not read the content), the
+ * body says which item. With a title of its own, the body is the title and nothing else. Without
+ * one, the body names the item by its kind ("A page you saved").
  */
-function aboutOne(lang: UserRow["lang"], one: One): Notification {
+function aboutOne(lang: UserRow["lang"], one: One, outcome: NotifyStep | "unreadable" = one.step): Notification {
   const rest = { count: 1, item_id: one.id, kind: one.step };
-  const title = sharedText(`notifications.title_${one.step}`, lang);
+  const title = sharedText(`notifications.title_${outcome}`, lang);
   if (!one.title) return { body: sharedText(`notifications.one_untitled_${NAMED_KINDS.includes(one.kind) ? one.kind : "other"}`, lang), ...rest, title };
   return withTitleThatFits(one.title, (body) => ({ body, ...rest, title }));
 }
@@ -103,7 +100,8 @@ function aboutOne(lang: UserRow["lang"], one: One): Notification {
  * An analysis that says the content could not be read (`analyses.unavailable`: nothing was fetched,
  * or the model failed on it three times) is not "ready": it is set aside before anything is counted.
  * While something readable is left, the sentence is about that alone. Only when nothing else is left
- * does the notification say that one item, or n items, could not be read.
+ * does the notification say that one item, or n items, could not be read: one looks like one that is
+ * ready, with the heading line saying it could not be read.
  */
 export async function composeNotification(env: Env, user: UserRow, events: { item_id: string; step: NotifyStep }[]): Promise<Notification | null> {
   const steps = new Map<string, Set<NotifyStep>>();
@@ -141,10 +139,7 @@ export async function composeNotification(env: Env, user: UserRow, events: { ite
     return { body: sharedText(key, user.lang).replace("{n}", String(left.length)), count: left.length, item_id: null, kind };
   }
   if (unreadable.length === 0) return null;
-  if (unreadable.length === 1) {
-    const one = unreadable[0];
-    return withTitleThatFits(one.title, (title) => ({ ...UNSETTLED.unreadableOne(user.lang, one, title), count: 1, item_id: one.id, kind: "analysis" }));
-  }
+  if (unreadable.length === 1) return aboutOne(user.lang, unreadable[0], "unreadable");
   return { ...UNSETTLED.unreadableMany(user.lang, unreadable.length), count: unreadable.length, item_id: null, kind: "analysis" };
 }
 

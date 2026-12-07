@@ -292,6 +292,7 @@ describe("K18 notify title", () => {
     expect(SAID).toMatchObject({
       title_analysis: { zh: "解读好了", en: "Analysis ready" },
       title_deep_read: { zh: "精读好了", en: "Deep read ready" },
+      title_unreadable: { zh: "没读出来，存下的还在", en: "Couldn't read it. Still saved." },
       one_untitled_link: { zh: "你存的网页", en: "A page you saved" },
       one_untitled_text: { zh: "你存的文字", en: "Text you saved" },
       one_untitled_image: { zh: "你存的图片", en: "An image you saved" },
@@ -300,6 +301,7 @@ describe("K18 notify title", () => {
       many_analysis: { zh: "{n} 条解读好了。", en: "{n} analyses are ready." },
       many_deep_read: { zh: "{n} 条精读好了。", en: "{n} deep reads are ready." },
       many_mixed: { zh: "{n} 条解读和精读好了。", en: "{n} analyses and deep reads are ready." },
+      many_unreadable: { zh: "{n} 条没读出来，存下的还在", en: "Couldn't read {n} items. Still saved." },
     });
     // The sentences that carried the title in themselves are gone.
     expect(Object.keys(SAID)).not.toContain("one_analysis");
@@ -307,6 +309,11 @@ describe("K18 notify title", () => {
     // Nor are the two whole sentences for an item without a title.
     expect(Object.keys(SAID)).not.toContain("one_analysis_untitled");
     expect(Object.keys(SAID)).not.toContain("one_deep_read_untitled");
+    // Nor the two sentences that carried an unreadable item's title in themselves.
+    expect(Object.keys(SAID)).not.toContain("one_unreadable");
+    expect(Object.keys(SAID)).not.toContain("one_unreadable_untitled");
+    // No sentence says "没读到内容" or "没取到内容".
+    expect(JSON.stringify(SAID)).not.toMatch(/没读到内容|没取到内容/);
   });
 
   it("K18 notify: one item with a title of its own — the heading line says what is ready, the body is the title as it is", async () => {
@@ -482,29 +489,29 @@ describe("K18 notify unreadable", () => {
     return id;
   }
   const unavailable = async (env: any, id: string) => (await db(env, "SELECT unavailable FROM analyses WHERE item_id = ?", id))[0]?.unavailable;
-  /** What stands between quotation marks in a sentence. */
-  const quoted = (body: string) => [...body.matchAll(/[「“]([^」”]*)[」”]/g)].map((m) => m[1]).join("\n");
-  const neverQuoted = (body: string) => expect(quoted(body)).not.toMatch(/没取到内容|网页|could not be fetched|Web page/i);
+  /** No sentence of a notification says these, and none puts anything in quotation marks. */
+  const neverQuoted = (got: { body: string; title?: string }) => expect(`${got.title ?? ""}\n${got.body}`).not.toMatch(/没读到内容|没取到内容|could not be fetched|[「」“”]/i);
 
-  it("K18 notify: the only item was never fetched and has a title — the sentence says it was not read, names it, and opens it", async () => {
+  it("K18 notify: the only item was never fetched and has a title — the heading line says it was not read, the body is its title, and it opens it", async () => {
     const { env, ann, sub, pushes } = await setup();
     const id = await notFetched(env, ann.token, "A page that never came");
     await runMinute(env);
     expect(await unavailable(env, id)).toBe(1);
+    expect((await db(env, "SELECT content_unavailable FROM items WHERE id = ?", id))[0].content_unavailable).toBe(1);
     await later(env, 3 * MINUTE);
     expect(pushes).toHaveLength(1);
     const got = await sub.read(pushes[0].body);
-    expect(got).toEqual({ body: sentence("one_unreadable", "en", "A page that never came"), count: 1, item_id: id, kind: "analysis" });
-    expect("title" in got).toBe(false);
-    neverQuoted(got.body);
+    expect(got).toEqual({ title: "Couldn't read it. Still saved.", body: "A page that never came", count: 1, item_id: id, kind: "analysis" });
+    expect(got.title).toBe(sentence("title_unreadable", "en"));
+    neverQuoted(got);
   });
 
-  it("K18 notify: the only item was not read in three tries and has no title — the untitled sentence, no `title`, nothing in quotation marks", async () => {
+  it("K18 notify: the only item was not read in three tries and has no title — the same heading line, and the body names it by its kind", async () => {
     const { env, ann, sub, pushes } = await setup(undefined, () => "this is not an analysis");
     await env.DB.prepare("UPDATE users SET lang = 'zh' WHERE id = ?").bind(ann.userId).run();
     const id = await saveText(env, ann.token, "The model cannot make sense of this.");
     await runMinute(env);
-    // A link without a title: the lists call it "网页" or "没取到内容"; the notification does not.
+    // A link without a title: the lists call it "网页" or "没取到内容"; the notification says "你存的网页".
     await env.DB.prepare("UPDATE items SET title = '', kind = 'link' WHERE id = ?").bind(id).run();
     for (let i = 0; i < 12 && (await unavailable(env, id)) === undefined; i++) await later(env, MINUTE);
     expect(await unavailable(env, id)).toBe(1);
@@ -512,9 +519,34 @@ describe("K18 notify unreadable", () => {
     await later(env, 3 * MINUTE);
     expect(pushes).toHaveLength(1);
     const got = await sub.read(pushes[0].body);
-    expect(got).toEqual({ body: "有一条没读到内容，存下的还在。", count: 1, item_id: id, kind: "analysis" });
-    expect(got.body).toBe(sentence("one_unreadable_untitled", "zh"));
-    expect(got.body).not.toMatch(/[「」]|网页|没取到内容/);
+    expect(got).toEqual({ title: "没读出来，存下的还在", body: "你存的网页", count: 1, item_id: id, kind: "analysis" });
+    expect(got.title).toBe(sentence("title_unreadable", "zh"));
+    neverQuoted(got);
+  });
+
+  it("K18 notify: one unreadable item, with a title and without one for each kind, zh and en — `title` is `title_unreadable`, `body` is the title or the sentence of its kind", async () => {
+    const { env, ann } = await setup();
+    const { composeNotification } = await import("../src/services/notify");
+    const id = await notFetched(env, ann.token);
+    await runMinute(env);
+    expect(await unavailable(env, id)).toBe(1);
+    const user = (await env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(ann.userId).first()) as any;
+    const cases: [title: string, kind: string, key: keyof typeof SAID | null][] = [
+      ["  The page\n that   never came ", "link", null],
+      ["", "link", "one_untitled_link"],
+      ["   ", "text", "one_untitled_text"],
+      ["", "image", "one_untitled_image"],
+      ["", "file", "one_untitled_file"],
+      ["", "audio", "one_untitled_other"],
+    ];
+    for (const [title, kind, key] of cases) {
+      await env.DB.prepare("UPDATE items SET title = ?, kind = ? WHERE id = ?").bind(title, kind, id).run();
+      for (const lang of ["zh", "en"] as const) {
+        const got = (await composeNotification(env, { ...user, lang }, [{ item_id: id, step: "analysis" }]))!;
+        expect(got).toEqual({ title: SAID.title_unreadable[lang], body: key ? SAID[key][lang] : "The page that never came", count: 1, item_id: id, kind: "analysis" });
+        neverQuoted(got);
+      }
+    }
   });
 
   it("K18 notify: one unreadable and one readable — the sentence is the one-item sentence about the readable one, and does not mention the other", async () => {
@@ -526,7 +558,7 @@ describe("K18 notify unreadable", () => {
     expect(pushes).toHaveLength(1);
     const got = await sub.read(pushes[0].body);
     expect(got).toEqual({ title: "Analysis ready", body: "Tea at 80 °C", count: 1, item_id: good, kind: "analysis" });
-    neverQuoted(got.body);
+    neverQuoted(got);
   });
 
   it("K18 notify: two unreadable and two readable — the many-items sentence counts the two readable ones only", async () => {
@@ -552,8 +584,13 @@ describe("K18 notify unreadable", () => {
     await later(env, 3 * MINUTE);
     expect(pushes).toHaveLength(1);
     const got = await sub.read(pushes[0].body);
-    expect(got).toEqual({ body: CONTRACT.sharedRules.notifications.many_unreadable.en.replace("{n}", "3"), count: 3, item_id: null, kind: "analysis" });
-    expect(CONTRACT.sharedRules.notifications.many_unreadable.zh.replace("{n}", "3")).toBe("有 3 条没读到内容，存下的还在。");
+    expect(got).toEqual({ body: "Couldn't read 3 items. Still saved.", count: 3, item_id: null, kind: "analysis" });
+    expect(got.body).toBe(SAID.many_unreadable.en.replace("{n}", "3"));
+    expect("title" in got).toBe(false);
+    const { composeNotification } = await import("../src/services/notify");
+    const user = (await env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(ann.userId).first()) as any;
+    const ids = (await db(env, "SELECT id FROM items")).map((r: any) => ({ item_id: r.id as string, step: "analysis" as const }));
+    expect(await composeNotification(env, { ...user, lang: "zh" }, ids)).toEqual({ body: "3 条没读出来，存下的还在", count: 3, item_id: null, kind: "analysis" });
   });
 
   it("K18 notify: an unreadable one the user already opened is left out like any other; with nothing left, nothing is sent", async () => {
@@ -564,7 +601,7 @@ describe("K18 notify unreadable", () => {
     expect((await call(env, "GET", `/v1/items/${seen}`, { token: ann.token })).status).toBe(200);
     await later(env, 3 * MINUTE);
     expect(pushes).toHaveLength(1);
-    expect(await sub.read(pushes[0].body)).toEqual({ body: sentence("one_unreadable", "en", "Nor this"), count: 1, item_id: other, kind: "analysis" });
+    expect(await sub.read(pushes[0].body)).toEqual({ title: sentence("title_unreadable", "en"), body: "Nor this", count: 1, item_id: other, kind: "analysis" });
     const third = await notFetched(env, ann.token, "A third");
     await runMinute(env);
     expect((await call(env, "GET", `/v1/items/${third}`, { token: ann.token })).status).toBe(200);
@@ -585,15 +622,15 @@ describe("K18 notify unreadable", () => {
     for (const lang of ["en", "zh"] as const) {
       const got = await composeNotification(env, { ...user, lang }, events);
       expect(got).toEqual({ title: SAID.title_deep_read[lang], body: "A long read", count: 1, item_id: d, kind: "deep_read" });
-      neverQuoted(got!.body);
+      neverQuoted(got!);
     }
     // And the unreadable one alone, in Chinese.
-    expect(await composeNotification(env, { ...user, lang: "zh" }, [events[0]])).toEqual({ body: "「Never came」没读到内容，存下的还在。", count: 1, item_id: lost, kind: "analysis" });
+    expect(await composeNotification(env, { ...user, lang: "zh" }, [events[0]])).toEqual({ title: "没读出来，存下的还在", body: "Never came", count: 1, item_id: lost, kind: "analysis" });
   });
 });
 
 describe("K18 notify unreadable, long title", () => {
-  it("K18 notify: the title of the one unreadable item, too long for one message, is cut between the quotation marks; the sentence around it stays whole", async () => {
+  it("K18 notify: the title of the one unreadable item, too long for one message, is cut in the body and ends in …; the heading line stays whole", async () => {
     const { env, ann } = await setup();
     const { composeNotification } = await import("../src/services/notify");
     const id = await saveText(env, ann.token, "Nothing came back for this long one.");
@@ -602,13 +639,13 @@ describe("K18 notify unreadable, long title", () => {
     await runMinute(env);
     const user = (await env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(ann.userId).first()) as any;
     const got = (await composeNotification(env, { ...user, lang: "zh" }, [{ item_id: id, step: "analysis" }]))!;
-    expect("title" in got).toBe(false);
-    const m = got.body.match(/^「(.*)…」没读到内容，存下的还在。$/u)!;
+    expect(got.title).toBe("没读出来，存下的还在");
+    const m = got.body.match(/^(.*)…$/u)!;
     expect(m).not.toBeNull();
     expect(long.startsWith(m[1])).toBe(true);
     expect(m[1].length % 2).toBe(0); // no character cut in half
     expect(enc.encode(JSON.stringify(got)).length).toBeLessThanOrEqual(PUSH_MESSAGE_MAX_BYTES);
-    expect(enc.encode(JSON.stringify({ ...got, body: sentence("one_unreadable", "zh", m[1] + "𠀀…") })).length).toBeGreaterThan(PUSH_MESSAGE_MAX_BYTES);
+    expect(enc.encode(JSON.stringify({ ...got, body: m[1] + "𠀀…" })).length).toBeGreaterThan(PUSH_MESSAGE_MAX_BYTES);
   });
 });
 
