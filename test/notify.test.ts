@@ -796,6 +796,43 @@ describe("K18 notify numbers", () => {
     return { analysed: sorted.filter((x) => !x.analysis.unavailable).length, unread: sorted.filter((x) => x.analysis.unavailable).length };
   }
 
+  it("a title too long for one message, with `all` beside it: the whole payload fits, the body ends in …, and one more character would not fit", async () => {
+    const { env, ann } = await setup();
+    const long = "𠀀".repeat(1200);
+    const [, id] = await analysedTexts(env, ann.token, ["Earlier", "Later"]);
+    await env.DB.prepare("UPDATE items SET title = ? WHERE id = ?").bind(long, id).run();
+    const user = await userOf(env, ann.userId);
+    for (const [lang, heading, sentence] of [
+      ["zh", "解读好了", "2 条解读好了。"],
+      ["en", "Analysis ready", "2 analyses are ready."],
+    ] as const) {
+      // Two in the group, one of them in this batch: the notification is about that one and carries `all`.
+      const got = (await composeNotification(env, { ...user, lang }, [analysis(id)]))!;
+      const m = got.body.match(/^(.*)…$/u)!;
+      expect(m, lang).not.toBeNull();
+      expect(long.startsWith(m[1]), lang).toBe(true);
+      expect(m[1].length % 2, lang).toBe(0); // no character cut in half
+      expect(got, lang).toEqual({ title: heading, body: got.body, count: 1, item_id: id, kind: "analysis", all: { body: sentence, count: 2 } });
+      // The size is that of the message as it is sent, `all` in it; as much of the title as fits.
+      expect(enc.encode(JSON.stringify(got)).length, lang).toBeLessThanOrEqual(PUSH_MESSAGE_MAX_BYTES);
+      expect(enc.encode(JSON.stringify({ ...got, body: m[1] + "𠀀…" })).length, lang).toBeGreaterThan(PUSH_MESSAGE_MAX_BYTES);
+    }
+  });
+
+  it("a title of only U+3164, U+2800 or a variation selector on its own is a title of its own: the body is that character, not the item's kind", async () => {
+    const { env, ann } = await setup();
+    const [id] = await analysedTexts(env, ann.token, ["Shows nothing"]);
+    const user = await userOf(env, ann.userId);
+    for (const title of ["\u3164", "\u2800", "\ufe0f"]) {
+      await env.DB.prepare("UPDATE items SET title = ? WHERE id = ?").bind(title, id).run();
+      for (const [lang, heading] of [["zh", "解读好了"], ["en", "Analysis ready"]] as const) {
+        const got = await composeNotification(env, { ...user, lang }, [analysis(id)]);
+        expect(got, `U+${title.codePointAt(0)!.toString(16)} ${lang}`).toEqual({ title: heading, body: title, count: 1, item_id: id, kind: "analysis" });
+        expect(got!.body).not.toBe(CONTRACT.sharedRules.notifications.one_untitled_text[lang]);
+      }
+    }
+  });
+
   it("(a) two analyses are there, not marked, and one more is ready — the notification is about that one, and `all` says three", async () => {
     const { env, ann, sub, pushes } = await setup();
     await analysedTexts(env, ann.token, ["First", "Second"]);

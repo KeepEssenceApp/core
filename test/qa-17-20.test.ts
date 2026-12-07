@@ -6,7 +6,7 @@ import { fileBlock } from "../src/builtin";
 import { decodeText } from "../src/services/assets";
 import { firstSentence } from "../src/util";
 import { unreadableSummary } from "../src/services/items";
-import { builtinModel, call, claim, coreTriage, db, idem, invite, LLM, loginCode, makeEnv, saveText, signIn, signInMine, submit, TZ, withHelper, type Outbound } from "./helpers";
+import { analysed, builtinModel, call, claim, connectAssistant, coreTriage, db, idem, invite, LLM, loginCode, makeEnv, saveText, signIn, signInMine, submit, TZ, withHelper, type Outbound } from "./helpers";
 
 const enc = new TextEncoder();
 const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
@@ -216,6 +216,74 @@ describe("QA #20: uploaded files are read, and a failing analysis stops after th
     expect(unreadableSummary("内容读不出来，页面要登录", "zh")).toBe("内容读不出来，页面要登录");
     expect(unreadableSummary("", "zh")).toBe("没读出来，存下的还在。");
     expect(unreadableSummary(null, "en")).toBe("Couldn't read it. Still saved.");
+  });
+
+  /**
+   * Ann's four analysed texts of one site. Three of them could not be read: one row holds an old
+   * sentence of the built-in assistant, one holds nothing, one holds an assistant's own words.
+   */
+  async function threeUnread(env: any) {
+    const { ann, helper } = await withHelper(env);
+    const [oldOne, empty, own, read] = await analysed(env, ann, helper, ["First text.", "Second text.", "Third text.", "Fourth text."]);
+    await db(env, "UPDATE items SET site = 'example.org'");
+    await db(env, "UPDATE analyses SET unavailable = 1 WHERE item_id = ?", oldOne);
+    await db(env, "UPDATE analyses SET unavailable = 1, summary = '' WHERE item_id = ?", empty);
+    await db(env, "UPDATE analyses SET unavailable = 1, summary = ? WHERE item_id = ?", OWN_WORDS, own);
+    const chat = await connectAssistant(env, ann, { name: "Talker", kind: "chat", scope: "deep_dive" });
+    /** The account reads in `lang`, and the first row holds `old`. */
+    const set = async (lang: string, old: string) => {
+      await db(env, "UPDATE users SET lang = ? WHERE id = ?", lang, ann.userId);
+      await db(env, "UPDATE analyses SET summary = ? WHERE item_id = ?", old, oldOne);
+    };
+    return { chat, oldOne, empty, own, read, set };
+  }
+  const OWN_WORDS = "The page asks for a sign-in; nothing behind it could be read.";
+  const OLD_AND_NOW = [
+    ["zh", "内容读不出来", "没读出来，存下的还在。"],
+    ["en", "Content could not be read", "Couldn't read it. Still saved."],
+    // The row holds the sentence of the language the account had then.
+    ["zh", "Content could not be read", "没读出来，存下的还在。"],
+  ] as const;
+
+  it("an assistant given the items beside its work reads the one sentence for one that could not be read: an old sentence and an empty one alike, an assistant's own words as written", async () => {
+    const env = makeEnv();
+    const { chat, oldOne, empty, own, read, set } = await threeUnread(env);
+    for (const [lang, old, now] of OLD_AND_NOW) {
+      await set(lang, old);
+      const ctx = await call(env, "GET", `/v1/assistant/items/${read}/context?for=deep_dive`, { token: chat.access });
+      expect(ctx.status).toBe(200);
+      const excerpt = new Map(ctx.json.related.filter((r: any) => r.kind === "item").map((r: any) => [r.ref, r.excerpt]));
+      expect([...excerpt.keys()].sort(), old).toEqual([oldOne, empty, own].sort());
+      expect(excerpt.get(oldOne), old).toBe(now);
+      expect(excerpt.get(empty), old).toBe(now);
+      expect(excerpt.get(own), old).toBe(OWN_WORDS);
+      // One that was read is given as it was written.
+      const back = await call(env, "GET", `/v1/assistant/items/${own}/context?for=deep_dive`, { token: chat.access });
+      expect(back.json.related.find((r: any) => r.ref === read).excerpt).toBe("A short note on brewing tea.");
+      // Nothing rewrote the rows.
+      expect((await db(env, "SELECT summary FROM analyses WHERE item_id IN (?, ?) ORDER BY summary", oldOne, empty)).map((r) => r.summary)).toEqual(["", old]);
+    }
+  });
+
+  it("an assistant looking for what to dig into reads the one sentence for a queued item that could not be read: an old sentence and an empty one alike, an assistant's own words as written", async () => {
+    const env = makeEnv();
+    const { chat, oldOne, empty, own, read, set } = await threeUnread(env);
+    for (const id of [oldOne, empty, own]) {
+      await env.DB.prepare("INSERT INTO deep_read_queue (user_id, item_id, added_at, last_activity_at) SELECT user_id, id, created_at, created_at FROM items WHERE id = ?").bind(id).run();
+    }
+    for (const [lang, old, now] of OLD_AND_NOW) {
+      await set(lang, old);
+      const found = await call(env, "GET", "/v1/assistant/deep-dive-candidates", { token: chat.access });
+      expect(found.status).toBe(200);
+      const got = new Map(found.json.candidates.map((c: any) => [c.item_id, [c.from, c.summary]]));
+      expect(got.get(oldOne), old).toEqual(["queue", now]);
+      expect(got.get(empty), old).toEqual(["queue", now]);
+      expect(got.get(own), old).toEqual(["queue", OWN_WORDS]);
+      expect(got.get(read), old).toEqual(["today", "A short note on brewing tea."]);
+      // The sentence is what the search looks in, too.
+      const byWords = await call(env, "GET", `/v1/assistant/deep-dive-candidates?q=${encodeURIComponent(now)}`, { token: chat.access });
+      expect(byWords.json.candidates.map((c: any) => c.item_id).sort(), old).toEqual([oldOne, empty].sort());
+    }
   });
 
   it("QA #20: a file with nothing to read is reported as unavailable at once, without asking the model", async () => {
