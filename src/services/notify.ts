@@ -1,4 +1,6 @@
 // Notifications: one sentence when a built-in assistant finished an analysis or a deep read.
+// A batch gives at most two, each sent on its own: one for the analyses, one for the deep reads.
+// Nothing is kept about what was sent: a number in a sentence is counted when it is sent.
 // Events are batched per user: wait 30 seconds after the last one, at most 10 minutes after the first.
 import { now, SECOND } from "../clock";
 import { LIMITS, type Env } from "../env";
@@ -31,10 +33,18 @@ export interface Notification {
   body: string;
   count: number;
   item_id: string | null;
-  kind: "analysis" | "deep_read" | "mixed";
+  /** One notification is of one kind. `unreadable`: analyses that could not read the content. */
+  kind: NotifyKind;
   /** The heading line of the notification, when the core has one to say. Absent: the device shows the app's name. */
   title?: string;
+  /**
+   * With a notification about one item, when its whole group holds two or more: the sentence about
+   * the group. A device that still shows an earlier notification of this kind shows it instead.
+   */
+  all?: { body: string; count: number };
 }
+
+export type NotifyKind = "analysis" | "unreadable" | "deep_read";
 
 const fits = (note: Notification) => new TextEncoder().encode(JSON.stringify(note)).length <= PUSH_MESSAGE_MAX_BYTES;
 
@@ -84,7 +94,6 @@ interface One {
   title: string;
   /** `items.kind`. */
   kind: string;
-  step: NotifyStep;
 }
 
 /**
@@ -93,61 +102,86 @@ interface One {
  * body says which item. With a title of its own, the body is the title and nothing else. Without
  * one (`ownTitle`), the body names the item by its kind ("A page you saved").
  */
-function aboutOne(lang: UserRow["lang"], one: One, outcome: NotifyStep | "unreadable" = one.step): Notification {
-  const rest = { count: 1, item_id: one.id, kind: one.step };
-  const title = sharedText(`notifications.title_${outcome}`, lang);
+function aboutOne(lang: UserRow["lang"], one: One, kind: NotifyKind, all?: Notification["all"]): Notification {
+  const rest = { count: 1, item_id: one.id, kind, ...(all ? { all } : {}) };
+  const title = sharedText(`notifications.title_${kind}`, lang);
   if (!one.title) return { body: untitledName(one.kind, lang), ...rest, title };
   return withTitleThatFits(one.title, (body) => ({ body, ...rest, title }));
 }
 
+/** The sentence that says a number of items of one kind: `many_analysis`, `many_unreadable`, `many_deep_read`. */
+const many = (lang: UserRow["lang"], kind: NotifyKind, n: number) => ({ body: sharedText(`notifications.many_${kind}`, lang).replace("{n}", String(n)), count: n });
+
 /**
- * What is left of a batch once everything the user already dealt with is dropped. Null: send nothing.
- *
- * An analysis that says the content could not be read (`analyses.unavailable`: nothing was fetched,
- * or the model failed on it three times) is not "ready": it is set aside before anything is counted.
- * While something readable is left, the sentence is about that alone. Only when nothing else is left
- * does the notification say that one item, or n items, could not be read: one looks like one that is
- * ready, with the heading line saying it could not be read.
+ * Today's list is what `GET /v1/items?state=today` gives (handlers/items.ts `listItems`): not
+ * archived, no daily digest has taken it. In it, the items that have an analysis, no signal and
+ * are not in the deep-read queue are sorted in two: the analysed group (the analysis read the
+ * content) and the unread section (`analyses.unavailable`). `viewed_at` is not looked at.
+ * This is the contract's definition (`push_payload`), written here once: the same words decide
+ * whether a result of a batch still counts and what number a sentence says.
+ * Needs `items i` with `analyses a` and `deep_read_queue q` joined to it (`JOINED`).
  */
-export async function composeNotification(env: Env, user: UserRow, events: { item_id: string; step: NotifyStep }[]): Promise<Notification | null> {
+const SORTED = "i.archived_at IS NULL AND i.digest_day IS NULL AND a.item_id IS NOT NULL AND i.signal IS NULL AND q.item_id IS NULL";
+const UNREAD = "COALESCE(a.unavailable, 0) != 0";
+const JOINED = `items i LEFT JOIN deep_read_queue q ON q.item_id = i.id AND q.user_id = i.user_id
+     LEFT JOIN analyses a ON a.item_id = i.id AND a.user_id = i.user_id`;
+
+/**
+ * The notifications a batch gives, once everything the user already dealt with is dropped: none,
+ * one, or two (the analyses' first, then the deep reads').
+ *
+ * The analyses' one. An analysis of the batch counts while its item is still in the analysed
+ * group or the unread section and the user has not opened it. While one that was read counts,
+ * the notification is about those alone (`analysis`); only when none does is it about those that
+ * could not be read (`unreadable`). Exactly one counts: the notification about that item, and
+ * with it `all`, the sentence about the whole group, when the group holds two or more. Two or
+ * more count: the sentence about the whole group. The group's number is counted now, in the
+ * same read as the batch's items: N for the analysed group, M for the unread section. Nothing
+ * is kept about what was sent before.
+ *
+ * The deep reads' one is as it was: a deep read counts while the item is in the queue with its
+ * report; one is announced as that item, several by their number in this batch.
+ */
+export async function composeNotifications(env: Env, user: UserRow, events: { item_id: string; step: NotifyStep }[]): Promise<Notification[]> {
   const steps = new Map<string, Set<NotifyStep>>();
   for (const e of events) {
     if (!steps.has(e.item_id)) steps.set(e.item_id, new Set());
     steps.get(e.item_id)!.add(e.step);
   }
   const ids = [...steps.keys()].slice(0, 80);
-  if (ids.length === 0) return null;
-  const rows = await env.DB.prepare(
-    `SELECT i.id, i.title, i.kind, i.url, i.site, i.signal, i.viewed_at, i.analysed_at,
-            q.status AS q_status, a.unavailable AS a_unavailable
-     FROM items i LEFT JOIN deep_read_queue q ON q.item_id = i.id AND q.user_id = i.user_id
-     LEFT JOIN analyses a ON a.item_id = i.id AND a.user_id = i.user_id
-     WHERE i.user_id = ? AND i.archived_at IS NULL AND i.id IN (${ids.map(() => "?").join(",")})`,
-  )
-    .bind(user.id, ...ids)
-    .all<{ id: string; title: string; kind: string; url: string | null; site: string | null; signal: string | null; viewed_at: number | null; analysed_at: number | null; q_status: string | null; a_unavailable: number | null }>();
-  const left: One[] = [];
+  if (ids.length === 0) return [];
+  const count = (unread: boolean) =>
+    env.DB.prepare(`SELECT COUNT(*) AS n FROM ${JOINED} WHERE i.user_id = ? AND ${SORTED} AND ${unread ? "" : "NOT "}(${UNREAD})`).bind(user.id);
+  const [rows, n, m] = await env.DB.batch<any>([
+    env.DB.prepare(
+      `SELECT i.id, i.title, i.kind, i.url, i.site, i.viewed_at, q.status AS q_status,
+              (${SORTED}) AS sorted, (${UNREAD}) AS unread
+       FROM ${JOINED}
+       WHERE i.user_id = ? AND i.archived_at IS NULL AND i.id IN (${ids.map(() => "?").join(",")})`,
+    ).bind(user.id, ...ids),
+    count(false),
+    count(true),
+  ]);
+  const ready: One[] = [];
   const unreadable: One[] = [];
-  for (const row of rows.results) {
+  const deepRead: One[] = [];
+  for (const row of rows.results as { id: string; title: string; kind: string; url: string | null; site: string | null; viewed_at: number | null; q_status: string | null; sorted: number; unread: number }[]) {
     const has = steps.get(row.id)!;
-    // A deep read still counts while the item is in the queue with its report; an analysis counts
-    // until the user opened it, marked it, or put it in the queue.
-    const deepRead = has.has("deep_read") && row.q_status === "ready";
-    const analysis = has.has("analysis") && row.analysed_at !== null && row.signal === null && row.viewed_at === null && row.q_status === null;
-    if (deepRead) left.push({ id: row.id, title: ownTitle(row), kind: row.kind, step: "deep_read" });
-    else if (analysis) (row.a_unavailable ? unreadable : left).push({ id: row.id, title: ownTitle(row), kind: row.kind, step: "analysis" });
+    const one = { id: row.id, title: ownTitle(row), kind: row.kind };
+    if (has.has("deep_read") && row.q_status === "ready") deepRead.push(one);
+    if (has.has("analysis") && row.sorted && row.viewed_at === null) (row.unread ? unreadable : ready).push(one);
   }
-  if (left.length === 1) return aboutOne(user.lang, left[0]);
-  if (left.length > 1) {
-    const kinds = new Set(left.map((l) => l.step));
-    const kind = kinds.size > 1 ? "mixed" : left[0].step;
-    const key = kind === "mixed" ? "notifications.many_mixed" : kind === "analysis" ? "notifications.many_analysis" : "notifications.many_deep_read";
-    return { body: sharedText(key, user.lang).replace("{n}", String(left.length)), count: left.length, item_id: null, kind };
-  }
-  if (unreadable.length === 0) return null;
-  if (unreadable.length === 1) return aboutOne(user.lang, unreadable[0], "unreadable");
-  // Several that could not be read: no heading line, the sentence with their number is the body.
-  return { body: sharedText("notifications.many_unreadable", user.lang).replace("{n}", String(unreadable.length)), count: unreadable.length, item_id: null, kind: "analysis" };
+  const notes: Notification[] = [];
+  const group = (kind: NotifyKind, counted: One[], total: number): Notification => {
+    const all = many(user.lang, kind, total);
+    if (counted.length > 1) return { ...all, item_id: null, kind };
+    return aboutOne(user.lang, counted[0], kind, total >= 2 ? all : undefined);
+  };
+  if (ready.length > 0) notes.push(group("analysis", ready, n.results[0].n));
+  else if (unreadable.length > 0) notes.push(group("unreadable", unreadable, m.results[0].n));
+  if (deepRead.length === 1) notes.push(aboutOne(user.lang, deepRead[0], "deep_read"));
+  else if (deepRead.length > 1) notes.push({ ...many(user.lang, "deep_read", deepRead.length), item_id: null, kind: "deep_read" });
+  return notes;
 }
 
 /** Sends every batch whose wait is over. Returns how many notifications went out. */
@@ -163,8 +197,8 @@ export async function sendDueNotifications(env: Env): Promise<number> {
     await env.DB.prepare("DELETE FROM notify_batches WHERE user_id = ? AND last_at = ?").bind(batch.user_id, batch.last_at).run();
     const user = await env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(batch.user_id).first<UserRow>();
     if (!user || !user.notify) continue;
-    const note = await composeNotification(env, user, parseJson(batch.events, []));
-    if (!note) {
+    const notes = await composeNotifications(env, user, parseJson(batch.events, []));
+    if (notes.length === 0) {
       console.log("notify: nothing left to say for this batch (already handled, or gone)");
       continue;
     }
@@ -176,13 +210,17 @@ export async function sendDueNotifications(env: Env): Promise<number> {
       .bind(user.id)
       .all<{ device_id: string; endpoint: string; p256dh: string; auth: string }>();
     for (const target of targets.results) {
-      let outcome = await sendPush(env, target, note);
-      if (outcome === "failed") outcome = await sendPush(env, target, note); // one retry
-      if (outcome === "gone") {
-        await env.DB.prepare("DELETE FROM push_targets WHERE device_id = ? AND user_id = ?").bind(target.device_id, user.id).run();
+      // Each notification is a message of its own. A device the push service says is gone gets no second one.
+      for (const note of notes) {
+        let outcome = await sendPush(env, target, note);
+        if (outcome === "failed") outcome = await sendPush(env, target, note); // one retry
+        if (outcome === "gone") {
+          await env.DB.prepare("DELETE FROM push_targets WHERE device_id = ? AND user_id = ?").bind(target.device_id, user.id).run();
+        }
+        if (outcome === "sent") sent++;
+        console.log(`notify: ${note.kind} x${note.all?.count ?? note.count} to one device: ${outcome}`);
+        if (outcome === "gone") break;
       }
-      if (outcome === "sent") sent++;
-      console.log(`notify: ${note.kind} x${note.count} to one device: ${outcome}`);
     }
     if (targets.results.length === 0) console.log("notify: no device of this user receives notifications");
   }

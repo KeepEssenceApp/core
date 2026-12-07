@@ -3,7 +3,7 @@
 // up: the runner is a stand-in, the addresses and texts belong to nobody.
 import { describe, expect, it } from "vitest";
 import { advance, DAY, HOUR, MINUTE, now } from "../src/clock";
-import { composeNotification } from "../src/services/notify";
+import { composeNotifications } from "../src/services/notify";
 import { expireItems, pollVideos, runMinute } from "../src/cron";
 import type { Env } from "../src/env";
 import { cancelJob, fetchContent, loadFetchSettings, usable } from "../src/services/fetchers";
@@ -631,8 +631,10 @@ describe("K25 what the words of a video are, and where they are not", () => {
     expect(digest.status).toBe(200);
     expect(digest.text).not.toContain("QUOKKAMARKER");
     const [user] = await db(env, "SELECT * FROM users WHERE id = ?", ann.userId);
-    await db(env, "UPDATE items SET viewed_at = NULL WHERE id = ?", id); // opening the item above counted as seeing it
-    const note = await composeNotification(env, user, [{ item_id: id, step: "analysis" }]);
+    // Opening the item above counted as seeing it, and the digest above took it out of today's list:
+    // either alone means no notification. Put it back as it was when its analysis was ready.
+    await db(env, "UPDATE items SET viewed_at = NULL, digest_day = NULL WHERE id = ?", id);
+    const [note] = await composeNotifications(env, user, [{ item_id: id, step: "analysis" }]);
     expect(note?.body).toContain("松木置物架");
     expect(note?.body).not.toContain("QUOKKAMARKER");
   });
