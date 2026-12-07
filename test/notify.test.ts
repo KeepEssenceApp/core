@@ -597,7 +597,7 @@ describe("K18 notify unreadable", () => {
     await env.DB.prepare("UPDATE users SET lang = 'zh' WHERE id = ?").bind(ann.userId).run();
     const id = await saveText(env, ann.token, "The model cannot make sense of this.");
     await runMinute(env);
-    // A link without a title: the lists call it "网页" or "没取到内容"; the notification says "你存的网页".
+    // A link without a title: the pages and the notification name it the same way, "你存的网页".
     await env.DB.prepare("UPDATE items SET title = '', kind = 'link' WHERE id = ?").bind(id).run();
     for (let i = 0; i < 12 && (await unavailable(env, id)) === undefined; i++) await later(env, MINUTE);
     expect(await unavailable(env, id)).toBe(1);

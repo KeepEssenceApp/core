@@ -104,9 +104,10 @@ describe("QA #25 export", () => {
     expect(asExported).toEqual((await call(env, "GET", `/v1/items/${tea.id}`, { token: ann.token })).json);
 
     // Files: named, typed, sized; never their bytes; and the document says how to get them.
+    // A file has no name but its item's title; this image has none, so it is named as the item is.
     const picture = doc.items.find((i: any) => i.kind === "image");
-    expect(picture.file).toEqual({ id: assetId, name: "Image", type: "image/png", size: 11 });
-    expect(doc.files).toEqual([{ id: assetId, name: "Image", type: "image/png", size: 11 }]);
+    expect(picture.file).toEqual({ id: assetId, name: "An image you saved", type: "image/png", size: 11 });
+    expect(doc.files).toEqual([{ id: assetId, name: "An image you saved", type: "image/png", size: 11 }]);
     expect(doc.contents.files).toContain("downloaded separately");
     expect(doc.contents.files).toContain("GET /v1/assets/{id}");
     expect(doc.contents.included.length).toBeGreaterThanOrEqual(4);

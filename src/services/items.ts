@@ -94,16 +94,33 @@ export function signature(names: Names, id: string | null, submittedByUser = fal
   return { id: id ?? "", name: (id && names.get(id)) || "", ...(submittedByUser ? { submitted_by_user: true } : {}) };
 }
 
-export function displayTitle(row: { title: string; content_unavailable: number; kind: string }, lang: Lang): string {
-  if (row.title) return row.title;
-  if (row.content_unavailable) return sharedText("content_unavailable", lang);
-  const label: Record<string, Record<Lang, string>> = {
-    link: { zh: "网页", en: "Web page" },
-    text: { zh: "文字", en: "Text" },
-    image: { zh: "图片", en: "Image" },
-    file: { zh: "文件", en: "File" },
-  };
-  return label[row.kind]?.[lang] ?? "";
+/**
+ * Whether a title has a character in it that shows something: one that is not a blank, not a
+ * control character and not a format character (a zero-width space, a byte-order mark, a word
+ * joiner). A title without one is no title. Asked in two places, the item's title on a page
+ * (`displayTitle`) and the notification about it (`services/notify.ts`), and written here once.
+ * Not looked for: the few other characters that show nothing but are not in those categories
+ * (U+3164, U+2800, a variation selector on its own).
+ */
+export const showsSomething = (title: string | null | undefined): boolean => /[^\s\p{Cc}\p{Cf}]/u.test(title ?? "");
+
+/** The kinds an item without a title is named by; any other value is "an item". */
+const NAMED_KINDS = ["link", "text", "image", "file"];
+
+/** How an item without a title is named: by its kind, "A page you saved" (`notifications.one_untitled_*`). */
+export function untitledName(kind: string, lang: Lang): string {
+  return sharedText(`notifications.one_untitled_${NAMED_KINDS.includes(kind) ? kind : "other"}`, lang);
+}
+
+/**
+ * The title shown for an item: the stored title as it is, when it has a character that shows
+ * something. One without is named by its kind, in the words the notification uses. That is the
+ * only test here: an image titled by its file's name or a link titled only by its site's name
+ * keeps that title on every page (those two decide only what the notification says). The sentence
+ * for an item that could not be read is never a title.
+ */
+export function displayTitle(row: { title: string | null; kind: string }, lang: Lang): string {
+  return showsSomething(row.title) ? (row.title as string) : untitledName(row.kind, lang);
 }
 
 /** The moment the item is deleted as things stand now; null when it is kept without expiry. */
