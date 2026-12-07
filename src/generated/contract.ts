@@ -124,8 +124,8 @@ export const CONTRACT: Contract = {
       }
     },
     "content_unavailable": {
-      "zh": "没取到内容",
-      "en": "Content could not be fetched"
+      "zh": "没读出来，存下的还在。",
+      "en": "Couldn't read it. Still saved."
     },
     "video": {
       "description": "What an item says about its video, which is read apart from the item's text (`video_state`). The core returns the key; a client shows the text in the user's language. `recognized_text_label` and `recognized_text_note` go with every block of recognized text: it is not the author's, and it may contain mistakes.\n",

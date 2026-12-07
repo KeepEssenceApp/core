@@ -376,9 +376,6 @@ async function analyseOne(env: Env, actor: AssistantActor, itemId: string, rules
   return { result, usage: used() };
 }
 
-/** What the user reads when the built-in assistant gave up on an item. */
-const COULD_NOT_READ: Record<Lang, string> = { zh: "内容读不出来", en: "Content could not be read" };
-
 /** One round of analyses for one user, within the daily cap. */
 export async function analyseForUser(env: Env, userId: string, origin: string): Promise<number> {
   const actor = await builtinActor(env, userId, "worker");
@@ -419,7 +416,7 @@ export async function analyseForUser(env: Env, userId: string, origin: string): 
       const last = attempts >= limit;
       failedAt.set(i, { attempt: attempts, last });
       console.warn(`analysis of ${itemId} failed (attempt ${attempts} of ${limit}): ${outcome.failure}${last ? "; handed in as unreadable" : ""}`);
-      if (last) done.push({ result: { kind: "analysis", item_id: itemId, unavailable: true, summary: COULD_NOT_READ[rules.lang as Lang] ?? COULD_NOT_READ.en }, usage: null });
+      if (last) done.push({ result: { kind: "analysis", item_id: itemId, unavailable: true }, usage: null });
     }
     // Every reply the model sent back was paid for, an item's discarded second answer and an item that
     // failed included: the usage is the sum of what every item cost.

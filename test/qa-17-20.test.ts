@@ -5,7 +5,9 @@ import { runMinute } from "../src/cron";
 import { fileBlock } from "../src/builtin";
 import { decodeText } from "../src/services/assets";
 import { firstSentence } from "../src/util";
-import { builtinModel, call, db, idem, invite, LLM, loginCode, makeEnv, saveText, signIn, signInMine, TZ, type Outbound } from "./helpers";
+import { CONTRACT } from "../src/generated/contract";
+import { displayTitle, unreadableSummary } from "../src/services/items";
+import { builtinModel, call, claim, coreTriage, db, idem, invite, LLM, loginCode, makeEnv, saveText, signIn, signInMine, submit, TZ, withHelper, type Outbound } from "./helpers";
 
 const enc = new TextEncoder();
 const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
@@ -26,7 +28,8 @@ async function saveFile(env: any, token: string, bytes: Uint8Array, type: string
   return saved.json.item_id;
 }
 
-const item = async (env: any, token: string, id: string) => (await call(env, "GET", `/v1/items/${id}`, { token })).json;
+/** The item as its page reads it, in English unless `lang` says otherwise (the reply follows the request's language). */
+const item = async (env: any, token: string, id: string, lang = "en") => (await call(env, "GET", `/v1/items/${id}`, { token, headers: { "accept-language": lang } })).json;
 const analyses = (calls: any[]) => calls.filter((c) => c.request.system.startsWith("You analyse"));
 
 describe("QA #20: uploaded files are read, and a failing analysis stops after three attempts", () => {
@@ -148,7 +151,9 @@ describe("QA #20: uploaded files are read, and a failing analysis stops after th
     // The third failure is handed in through the normal submit path, signed by the built-in assistant.
     const got = await item(env, ann.token, id);
     expect(got.stage).toBe("analysed");
-    expect(got.analysis).toMatchObject({ unavailable: true, summary: "Content could not be read" });
+    // It hands in no sentence of its own: the item says the contract's one sentence.
+    expect(got.analysis).toMatchObject({ unavailable: true, summary: "Couldn't read it. Still saved." });
+    expect(await db(env, "SELECT unavailable, summary FROM analyses WHERE item_id = ?", id)).toEqual([{ unavailable: 1, summary: "" }]);
     expect(got.analysis.assistant.name).toBe("Built-in assistant");
     expect((await call(env, "GET", "/v1/status", { token: ann.token })).json.waiting).toBe(0);
     expect(await db(env, "SELECT id FROM items WHERE claim_id IS NOT NULL")).toHaveLength(0);
@@ -163,14 +168,79 @@ describe("QA #20: uploaded files are read, and a failing analysis stops after th
     expect(await db(env, "SELECT analysis_attempts FROM items WHERE id = ?", next)).toEqual([{ analysis_attempts: 1 }]);
   });
 
-  it("QA #20: an answer that never fits the four fields also stops after three attempts, in the user's language", async () => {
+  it("QA #20: an answer that never fits the four fields also stops after three attempts, in the language the reader asks for", async () => {
     const calls: any[] = [];
     const env = makeEnv({ ...LLM, OUTBOUND: builtinModel(calls, { analysis: () => "I would rather write an essay." }) });
     const li = await signIn(env, "li@example.com", "zh");
     const id = await saveText(env, li.token, "一段模型总是答不好的文字。");
     for (let i = 0; i < 6; i++) await runMinute(env);
     expect(analyses(calls)).toHaveLength(3);
-    expect((await item(env, li.token, id)).analysis).toMatchObject({ unavailable: true, summary: "内容读不出来" });
+    expect((await item(env, li.token, id, "zh")).analysis).toMatchObject({ unavailable: true, summary: "没读出来，存下的还在。" });
+    expect((await item(env, li.token, id)).analysis.summary).toBe("Couldn't read it. Still saved.");
+  });
+
+  it("an item the built-in assistant gave up on before, whose row still holds one of its two old sentences, says the one sentence of today", async () => {
+    const calls: any[] = [];
+    const env = makeEnv({ ...LLM, OUTBOUND: builtinModel(calls, { analysis: () => "I would rather write an essay." }) });
+    for (const [email, lang, old, now] of [
+      ["li@example.com", "zh", "内容读不出来", "没读出来，存下的还在。"],
+      ["ann@example.com", "en", "Content could not be read", "Couldn't read it. Still saved."],
+      // The row holds the sentence of the language the account had then; the reader gets the language asked for now.
+      ["bo@example.com", "zh", "Content could not be read", "没读出来，存下的还在。"],
+    ] as const) {
+      const who = await signIn(env, email, lang);
+      const id = await saveText(env, who.token, "A text the model never answers well.", "A title of its own");
+      for (let i = 0; i < 4; i++) await runMinute(env);
+      await env.DB.prepare("UPDATE analyses SET summary = ? WHERE item_id = ?").bind(old, id).run();
+      expect(unreadableSummary(old, lang)).toBe(now);
+      const got = await item(env, who.token, id, lang);
+      expect(got.analysis, email).toMatchObject({ unavailable: true, summary: now });
+      const listed = (await call(env, "GET", "/v1/items?state=today", { token: who.token, headers: { "accept-language": lang } })).json.items.find((x: any) => x.id === id);
+      expect(listed.analysis.summary, email).toBe(now);
+      // Nothing rewrote the row.
+      expect(await db(env, "SELECT summary FROM analyses WHERE item_id = ?", id)).toEqual([{ summary: old }]);
+    }
+  });
+
+  it("what another assistant wrote about an item it could not read is shown as it wrote it", async () => {
+    const env = makeEnv({ OUTBOUND: async () => new Response("gone", { status: 404 }) });
+    const { ann, helper } = await withHelper(env);
+    const saved = await call(env, "POST", "/v1/items", { token: ann.token, body: { kind: "link", url: "https://example.org/gone" }, idem: idem() });
+    await coreTriage(env);
+    const c = await claim(env, helper.access, "analysis");
+    const id = saved.json.item_id;
+    const own = "The page asks for a sign-in; nothing behind it could be read.";
+    const ok = await submit(env, helper.access, c.claim_id, [{ kind: "analysis", item_id: id, unavailable: true, summary: own }]);
+    expect(ok.json.outcomes[0].accepted).toBe(true);
+    expect((await item(env, ann.token, id)).analysis).toMatchObject({ unavailable: true, summary: own });
+    // Words that only contain an old sentence are the assistant's own too.
+    expect(unreadableSummary("内容读不出来，页面要登录", "zh")).toBe("内容读不出来，页面要登录");
+    expect(unreadableSummary("", "zh")).toBe("没读出来，存下的还在。");
+    expect(unreadableSummary(null, "en")).toBe("Couldn't read it. Still saved.");
+  });
+
+  it("no title is ever the sentence for an item that could not be read: one without a title is named by its kind", async () => {
+    const said = [CONTRACT.sharedRules.content_unavailable.zh, CONTRACT.sharedRules.content_unavailable.en];
+    for (const lang of ["zh", "en"] as const) {
+      for (const kind of ["link", "text", "image", "file"]) {
+        for (const content_unavailable of [0, 1]) {
+          const title = displayTitle({ title: "", content_unavailable, kind }, lang);
+          expect(said, `${lang} ${kind} ${content_unavailable}`).not.toContain(title);
+          expect(title).toBe(displayTitle({ title: "", content_unavailable: 0, kind }, lang));
+          expect(title).not.toBe("");
+        }
+      }
+    }
+    // Through the API: a link nothing was read of, whose title was lost.
+    const env = makeEnv({ OUTBOUND: async () => new Response("gone", { status: 404 }) });
+    const li = await signIn(env, "li@example.com", "zh");
+    const saved = await call(env, "POST", "/v1/items", { token: li.token, body: { kind: "link", url: "https://example.org/gone" }, idem: idem() });
+    await env.DB.prepare("UPDATE items SET title = '', content_unavailable = 1 WHERE id = ?").bind(saved.json.item_id).run();
+    expect((await item(env, li.token, saved.json.item_id, "zh")).title).toBe("网页");
+    expect((await item(env, li.token, saved.json.item_id)).title).toBe("Web page");
+    const all = (await call(env, "GET", "/v1/items?state=today", { token: li.token })).json.items;
+    expect(all).toHaveLength(1);
+    for (const x of all) expect(said).not.toContain(x.title);
   });
 
   it("QA #20: a file with nothing to read is reported as unavailable at once, without asking the model", async () => {

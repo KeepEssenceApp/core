@@ -128,7 +128,7 @@ describe("K11 built-in worker", () => {
     const saved = await call(env, "POST", "/v1/items", { token: ann.token, body: { kind: "link", url: "https://example.org/gone" }, idem: idem() });
     await runMinute(env);
     expect(kinds(calls)).toEqual(["triage"]);
-    expect((await item(env, ann.token, saved.json.item_id)).analysis).toMatchObject({ unavailable: true, summary: "Content could not be fetched" });
+    expect((await item(env, ann.token, saved.json.item_id)).analysis).toMatchObject({ unavailable: true, summary: "Couldn't read it. Still saved." });
   });
 
   it("K11 worker: at most 200 analyses per user per day", async () => {

@@ -137,7 +137,7 @@ x-shared-rules:
     worth_deep_dive: { zh: "值得深挖", en: "Worth a deep dive" }
     good_to_know: { zh: "知道就行", en: "Good to know" }
     skippable: { zh: "可以略过", en: "Skippable" }
-  content_unavailable: { zh: "没取到内容", en: "Content could not be fetched" }
+  content_unavailable: { zh: "没读出来，存下的还在。", en: "Couldn't read it. Still saved." }
   video:
     description: >
       What an item says about its video, which is read apart from the item's text (`video_state`). The core

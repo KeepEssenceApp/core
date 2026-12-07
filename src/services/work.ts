@@ -11,7 +11,7 @@ import { getUser, listAssistants } from "./accounts";
 import { signedDownloadUrl } from "./assets";
 import { coveredItems, coversOf, digestDay, digestDue, type DigestRow } from "./digests";
 import { mismatchReason, wrongTotal } from "./digestcheck";
-import { countStatement, displayTitle, fileOfItem, liveItem, maxExpiryDays, namesOf, OPENING_CHARS, sharedText, signature, WAITING_STATES } from "./items";
+import { countStatement, displayTitle, fileOfItem, liveItem, maxExpiryDays, namesOf, OPENING_CHARS, sharedText, signature, unreadableSummary, WAITING_STATES } from "./items";
 import { notifyEventStatement } from "./notify";
 
 export const WORK_KINDS: WorkKind[] = ["triage", "analysis", "digest", "deep_read"];
@@ -718,7 +718,7 @@ export async function getRules(env: Env, actor: AssistantActor, kind: WorkKind) 
 function analysisOf(row: any, names: Map<string, string>, lang: Lang) {
   if (!row) return null;
   const base = { assistant: signature(names, row.assistant_id), created_at: iso(row.created_at) };
-  if (row.unavailable) return { unavailable: true, summary: row.summary || sharedText("content_unavailable", lang), ...base };
+  if (row.unavailable) return { unavailable: true, summary: unreadableSummary(row.summary, lang), ...base };
   const fact = row.key_fact ?? "";
   return {
     unavailable: false,
@@ -822,7 +822,7 @@ export async function getDigestContext(env: Env, actor: AssistantActor, dayParam
       title: displayTitle(c, user.lang),
       site: c.site,
       url: c.url,
-      summary: c.unavailable ? c.summary || sharedText("content_unavailable", user.lang) : c.summary,
+      summary: c.unavailable ? unreadableSummary(c.summary, user.lang) : c.summary,
       ...(c.unavailable ? {} : { key_fact: c.key_fact ?? "", points: parseJson<string[]>(c.points, []), verdict: c.verdict }),
       unavailable: c.unavailable === 1,
       signal: c.signal,
