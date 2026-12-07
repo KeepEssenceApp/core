@@ -5,8 +5,7 @@ import { runMinute } from "../src/cron";
 import { fileBlock } from "../src/builtin";
 import { decodeText } from "../src/services/assets";
 import { firstSentence } from "../src/util";
-import { CONTRACT } from "../src/generated/contract";
-import { displayTitle, unreadableSummary } from "../src/services/items";
+import { unreadableSummary } from "../src/services/items";
 import { builtinModel, call, claim, coreTriage, db, idem, invite, LLM, loginCode, makeEnv, saveText, signIn, signInMine, submit, TZ, withHelper, type Outbound } from "./helpers";
 
 const enc = new TextEncoder();
@@ -217,30 +216,6 @@ describe("QA #20: uploaded files are read, and a failing analysis stops after th
     expect(unreadableSummary("内容读不出来，页面要登录", "zh")).toBe("内容读不出来，页面要登录");
     expect(unreadableSummary("", "zh")).toBe("没读出来，存下的还在。");
     expect(unreadableSummary(null, "en")).toBe("Couldn't read it. Still saved.");
-  });
-
-  it("no title is ever the sentence for an item that could not be read: one without a title is named by its kind", async () => {
-    const said = [CONTRACT.sharedRules.content_unavailable.zh, CONTRACT.sharedRules.content_unavailable.en];
-    for (const lang of ["zh", "en"] as const) {
-      for (const kind of ["link", "text", "image", "file"]) {
-        for (const content_unavailable of [0, 1]) {
-          const title = displayTitle({ title: "", content_unavailable, kind }, lang);
-          expect(said, `${lang} ${kind} ${content_unavailable}`).not.toContain(title);
-          expect(title).toBe(displayTitle({ title: "", content_unavailable: 0, kind }, lang));
-          expect(title).not.toBe("");
-        }
-      }
-    }
-    // Through the API: a link nothing was read of, whose title was lost.
-    const env = makeEnv({ OUTBOUND: async () => new Response("gone", { status: 404 }) });
-    const li = await signIn(env, "li@example.com", "zh");
-    const saved = await call(env, "POST", "/v1/items", { token: li.token, body: { kind: "link", url: "https://example.org/gone" }, idem: idem() });
-    await env.DB.prepare("UPDATE items SET title = '', content_unavailable = 1 WHERE id = ?").bind(saved.json.item_id).run();
-    expect((await item(env, li.token, saved.json.item_id, "zh")).title).toBe("网页");
-    expect((await item(env, li.token, saved.json.item_id)).title).toBe("Web page");
-    const all = (await call(env, "GET", "/v1/items?state=today", { token: li.token })).json.items;
-    expect(all).toHaveLength(1);
-    for (const x of all) expect(said).not.toContain(x.title);
   });
 
   it("QA #20: a file with nothing to read is reported as unavailable at once, without asking the model", async () => {

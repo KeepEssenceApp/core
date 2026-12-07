@@ -4,7 +4,7 @@ import { now, SECOND } from "../clock";
 import { LIMITS, type Env } from "../env";
 import type { UserRow } from "../types";
 import { parseJson } from "../util";
-import { sharedText } from "./items";
+import { sharedText, titleShows, untitledName } from "./items";
 import { onlySiteName } from "./pagerules";
 import { PUSH_MESSAGE_MAX_BYTES, sendPush } from "./push";
 
@@ -40,16 +40,10 @@ const fits = (note: Notification) => new TextEncoder().encode(JSON.stringify(not
 
 /**
  * An item's title as a notification shows it: no blank at either end, a line break or a run of blanks is one space.
- * Empty: it has none. A title with nothing in it that shows (only blanks, control characters, and format characters
- * such as a zero-width space or a byte-order mark) has none either: the same question `wordsOf` asks of a page's title.
- * The test only asks whether there is a title, it never changes one: such a character among words or at an end stays.
- * Not looked for: the few other characters that show nothing but are not in those categories (U+3164, U+2800,
- * a variation selector on its own). A title of only those is still sent as it is.
+ * Empty: it has none (`titleShows`, the question the pages ask too). The test only asks whether there is a title,
+ * it never changes one: a character that shows nothing, among words or at an end, stays.
  */
-const shown = (title: string | null) => {
-  const words = (title ?? "").trim().replace(/\s+/g, " ");
-  return /[^\s\p{Cc}\p{Cf}]/u.test(words) ? words : "";
-};
+const shown = (title: string | null) => (titleShows(title) ? (title ?? "").trim().replace(/\s+/g, " ") : "");
 
 /**
  * `make(title)` with as much of the title as one push message takes: whole when it fits, otherwise
@@ -93,21 +87,6 @@ interface One {
   step: NotifyStep;
 }
 
-type Lines = Pick<Notification, "body" | "title">;
-
-/**
- * The one layout user experience may still move (2026-12-07): several items that could not be read.
- * It is decided here and nowhere else: what the heading line and the body say. Counts, `item_id`
- * and `kind` are not decided here.
- */
-const UNSETTLED = {
-  /** Nothing readable is left and several could not be read: no heading line, one sentence with their number. */
-  unreadableMany: (lang: UserRow["lang"], n: number): Lines => ({ body: sharedText("notifications.many_unreadable", lang).replace("{n}", String(n)) }),
-};
-
-/** The kinds an item without a title is named by; any other value is "an item". */
-const NAMED_KINDS = ["link", "text", "image", "file"];
-
 /**
  * The notification about one item: the heading line says how it came out (`title_analysis`,
  * `title_deep_read`, or `title_unreadable` for an analysis that could not read the content), the
@@ -117,7 +96,7 @@ const NAMED_KINDS = ["link", "text", "image", "file"];
 function aboutOne(lang: UserRow["lang"], one: One, outcome: NotifyStep | "unreadable" = one.step): Notification {
   const rest = { count: 1, item_id: one.id, kind: one.step };
   const title = sharedText(`notifications.title_${outcome}`, lang);
-  if (!one.title) return { body: sharedText(`notifications.one_untitled_${NAMED_KINDS.includes(one.kind) ? one.kind : "other"}`, lang), ...rest, title };
+  if (!one.title) return { body: untitledName(one.kind, lang), ...rest, title };
   return withTitleThatFits(one.title, (body) => ({ body, ...rest, title }));
 }
 
@@ -167,7 +146,8 @@ export async function composeNotification(env: Env, user: UserRow, events: { ite
   }
   if (unreadable.length === 0) return null;
   if (unreadable.length === 1) return aboutOne(user.lang, unreadable[0], "unreadable");
-  return { ...UNSETTLED.unreadableMany(user.lang, unreadable.length), count: unreadable.length, item_id: null, kind: "analysis" };
+  // Several that could not be read: no heading line, the sentence with their number is the body.
+  return { body: sharedText("notifications.many_unreadable", user.lang).replace("{n}", String(unreadable.length)), count: unreadable.length, item_id: null, kind: "analysis" };
 }
 
 /** Sends every batch whose wait is over. Returns how many notifications went out. */
