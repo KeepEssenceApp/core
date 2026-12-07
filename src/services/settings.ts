@@ -41,7 +41,8 @@ export const SETTINGS = {
   analysis_budget_ms: { env: "ANALYSIS_BUDGET_MS", fallback: 40_000, min: 8_000, max: 120_000 },
   // Analyses per account per local day. 0 stops the built-in analysis.
   analysis_per_user_per_day: { env: "ANALYSIS_PER_USER_PER_DAY", fallback: 200, min: 0, max: 10_000 },
-  // Daily digests per account per local day. 0 stops the built-in digest.
+  // 0 stops the built-in digest; any other number lets it write, and a day never has more than one digest (its row
+  // in `digests`), so nothing is counted against this (core#122).
   digest_per_user_per_day: { env: "DIGEST_PER_USER_PER_DAY", fallback: 1, min: 0, max: 10 },
   // The lanes of the jobs table (services/job-runner.ts): jobs of a lane run at a time by one process, and jobs of
   // one account held at a time in the lane. `ingest`: pages read directly, the default triage.
