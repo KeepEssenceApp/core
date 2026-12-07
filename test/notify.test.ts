@@ -292,8 +292,11 @@ describe("K18 notify title", () => {
     expect(SAID).toMatchObject({
       title_analysis: { zh: "解读好了", en: "Analysis ready" },
       title_deep_read: { zh: "精读好了", en: "Deep read ready" },
-      one_analysis_untitled: { zh: "你存的内容，解读好了。", en: "The analysis of your saved item is ready." },
-      one_deep_read_untitled: { zh: "你存的内容，精读好了。", en: "The deep read of your saved item is ready." },
+      one_untitled_link: { zh: "你存的网页", en: "A page you saved" },
+      one_untitled_text: { zh: "你存的文字", en: "Text you saved" },
+      one_untitled_image: { zh: "你存的图片", en: "An image you saved" },
+      one_untitled_file: { zh: "你存的文件", en: "A file you saved" },
+      one_untitled_other: { zh: "你存的内容", en: "An item you saved" },
       many_analysis: { zh: "{n} 条解读好了。", en: "{n} analyses are ready." },
       many_deep_read: { zh: "{n} 条精读好了。", en: "{n} deep reads are ready." },
       many_mixed: { zh: "{n} 条解读和精读好了。", en: "{n} analyses and deep reads are ready." },
@@ -301,6 +304,9 @@ describe("K18 notify title", () => {
     // The sentences that carried the title in themselves are gone.
     expect(Object.keys(SAID)).not.toContain("one_analysis");
     expect(Object.keys(SAID)).not.toContain("one_deep_read");
+    // Nor are the two whole sentences for an item without a title.
+    expect(Object.keys(SAID)).not.toContain("one_analysis_untitled");
+    expect(Object.keys(SAID)).not.toContain("one_deep_read_untitled");
   });
 
   it("K18 notify: one item with a title of its own — the heading line says what is ready, the body is the title as it is", async () => {
@@ -323,30 +329,69 @@ describe("K18 notify title", () => {
     await env.DB.prepare("UPDATE items SET title = ? WHERE id = ?").bind("  Tea\r\n at\t\t80 °C　 today \n", id).run();
     expect(await composeNotification(env, user, events)).toEqual({ title: "Analysis ready", body: "Tea at 80 °C today", count: 1, item_id: id, kind: "analysis" });
     await env.DB.prepare("UPDATE items SET title = ? WHERE id = ?").bind(" \n\t　", id).run();
-    expect(await composeNotification(env, user, events)).toEqual({ body: sentence("one_analysis_untitled", "en"), count: 1, item_id: id, kind: "analysis" });
+    expect(await composeNotification(env, user, events)).toEqual({ title: "Analysis ready", body: "Text you saved", count: 1, item_id: id, kind: "analysis" });
   });
 
-  it("K18 notify: one item without a title — no `title` key, one sentence; no category name, no 'could not be fetched' in its place", async () => {
+  it("K18 notify: one item without a title — the same heading line, the body names it by its kind; no 'could not be fetched' in its place", async () => {
     const { env, ann, sub, pushes } = await setup();
     const plain = await saveText(env, ann.token, "A thought.");
     await runMinute(env);
     await env.DB.prepare("UPDATE items SET title = '' WHERE id = ?").bind(plain).run();
     await later(env, 3 * MINUTE);
     const first = await sub.read(pushes[0].body);
-    expect(first).toEqual({ body: "The analysis of your saved item is ready.", count: 1, item_id: plain, kind: "analysis" });
-    expect("title" in first).toBe(false);
-    expect(first.body).not.toMatch(/Text|Web page|\{title\}|“”/);
+    expect(first).toEqual({ title: "Analysis ready", body: "Text you saved", count: 1, item_id: plain, kind: "analysis" });
+    expect(Object.keys(first).sort()).toEqual([...CONTRACT.sharedRules.push_payload.fields].sort());
+    expect(first.body).not.toMatch(/\{title\}|“”|[.。]/);
     // The same for one whose content could not be fetched.
     const lost = await saveText(env, ann.token, "Another thought.");
     await runMinute(env);
     await env.DB.prepare("UPDATE items SET title = '', content_unavailable = 1 WHERE id = ?").bind(lost).run();
     await later(env, 3 * MINUTE);
     const second = await sub.read(pushes[1].body);
-    expect(second).toEqual({ body: sentence("one_analysis_untitled", "en"), count: 1, item_id: lost, kind: "analysis" });
+    expect(second).toEqual({ title: "Analysis ready", body: sentence("one_untitled_text", "en"), count: 1, item_id: lost, kind: "analysis" });
     expect(second.body).not.toContain(CONTRACT.sharedRules.content_unavailable.en);
   });
 
-  it("K18 notify: a deep read of one item — with a title, the deep-read heading over the title; without, the untitled deep-read sentence; in the user's language", async () => {
+  it("K18 notify: one item without a title, each of the four kinds, analysis and deep read, zh and en — the heading is word for word the one an item with a title gets, the body is the kind's line", async () => {
+    const { env, ann } = await setup();
+    const { composeNotification } = await import("../src/services/notify");
+    const user = (await env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(ann.userId).first()) as any;
+    const analysed = await saveText(env, ann.token, "A thought.", "Has a title");
+    const deep = await saveText(env, ann.token, "Read me closely.", "Has a title");
+    await runMinute(env);
+    await call(env, "PUT", `/v1/deep-read-queue/${deep}`, { token: ann.token });
+    await env.DB.prepare("UPDATE deep_read_queue SET status = 'ready' WHERE item_id = ?").bind(deep).run();
+    const body = {
+      link: { zh: "你存的网页", en: "A page you saved" },
+      text: { zh: "你存的文字", en: "Text you saved" },
+      image: { zh: "你存的图片", en: "An image you saved" },
+      file: { zh: "你存的文件", en: "A file you saved" },
+      // No such kind can be saved (`ItemKind` has the four above): the line for "any other value".
+      audio: { zh: "你存的内容", en: "An item you saved" },
+    };
+    const heading = { analysis: { zh: "解读好了", en: "Analysis ready" }, deep_read: { zh: "精读好了", en: "Deep read ready" } };
+    for (const [id, step] of [[analysed, "analysis"], [deep, "deep_read"]] as const) {
+      const events = [{ item_id: id, step }];
+      for (const lang of ["zh", "en"] as const) {
+        await env.DB.prepare("UPDATE items SET title = 'Has a title', kind = 'text' WHERE id = ?").bind(id).run();
+        const titled = (await composeNotification(env, { ...user, lang }, events))!;
+        expect(titled).toEqual({ title: heading[step][lang], body: "Has a title", count: 1, item_id: id, kind: step });
+        for (const kind of Object.keys(body) as (keyof typeof body)[]) {
+          await env.DB.prepare("UPDATE items SET title = '', kind = ? WHERE id = ?").bind(kind, id).run();
+          const got = (await composeNotification(env, { ...user, lang }, events))!;
+          expect(got).toEqual({ title: heading[step][lang], body: body[kind][lang], count: 1, item_id: id, kind: step });
+          expect(got.title).toBe(titled.title);
+          expect(Object.keys(got).sort()).toEqual([...CONTRACT.sharedRules.push_payload.fields].sort());
+        }
+      }
+    }
+    // Each line is the contract's, and none ends in a full stop.
+    for (const kind of ["link", "text", "image", "file"] as const) expect(SAID[`one_untitled_${kind}`]).toEqual(body[kind]);
+    expect(SAID.one_untitled_other).toEqual(body.audio);
+    for (const line of Object.values(body)) expect(line.zh + line.en).not.toMatch(/[.。]/);
+  });
+
+  it("K18 notify: a deep read of one item — with a title, the deep-read heading over the title; without, the same heading over the kind's line; in the user's language", async () => {
     const { env, ann } = await setup();
     const { composeNotification } = await import("../src/services/notify");
     const id = await saveText(env, ann.token, "Read me closely.", "A long read");
@@ -358,8 +403,8 @@ describe("K18 notify title", () => {
     expect(await composeNotification(env, { ...user, lang: "en" }, events)).toEqual({ title: "Deep read ready", body: "A long read", count: 1, item_id: id, kind: "deep_read" });
     expect(await composeNotification(env, { ...user, lang: "zh" }, events)).toEqual({ title: "精读好了", body: "A long read", count: 1, item_id: id, kind: "deep_read" });
     await env.DB.prepare("UPDATE items SET title = '' WHERE id = ?").bind(id).run();
-    expect(await composeNotification(env, { ...user, lang: "en" }, events)).toEqual({ body: "The deep read of your saved item is ready.", count: 1, item_id: id, kind: "deep_read" });
-    expect(await composeNotification(env, { ...user, lang: "zh" }, events)).toEqual({ body: "你存的内容，精读好了。", count: 1, item_id: id, kind: "deep_read" });
+    expect(await composeNotification(env, { ...user, lang: "en" }, events)).toEqual({ title: "Deep read ready", body: "Text you saved", count: 1, item_id: id, kind: "deep_read" });
+    expect(await composeNotification(env, { ...user, lang: "zh" }, events)).toEqual({ title: "精读好了", body: "你存的文字", count: 1, item_id: id, kind: "deep_read" });
   });
 
   it("K18 notify: several items, of one kind or mixed, with or without titles — never a `title`", async () => {

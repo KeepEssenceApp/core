@@ -61,19 +61,19 @@ interface One {
   id: string;
   /** As `shown` gives it; empty when the item has no title of its own. */
   title: string;
+  /** `items.kind`. */
+  kind: string;
   step: NotifyStep;
 }
 
 type Lines = Pick<Notification, "body" | "title">;
 
 /**
- * The two layouts user experience has not settled (2026-12-07). Each is decided here and nowhere
- * else: what the heading line and the body say; `title` in a body is where the item's title goes.
- * Counts, `item_id`, `kind` and the cutting of a long title are not decided here.
+ * The layout user experience has not settled for content that could not be read (2026-12-07). It is
+ * decided here and nowhere else: what the heading line and the body say; `title` in a body is where
+ * the item's title goes. Counts, `item_id`, `kind` and the cutting of a long title are not decided here.
  */
 const UNSETTLED = {
-  /** One item, ready, without a title of its own: no heading line, one sentence. */
-  untitled: (lang: UserRow["lang"], one: One): Lines => ({ body: sharedText(`notifications.one_${one.step}_untitled`, lang) }),
   /** Nothing readable is left and one item could not be read: no heading line; the sentence names the item when it has a title. */
   unreadableOne: (lang: UserRow["lang"], _one: One, title: string): Lines => ({
     body: title ? sharedText("notifications.one_unreadable", lang).replace("{title}", () => title) : sharedText("notifications.one_unreadable_untitled", lang),
@@ -82,14 +82,18 @@ const UNSETTLED = {
   unreadableMany: (lang: UserRow["lang"], n: number): Lines => ({ body: sharedText("notifications.many_unreadable", lang).replace("{n}", String(n)) }),
 };
 
+/** The kinds an item without a title is named by; any other value is "an item". */
+const NAMED_KINDS = ["link", "text", "image", "file"];
+
 /**
- * The notification about one item that is ready. With a title of its own: the heading line says
- * what is ready, the body is the title and nothing else. Without one: see `UNSETTLED.untitled`.
+ * The notification about one item that is ready: the heading line says what is ready, the body says
+ * which item. With a title of its own, the body is the title and nothing else. Without one, the body
+ * names the item by its kind ("A page you saved").
  */
 function aboutOne(lang: UserRow["lang"], one: One): Notification {
   const rest = { count: 1, item_id: one.id, kind: one.step };
-  if (!one.title) return { ...UNSETTLED.untitled(lang, one), ...rest };
   const title = sharedText(`notifications.title_${one.step}`, lang);
+  if (!one.title) return { body: sharedText(`notifications.one_untitled_${NAMED_KINDS.includes(one.kind) ? one.kind : "other"}`, lang), ...rest, title };
   return withTitleThatFits(one.title, (body) => ({ body, ...rest, title }));
 }
 
@@ -110,15 +114,14 @@ export async function composeNotification(env: Env, user: UserRow, events: { ite
   const ids = [...steps.keys()].slice(0, 80);
   if (ids.length === 0) return null;
   const rows = await env.DB.prepare(
-    `SELECT i.id, i.title, i.signal, i.viewed_at, i.analysed_at,
+    `SELECT i.id, i.title, i.kind, i.signal, i.viewed_at, i.analysed_at,
             q.status AS q_status, a.unavailable AS a_unavailable
      FROM items i LEFT JOIN deep_read_queue q ON q.item_id = i.id AND q.user_id = i.user_id
      LEFT JOIN analyses a ON a.item_id = i.id AND a.user_id = i.user_id
      WHERE i.user_id = ? AND i.archived_at IS NULL AND i.id IN (${ids.map(() => "?").join(",")})`,
   )
     .bind(user.id, ...ids)
-    .all<{ id: string; title: string; signal: string | null; viewed_at: number | null; analysed_at: number | null; q_status: string | null; a_unavailable: number | null }>();
-  // The title is the item's own: an item without one is not called "Web page" or "Text" here.
+    .all<{ id: string; title: string; kind: string; signal: string | null; viewed_at: number | null; analysed_at: number | null; q_status: string | null; a_unavailable: number | null }>();
   const left: One[] = [];
   const unreadable: One[] = [];
   for (const row of rows.results) {
@@ -127,8 +130,8 @@ export async function composeNotification(env: Env, user: UserRow, events: { ite
     // until the user opened it, marked it, or put it in the queue.
     const deepRead = has.has("deep_read") && row.q_status === "ready";
     const analysis = has.has("analysis") && row.analysed_at !== null && row.signal === null && row.viewed_at === null && row.q_status === null;
-    if (deepRead) left.push({ id: row.id, title: shown(row.title), step: "deep_read" });
-    else if (analysis) (row.a_unavailable ? unreadable : left).push({ id: row.id, title: shown(row.title), step: "analysis" });
+    if (deepRead) left.push({ id: row.id, title: shown(row.title), kind: row.kind, step: "deep_read" });
+    else if (analysis) (row.a_unavailable ? unreadable : left).push({ id: row.id, title: shown(row.title), kind: row.kind, step: "analysis" });
   }
   if (left.length === 1) return aboutOne(user.lang, left[0]);
   if (left.length > 1) {

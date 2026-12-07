@@ -153,8 +153,11 @@ x-shared-rules:
   notifications:
     title_analysis: { zh: "解读好了", en: "Analysis ready" }
     title_deep_read: { zh: "精读好了", en: "Deep read ready" }
-    one_analysis_untitled: { zh: "你存的内容，解读好了。", en: "The analysis of your saved item is ready." }
-    one_deep_read_untitled: { zh: "你存的内容，精读好了。", en: "The deep read of your saved item is ready." }
+    one_untitled_link: { zh: "你存的网页", en: "A page you saved" }
+    one_untitled_text: { zh: "你存的文字", en: "Text you saved" }
+    one_untitled_image: { zh: "你存的图片", en: "An image you saved" }
+    one_untitled_file: { zh: "你存的文件", en: "A file you saved" }
+    one_untitled_other: { zh: "你存的内容", en: "An item you saved" }
     many_analysis: { zh: "{n} 条解读好了。", en: "{n} analyses are ready." }
     many_deep_read: { zh: "{n} 条精读好了。", en: "{n} deep reads are ready." }
     many_mixed: { zh: "{n} 条解读和精读好了。", en: "{n} analyses and deep reads are ready." }
@@ -164,15 +167,19 @@ x-shared-rules:
   push_payload:
     description: >
       The JSON a device receives in a notification. `title` is the heading line of the
-      notification, written by the core; when the key is absent the device shows the name of
-      the app there. `body` is the text under it. `count` is how many items it covers.
-      `item_id` is set when it covers exactly one item (open that item); otherwise open the
-      today view. `kind` is `analysis`, `deep_read` or `mixed`.
-      One item that is ready and has a title of its own (`items.title` is not empty once the
-      blanks at its ends are taken off): `title` is `title_analysis` or `title_deep_read`, and
-      `body` is the item's title and nothing else: no quotation marks, nothing before it, no
-      full stop; a line break or a run of blanks in it is one space. One item without a title:
-      no `title`, `body` is `one_analysis_untitled` or `one_deep_read_untitled`. Several items:
+      notification, written by the core: it is there only when the notification is about one
+      item that is ready, and is the line that says what is ready; with several items it is
+      absent. When the key is absent the device shows the name of the app there. `body` is the
+      text under it. `count` is how many items it covers. `item_id` is set when it covers
+      exactly one item (open that item); otherwise open the today view. `kind` is `analysis`,
+      `deep_read` or `mixed`.
+      One item that is ready: `title` is `title_analysis` or `title_deep_read`, and `body`
+      says which item. When the item has a title of its own (`items.title` is not empty once
+      the blanks at its ends are taken off), `body` is that title and nothing else: no
+      quotation marks, nothing before it, no full stop; a line break or a run of blanks in it
+      is one space. When it has none, `body` names the item by its kind (`items.kind`):
+      `one_untitled_link`, `one_untitled_text`, `one_untitled_image` or `one_untitled_file`,
+      and `one_untitled_other` for any other value; no full stop, nothing added. Several items:
       no `title`, `body` is `many_analysis`, `many_deep_read` or `many_mixed` with their number.
       An item's title too long for one push message is cut, by whole characters, and ends in
       `…`; nothing else is ever cut.
