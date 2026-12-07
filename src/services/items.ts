@@ -84,6 +84,13 @@ export const ITEM_FROM = `
   LEFT JOIN analyses a ON a.item_id = i.id AND a.user_id = i.user_id
   LEFT JOIN deep_read_queue q ON q.item_id = i.id AND q.user_id = i.user_id`;
 
+/**
+ * 1 when an item could not be read, else 0: nothing of it was fetched, or its analysis says it
+ * could not be read. For a statement that has `items i` and `analyses a` (joined or left joined).
+ * It is what a list row tells a person by a mark, since the row's title cannot say it.
+ */
+export const UNREADABLE_SQL = "(i.content_unavailable = 1 OR COALESCE(a.unavailable, 0) = 1)";
+
 export type Names = Map<string, string>;
 
 export function namesOf(assistants: AssistantRow[]): Names {
