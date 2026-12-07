@@ -237,10 +237,18 @@ export function usableTitle(title: string | null | undefined, ctx: { url?: strin
   if ([...t].length < 2 || TITLE_URL.test(t)) return false;
   if (WALL_HINTS.some((h) => t.includes(h))) return false;
   if ([...t].length <= TITLE_MAX_JUNK && TITLE_JUNK.test(t)) return false;
+  return !onlySiteName(t, ctx);
+}
+
+/**
+ * Is this title only the site's name? Blanks run together and case set aside, it is the `site` the
+ * page gave, the host of the address, or that host without its "www.".
+ */
+export function onlySiteName(title: string, ctx: { url?: string | null; site?: string | null } = {}): boolean {
   const host = hostOf(ctx.url ?? "");
   const names = new Set([same(ctx.site ?? ""), host, host.replace(/^www\./, "")]);
   names.delete("");
-  return !names.has(same(t));
+  return names.has(same(title));
 }
 
 /**

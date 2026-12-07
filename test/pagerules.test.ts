@@ -1,6 +1,6 @@
 // QA #100: the rules the direct read judges a page by. Fabricated text only.
 import { describe, expect, it } from "vitest";
-import { assessPage, CAPTION_CHARS, endedOnFrontPage, LOGIN_HINTS, loginAddress, onDomain, THIN_CHARS, titleWins, usableTitle, userAgentsFor, UA_DESKTOP, UA_IPHONE, WALL_HINTS, wallHint, withoutSiteTag, XIAOHONGSHU } from "../src/services/pagerules";
+import { assessPage, CAPTION_CHARS, endedOnFrontPage, LOGIN_HINTS, loginAddress, onDomain, THIN_CHARS, onlySiteName, titleWins, usableTitle, userAgentsFor, UA_DESKTOP, UA_IPHONE, WALL_HINTS, wallHint, withoutSiteTag, XIAOHONGSHU } from "../src/services/pagerules";
 
 const lines = (...l: string[]) => l.join("\n");
 const ARTICLE = "Steep green tea for two minutes in water of about eighty degrees, and taste it before the second cup, because the leaves give more each time they are steeped.";
@@ -165,6 +165,14 @@ describe("QA #100: titles", () => {
     }
     // Without a page address or site there is no name to compare with.
     expect(usableTitle("example.org")).toBe(true);
+  });
+
+  it("only the site's name: the site the page gave, the host, or the host without www — blanks and case aside; nothing else of `usableTitle`", () => {
+    for (const name of ["The Example Blog", "  the   example\nBLOG ", "www.example.org", "example.org", "WWW.Example.ORG"]) expect(`${name} ${onlySiteName(name, ctx)}`).toBe(`${name} true`);
+    for (const other of ["", "Sign in", "404", "https://example.org/post/1", "example.com", "The Example Blog: a post", "How to brew tea"]) expect(`${other} ${onlySiteName(other, ctx)}`).toBe(`${other} false`);
+    expect(onlySiteName("example.org")).toBe(false);
+    expect(onlySiteName("example.org", { url: null, site: null })).toBe(false);
+    expect(onlySiteName("", { url: "not an address", site: "" })).toBe(false);
   });
 
   it("a title much shorter than the one the item has, and contained in it, does not replace it", () => {
