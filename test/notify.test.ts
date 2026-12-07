@@ -301,7 +301,7 @@ describe("K18 notify title", () => {
       many_analysis: { zh: "{n} 条解读好了。", en: "{n} analyses are ready." },
       many_deep_read: { zh: "{n} 条精读好了。", en: "{n} deep reads are ready." },
       many_mixed: { zh: "{n} 条解读和精读好了。", en: "{n} analyses and deep reads are ready." },
-      many_unreadable: { zh: "{n} 条没读出来，存下的还在", en: "Couldn't read {n} items. Still saved." },
+      many_unreadable: { zh: "{n} 条没读出来，存下的还在。", en: "Couldn't read {n} items. Still saved." },
     });
     // The sentences that carried the title in themselves are gone.
     expect(Object.keys(SAID)).not.toContain("one_analysis");
@@ -676,7 +676,7 @@ describe("K18 notify unreadable", () => {
     const { composeNotification } = await import("../src/services/notify");
     const user = (await env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(ann.userId).first()) as any;
     const ids = (await db(env, "SELECT id FROM items")).map((r: any) => ({ item_id: r.id as string, step: "analysis" as const }));
-    expect(await composeNotification(env, { ...user, lang: "zh" }, ids)).toEqual({ body: "3 条没读出来，存下的还在", count: 3, item_id: null, kind: "analysis" });
+    expect(await composeNotification(env, { ...user, lang: "zh" }, ids)).toEqual({ body: "3 条没读出来，存下的还在。", count: 3, item_id: null, kind: "analysis" });
   });
 
   it("K18 notify: an unreadable one the user already opened is left out like any other; with nothing left, nothing is sent", async () => {

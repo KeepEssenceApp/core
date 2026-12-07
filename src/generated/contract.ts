@@ -200,7 +200,7 @@ export const CONTRACT: Contract = {
         "en": "{n} analyses and deep reads are ready."
       },
       "many_unreadable": {
-        "zh": "{n} 条没读出来，存下的还在",
+        "zh": "{n} 条没读出来，存下的还在。",
         "en": "Couldn't read {n} items. Still saved."
       }
     },

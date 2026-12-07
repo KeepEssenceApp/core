@@ -163,7 +163,7 @@ x-shared-rules:
     many_analysis: { zh: "{n} 条解读好了。", en: "{n} analyses are ready." }
     many_deep_read: { zh: "{n} 条精读好了。", en: "{n} deep reads are ready." }
     many_mixed: { zh: "{n} 条解读和精读好了。", en: "{n} analyses and deep reads are ready." }
-    many_unreadable: { zh: "{n} 条没读出来，存下的还在", en: "Couldn't read {n} items. Still saved." }
+    many_unreadable: { zh: "{n} 条没读出来，存下的还在。", en: "Couldn't read {n} items. Still saved." }
   push_payload:
     description: >
       The JSON a device receives in a notification. `title` is the heading line of the
