@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { advance, MINUTE, SECOND } from "../src/clock";
+import { describe, expect, it, vi } from "vitest";
+import { advance, MINUTE, now, SECOND } from "../src/clock";
 import { runMinute } from "../src/cron";
 import { builtinActor } from "../src/services/accounts";
 import { claimWork, submitResults } from "../src/services/work";
@@ -282,5 +282,141 @@ describe("K18 notify payload", () => {
   it("K18 notify: the payload has exactly the fields the contract names", async () => {
     const { CONTRACT } = await import("../src/generated/contract");
     expect(CONTRACT.sharedRules.push_payload.fields).toEqual(["body", "count", "item_id", "kind"]);
+  });
+});
+
+/** One more finished analysis, and the wait for its notification over. */
+async function another(env: any, token: string, text: string) {
+  await saveText(env, token, text);
+  await runMinute(env);
+  await later(env, 3 * MINUTE);
+}
+
+const refusedAt = (env: any) => db(env, "SELECT device_id, refused_at FROM push_targets");
+const jwt = (p: Push) => p.headers.authorization.match(/^vapid t=([\w-]+\.[\w-]+\.[\w-]+), k=/)![1];
+const claimsOf = (p: Push) => JSON.parse(new TextDecoder().decode(fromB64url(jwt(p).split(".")[1])));
+
+describe("K18 notify: a notification the push service refused", () => {
+  it("refused twice: the row stays with the hour on it and the device's view says so; the next one sent takes it away", async () => {
+    let status = 403;
+    const { env, ann, pushes } = await setup(() => status);
+    expect((await call(env, "GET", "/v1/devices/me", { token: ann.token })).json.device).toMatchObject({ notifications: true, notifications_refused: false });
+    await another(env, ann.token, "A thought.");
+    expect(pushes).toHaveLength(2); // the send and its one retry
+    const rows = await refusedAt(env);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].device_id).toBe(ann.deviceId);
+    expect(rows[0].refused_at).toBeGreaterThan(now() - 5 * MINUTE);
+    expect(rows[0].refused_at).toBeLessThanOrEqual(now());
+    expect((await call(env, "GET", "/v1/devices/me", { token: ann.token })).json.device).toMatchObject({ notifications: true, notifications_refused: true });
+    const listed = (await call(env, "GET", "/v1/devices", { token: ann.token })).json.devices;
+    expect(listed.find((d: any) => d.id === ann.deviceId)).toMatchObject({ notifications: true, notifications_refused: true });
+
+    status = 201;
+    await another(env, ann.token, "Another thought.");
+    expect(pushes).toHaveLength(3);
+    expect(await refusedAt(env)).toEqual([{ device_id: ann.deviceId, refused_at: null }]);
+    expect((await call(env, "GET", "/v1/devices/me", { token: ann.token })).json.device).toMatchObject({ notifications: true, notifications_refused: false });
+  });
+
+  it("refused twice, then the device registers again: the mark is gone", async () => {
+    const { env, ann, sub } = await setup(() => 400);
+    await another(env, ann.token, "A thought.");
+    expect((await refusedAt(env))[0].refused_at).not.toBeNull();
+    expect((await call(env, "PUT", "/v1/devices/me/push", { token: ann.token, body: sub.target })).status).toBe(204);
+    expect(await refusedAt(env)).toEqual([{ device_id: ann.deviceId, refused_at: null }]);
+    expect((await call(env, "GET", "/v1/devices/me", { token: ann.token })).json.device).toMatchObject({ notifications: true, notifications_refused: false });
+  });
+
+  it("refused once and sent at the retry: no mark", async () => {
+    const { env, ann, pushes } = await setup((_, n) => (n === 1 ? 429 : 201));
+    await another(env, ann.token, "A thought.");
+    expect(pushes).toHaveLength(2);
+    expect(await refusedAt(env)).toEqual([{ device_id: ann.deviceId, refused_at: null }]);
+  });
+
+  it("never answered, twice: no mark (no answer is not a refusal)", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const { env, ann, pushes } = await setup(() => {
+        throw new Error("connection reset");
+      });
+      await another(env, ann.token, "A thought.");
+      expect(pushes).toHaveLength(2);
+      expect(await refusedAt(env)).toEqual([{ device_id: ann.deviceId, refused_at: null }]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("404 / 410 delete the row as before, also a row that has the mark", async () => {
+    let status = 403;
+    const { env, ann } = await setup(() => status);
+    await another(env, ann.token, "A thought.");
+    expect((await refusedAt(env))[0].refused_at).not.toBeNull();
+    status = 404;
+    await another(env, ann.token, "Another thought.");
+    expect(await refusedAt(env)).toEqual([]);
+    expect((await call(env, "GET", "/v1/devices/me", { token: ann.token })).json.device).toMatchObject({ notifications: false, notifications_refused: false });
+  });
+
+  it("the log line names the push service's host, and nothing else of the endpoint", async () => {
+    const said: string[] = [];
+    const log = vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => void said.push(args.map(String).join(" ")));
+    try {
+      const { env, ann } = await setup();
+      await another(env, ann.token, "A thought.");
+    } finally {
+      log.mockRestore();
+    }
+    expect(said).toContain("notify: analysis x1 to one device (push.example.net): sent");
+    expect(said.join("\n")).not.toContain("ann-browser");
+  });
+});
+
+describe("K18 notify: the VAPID JWT is kept per push service", () => {
+  it("one origin: the same JWT for 50 minutes, the retry included; after that a new one", async () => {
+    const { env, ann, pushes } = await setup((_, n) => (n === 1 ? 500 : 201));
+    await another(env, ann.token, "First.");
+    expect(pushes).toHaveLength(2);
+    expect(jwt(pushes[1])).toBe(jwt(pushes[0])); // the retry does not sign again
+    const signedAt = now();
+    await another(env, ann.token, "Second.");
+    expect(pushes).toHaveLength(3);
+    expect(now() - signedAt).toBeLessThan(50 * MINUTE);
+    expect(jwt(pushes[2])).toBe(jwt(pushes[0]));
+    // `exp` is 12 hours after the signing, as before.
+    expect(claimsOf(pushes[0]).exp * 1000).toBeGreaterThan(now() + 11 * 60 * MINUTE);
+    expect(claimsOf(pushes[0]).exp * 1000).toBeLessThanOrEqual(now() + 12 * 60 * MINUTE);
+
+    advance(50 * MINUTE);
+    await another(env, ann.token, "Third.");
+    expect(pushes).toHaveLength(4);
+    expect(jwt(pushes[3])).not.toBe(jwt(pushes[0]));
+    expect(claimsOf(pushes[3]).exp).toBeGreaterThan(claimsOf(pushes[0]).exp);
+  });
+
+  it("two origins: one JWT each, each for its own push service", async () => {
+    const { env, ann, pushes, keys } = await setup();
+    const phone = await connectDevice(env, ann, "read");
+    const other = await subscriber("ann-phone");
+    other.target.endpoint = "https://web.push.example.org/send/ann-phone";
+    expect((await call(env, "PUT", "/v1/devices/me/push", { token: phone.token, body: other.target })).status).toBe(204);
+    await another(env, ann.token, "First.");
+    await another(env, ann.token, "Second.");
+    expect(pushes).toHaveLength(4);
+    const net = pushes.filter((p) => p.url.startsWith("https://push.example.net/"));
+    const org = pushes.filter((p) => p.url.startsWith("https://web.push.example.org/"));
+    expect(net).toHaveLength(2);
+    expect(org).toHaveLength(2);
+    expect(jwt(net[1])).toBe(jwt(net[0]));
+    expect(jwt(org[1])).toBe(jwt(org[0]));
+    expect(jwt(org[0])).not.toBe(jwt(net[0]));
+    expect(claimsOf(net[0]).aud).toBe("https://push.example.net");
+    expect(claimsOf(org[0]).aud).toBe("https://web.push.example.org");
+    for (const p of [net[0], org[0]]) {
+      const [head, claims, signature] = jwt(p).split(".");
+      expect(await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, keys.publicKey, fromB64url(signature), enc.encode(`${head}.${claims}`))).toBe(true);
+    }
   });
 });

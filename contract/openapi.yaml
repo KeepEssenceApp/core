@@ -1953,6 +1953,7 @@ components:
         created_at: { type: string, format: date-time }
         last_used_at: { type: [string, "null"], format: date-time }
         notifications: { type: boolean, description: Whether this device registered for notifications. }
+        notifications_refused: { type: boolean, description: "True when the push service refused the last notification for this device (not 404 / 410: those end the registration). False again once a notification is sent, or the device registers again." }
         this_device: { type: boolean }
 
     DeviceGrant:

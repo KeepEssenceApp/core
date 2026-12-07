@@ -144,21 +144,23 @@ export const denyDeviceCode: Handler = async (cx) => {
 export const listDevices: Handler = async (cx) => {
   const [devices, pushes] = await cx.env.DB.batch<any>([
     cx.env.DB.prepare("SELECT * FROM devices WHERE user_id = ? AND revoked_at IS NULL ORDER BY created_at").bind(cx.user!.id),
-    cx.env.DB.prepare("SELECT device_id FROM push_targets WHERE user_id = ?").bind(cx.user!.id),
+    cx.env.DB.prepare("SELECT device_id, refused_at FROM push_targets WHERE user_id = ?").bind(cx.user!.id),
   ]);
-  const withPush = new Set(pushes.results.map((p: any) => p.device_id));
+  const withPush = new Map<string, boolean>(pushes.results.map((p: any) => [p.device_id, p.refused_at !== null]));
   const assistants = (await listAssistants(cx.env, cx.user!.id)).filter((a) => !a.built_in);
   return ok({
     devices: [
-      ...(devices.results as DeviceRow[]).filter(deviceIsLive).map((d) => deviceView(d, cx.device!.id, withPush.has(d.id))),
+      ...(devices.results as DeviceRow[]).filter(deviceIsLive).map((d) => deviceView(d, cx.device!.id, withPush.has(d.id), withPush.get(d.id) === true)),
       ...assistants.map(assistantDeviceView),
     ],
   });
 };
 
 export const getThisDevice: Handler = async (cx) => {
-  const push = await cx.env.DB.prepare("SELECT 1 FROM push_targets WHERE device_id = ? AND user_id = ?").bind(cx.device!.id, cx.user!.id).first();
-  return ok({ device: deviceView(cx.device!, cx.device!.id, push !== null), user: userView(cx.user!) });
+  const push = await cx.env.DB.prepare("SELECT refused_at FROM push_targets WHERE device_id = ? AND user_id = ?")
+    .bind(cx.device!.id, cx.user!.id)
+    .first<{ refused_at: number | null }>();
+  return ok({ device: deviceView(cx.device!, cx.device!.id, push !== null, push !== null && push.refused_at !== null), user: userView(cx.user!) });
 };
 
 async function revokeClientDevice(cx: Parameters<Handler>[0], device: DeviceRow, guardLastManager = true): Promise<void> {
