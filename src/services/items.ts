@@ -94,9 +94,39 @@ export function signature(names: Names, id: string | null, submittedByUser = fal
   return { id: id ?? "", name: (id && names.get(id)) || "", ...(submittedByUser ? { submitted_by_user: true } : {}) };
 }
 
-export function displayTitle(row: { title: string; content_unavailable: number; kind: string }, lang: Lang): string {
-  if (row.title) return row.title;
-  if (row.content_unavailable) return sharedText("content_unavailable", lang);
+/**
+ * Whether a title has a character in it that shows something: one that is not a blank, not a
+ * control character and not a format character (a zero-width space, a byte-order mark). A title
+ * without one is no title. Asked in one place, here, by the pages and by the notification alike.
+ * Not looked for: the few other characters that show nothing but are not in those categories
+ * (U+3164, U+2800, a variation selector on its own).
+ */
+export const titleShows = (title: string | null | undefined): boolean => /[^\s\p{Cc}\p{Cf}]/u.test(title ?? "");
+
+/** The kinds an item without a title is named by; any other value is "an item". */
+const NAMED_KINDS = ["link", "text", "image", "file"];
+
+/** What a person reads in place of the title of an item that has none: "A page you saved". */
+export function untitledName(kind: string, lang: Lang): string {
+  return sharedText(`notifications.one_untitled_${NAMED_KINDS.includes(kind) ? kind : "other"}`, lang);
+}
+
+/**
+ * The title a person sees for an item: its own, as it is stored, or, when it has none
+ * (`titleShows`), the sentence that names it by its kind. The sentence for an item that could
+ * not be read is never a title.
+ */
+export function displayTitle(row: { title: string; kind: string }, lang: Lang): string {
+  return titleShows(row.title) ? row.title : untitledName(row.kind, lang);
+}
+
+/**
+ * The title an assistant (a model) is given for an item: its own, or, when it has none, the
+ * bare name of its kind. Not the sentence a person reads: "A page you saved" in a model's
+ * context reads as if it were the page's title.
+ */
+export function titleForAssistant(row: { title: string; kind: string }, lang: Lang): string {
+  if (titleShows(row.title)) return row.title;
   const label: Record<string, Record<Lang, string>> = {
     link: { zh: "网页", en: "Web page" },
     text: { zh: "文字", en: "Text" },
