@@ -42,6 +42,9 @@ const fits = (note: Notification) => new TextEncoder().encode(JSON.stringify(not
  * An item's title as a notification shows it: no blank at either end, a line break or a run of blanks is one space.
  * Empty: it has none. A title with nothing in it that shows (only blanks, control characters, and format characters
  * such as a zero-width space or a byte-order mark) has none either: the same question `wordsOf` asks of a page's title.
+ * The test only asks whether there is a title, it never changes one: such a character among words or at an end stays.
+ * Not looked for: the few other characters that show nothing but are not in those categories (U+3164, U+2800,
+ * a variation selector on its own). A title of only those is still sent as it is.
  */
 const shown = (title: string | null) => {
   const words = (title ?? "").trim().replace(/\s+/g, " ");

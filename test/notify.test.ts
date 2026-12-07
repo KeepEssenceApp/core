@@ -339,7 +339,7 @@ describe("K18 notify title", () => {
     expect(await composeNotification(env, user, events)).toEqual({ title: "Analysis ready", body: "Text you saved", count: 1, item_id: id, kind: "analysis" });
     // Characters that show nothing are no title either: a zero-width space, a byte-order mark, a word joiner,
     // a zero-width joiner, a soft hyphen, a control character, alone or among blanks.
-    for (const nothing of ["\u200b", "\ufeff", "\u2060", "\u200d", "\u00ad", "\u0001", " \u200b\n\ufeff \u2060\t\u200e "]) {
+    for (const nothing of ["\u200b", "\u200b\u200b", "\ufeff", "\u2060", "\u200d", "\u00ad", "\u0001", " \u200b\n\ufeff \u2060\t\u200e "]) {
       await env.DB.prepare("UPDATE items SET title = ? WHERE id = ?").bind(nothing, id).run();
       expect(await composeNotification(env, user, events), JSON.stringify(nothing)).toEqual({ title: "Analysis ready", body: "Text you saved", count: 1, item_id: id, kind: "analysis" });
       expect(((await env.DB.prepare("SELECT title FROM items WHERE id = ?").bind(id).first()) as any).title).toBe(nothing);
@@ -347,6 +347,12 @@ describe("K18 notify title", () => {
     // One among words stays where it is: only a title with nothing to show is no title.
     await env.DB.prepare("UPDATE items SET title = ? WHERE id = ?").bind("Tea\u200btime 👩‍👧", id).run();
     expect(await composeNotification(env, user, events)).toEqual({ title: "Analysis ready", body: "Tea\u200btime 👩‍👧", count: 1, item_id: id, kind: "analysis" });
+    // The rule only asks whether there is a title; it never changes one. An emoji put together with U+200D, and
+    // the marks that say which way a Hebrew or Arabic title runs, at its ends or inside, come out as they are.
+    for (const asIs of ["\u{1F468}\u200d\u{1F469}\u200d\u{1F467}", "\u200fשלום עולם\u200e", "\u200bTea\u200b", "\u202bمرحبا\u202c KeepEssence"]) {
+      await env.DB.prepare("UPDATE items SET title = ? WHERE id = ?").bind(asIs, id).run();
+      expect(await composeNotification(env, user, events), JSON.stringify(asIs)).toEqual({ title: "Analysis ready", body: asIs, count: 1, item_id: id, kind: "analysis" });
+    }
   });
 
   it("K18 notify: one item without a title — the same heading line, the body names it by its kind; no 'could not be fetched' in its place", async () => {
