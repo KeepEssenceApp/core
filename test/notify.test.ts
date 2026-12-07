@@ -398,6 +398,76 @@ describe("K18 notify title", () => {
     for (const line of Object.values(body)) expect(line.zh + line.en).not.toMatch(/[.。]/);
   });
 
+  it("K18 notify: an image titled by its file's name, a link titled by its site's name — no title of its own, the body is the kind's line; ready or not read, zh and en; a real title, a text's and a file's are shown", async () => {
+    const { env, ann } = await setup();
+    const { composeNotification } = await import("../src/services/notify");
+    const user = (await env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(ann.userId).first()) as any;
+    const id = await saveText(env, ann.token, "A thought.", "Has a title");
+    await runMinute(env);
+    const events = [{ item_id: id, step: "analysis" as const }];
+    const url = "https://www.Example.com/tea/80";
+    // [kind, title, url, site, the kind's line it gets — or null: the title is its own and is shown]
+    const cases: [string, string, string | null, string | null, "image" | "link" | null][] = [
+      ["image", "IMG_1234.PNG", null, null, "image"],
+      ["image", "photo.jpeg", null, null, "image"],
+      ["image", "截屏 2026-12-07 15.30.11.png", null, null, "image"],
+      ["image", "  scan.TiFF \n", null, null, "image"],
+      ...["png", "jpg", "jpeg", "heic", "heif", "gif", "webp", "bmp", "tif", "tiff", "avif"].map((ext): [string, string, null, null, "image"] => ["image", `a.${ext}`, null, null, "image"]),
+      ["image", "Tea at 80 °C", null, null, null],
+      ["image", "Release 2.0", null, null, null],
+      // A file's name without an extension is not told from a title; nor is one of another kind of file.
+      ["image", "IMG_1234", null, null, null],
+      ["image", "notes.pdf", null, null, null],
+      ["image", "png", null, null, null],
+      ["link", "example.com", url, null, "link"],
+      ["link", "www.example.com", url, null, "link"],
+      ["link", "  WWW.Example.COM ", url, null, "link"],
+      ["link", "the  tea\n JOURNAL", url, "The Tea Journal", "link"],
+      ["link", "Tea at 80 °C", url, "The Tea Journal", null],
+      ["link", "The Tea Journal: why 80 °C", url, "The Tea Journal", null],
+      // Only that one rule of the page titles: a sign-in page's title is shown as it is.
+      ["link", "Sign in", url, "The Tea Journal", null],
+      // The two rules are each for their own kind.
+      ["link", "photo.jpeg", url, null, null],
+      ["file", "report.pdf", null, null, null],
+      ["file", "photo.jpeg", null, null, null],
+      ["text", "photo.jpeg", null, null, null],
+      ["text", "example.com", url, "example.com", null],
+    ];
+    const heading = { ready: { zh: "解读好了", en: "Analysis ready" }, unreadable: { zh: "没读出来，存下的还在", en: "Couldn't read it. Still saved." } };
+    for (const outcome of ["ready", "unreadable"] as const) {
+      await env.DB.prepare("UPDATE analyses SET unavailable = ? WHERE item_id = ?").bind(outcome === "unreadable" ? 1 : 0, id).run();
+      for (const lang of ["zh", "en"] as const) {
+        for (const [kind, title, itemUrl, site, line] of cases) {
+          await env.DB.prepare("UPDATE items SET kind = ?, title = ?, url = ?, site = ? WHERE id = ?").bind(kind, title, itemUrl, site, id).run();
+          const got = (await composeNotification(env, { ...user, lang }, events))!;
+          const body = line ? SAID[`one_untitled_${line}`][lang] : title.trim().replace(/\s+/g, " ");
+          expect(got, `${outcome} ${lang} ${kind} ${title}`).toEqual({ title: heading[outcome][lang], body, count: 1, item_id: id, kind: "analysis" });
+          expect(got.body).not.toBe("");
+          // What the notification says is all that changes: the title in the database is as it was.
+          expect((await db(env, "SELECT title FROM items WHERE id = ?", id))[0].title).toBe(title);
+        }
+      }
+    }
+  });
+
+  it("K18 notify: a deep read of an image titled by its file's name, and of a link titled by its host — the deep-read heading over the kind's line", async () => {
+    const { env, ann } = await setup();
+    const { composeNotification } = await import("../src/services/notify");
+    const id = await saveText(env, ann.token, "Read me closely.", "A long read");
+    await runMinute(env);
+    await call(env, "PUT", `/v1/deep-read-queue/${id}`, { token: ann.token });
+    await env.DB.prepare("UPDATE deep_read_queue SET status = 'ready' WHERE item_id = ?").bind(id).run();
+    const user = (await env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(ann.userId).first()) as any;
+    const events = [{ item_id: id, step: "deep_read" as const }];
+    await env.DB.prepare("UPDATE items SET kind = 'image', title = 'IMG_1234.PNG' WHERE id = ?").bind(id).run();
+    expect(await composeNotification(env, { ...user, lang: "en" }, events)).toEqual({ title: "Deep read ready", body: "An image you saved", count: 1, item_id: id, kind: "deep_read" });
+    expect(await composeNotification(env, { ...user, lang: "zh" }, events)).toEqual({ title: "精读好了", body: "你存的图片", count: 1, item_id: id, kind: "deep_read" });
+    await env.DB.prepare("UPDATE items SET kind = 'link', title = 'Example.com', url = 'https://www.example.com/a' WHERE id = ?").bind(id).run();
+    expect(await composeNotification(env, { ...user, lang: "en" }, events)).toEqual({ title: "Deep read ready", body: "A page you saved", count: 1, item_id: id, kind: "deep_read" });
+    expect(await composeNotification(env, { ...user, lang: "zh" }, events)).toEqual({ title: "精读好了", body: "你存的网页", count: 1, item_id: id, kind: "deep_read" });
+  });
+
   it("K18 notify: a deep read of one item — with a title, the deep-read heading over the title; without, the same heading over the kind's line; in the user's language", async () => {
     const { env, ann } = await setup();
     const { composeNotification } = await import("../src/services/notify");
@@ -697,6 +767,16 @@ describe("K18 notify payload", () => {
     await says("one analysis, a title of blanks only", [analysis(a)], 1, true);
     await retitle(a, "𠀀".repeat(1200));
     await says("one analysis, a title that is cut", [analysis(a)], 1, true);
+    // An image titled by its file's name, a link titled by its site's name: no title of its own.
+    await retitle(a, "IMG_1234.PNG", "image");
+    await says("one analysis, an image titled by its file's name", [analysis(a)], 1, true);
+    await retitle(d1, "IMG_1234.PNG", "image");
+    await says("one deep read, an image titled by its file's name", [deepRead(d1)], 1, true);
+    await env.DB.prepare("UPDATE items SET url = 'https://www.example.com/a', site = 'Example' WHERE id IN (?, ?, ?)").bind(a, d1, u1).run();
+    await retitle(a, "example.com", "link");
+    await says("one analysis, a link titled by its host", [analysis(a)], 1, true);
+    await retitle(d1, "EXAMPLE", "link");
+    await says("one deep read, a link titled by its site", [deepRead(d1)], 1, true);
     await retitle(a, "First");
     await retitle(d1, "Long read one");
 
@@ -711,10 +791,14 @@ describe("K18 notify payload", () => {
       await retitle(u1, "", kind);
       await says(`one unreadable, untitled ${kind}`, [analysis(u1)], 1, true);
     }
+    await retitle(u1, "photo.jpeg", "image");
+    await says("one unreadable, an image titled by its file's name", [analysis(u1)], 1, true);
+    await retitle(u1, "www.example.com", "link");
+    await says("one unreadable, a link titled by its host", [analysis(u1)], 1, true);
     await retitle(u1, "𠀀".repeat(1200));
     await says("one unreadable, a title that is cut", [analysis(u1)], 1, true);
     await says("several unreadable", [analysis(u1), analysis(u2)], 2, false);
-    expect(layouts).toBe(25);
+    expect(layouts).toBe(31);
   });
 
   it("K18 notify: the payload has exactly the fields the contract names", async () => {

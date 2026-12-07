@@ -176,8 +176,16 @@ x-shared-rules:
       set when it covers exactly one item (open that item); otherwise open the today view.
       `kind` is `analysis`, `deep_read` or `mixed`.
       One item that is ready: `title` is `title_analysis` or `title_deep_read`, and `body`
-      says which item. When the item has a title of its own (`items.title` is not empty once
-      the blanks at its ends are taken off), `body` is that title and nothing else: no
+      says which item. The item has a title of its own when `items.title` is not empty once
+      the blanks at its ends are taken off, and is neither of these two: for an image
+      (`items.kind` is `image`), a file's name, that is a title that ends in a full stop and
+      one of `png`, `jpg`, `jpeg`, `heic`, `heif`, `gif`, `webp`, `bmp`, `tif`, `tiff`, `avif`,
+      in capitals or not; for a link (`link`), only the site's name, that is a title that,
+      with its blanks run together and in lower case, is `items.site`, the host of
+      `items.url`, or that host without its `www.`. A text's or a file's title is its own
+      whatever it is. This decides only what the notification says; `items.title` is not
+      changed by it. When the item has a title of its own, `body` is that title, with the
+      blanks at its ends taken off, and nothing else: no
       quotation marks, nothing before it, no full stop; a line break or a run of blanks in it
       is one space. When it has none, `body` names the item by its kind (`items.kind`):
       `one_untitled_link`, `one_untitled_text`, `one_untitled_image` or `one_untitled_file`,

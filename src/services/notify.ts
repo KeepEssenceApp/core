@@ -5,6 +5,7 @@ import { LIMITS, type Env } from "../env";
 import type { UserRow } from "../types";
 import { parseJson } from "../util";
 import { sharedText } from "./items";
+import { onlySiteName } from "./pagerules";
 import { PUSH_MESSAGE_MAX_BYTES, sendPush } from "./push";
 
 export type NotifyStep = "analysis" | "deep_read";
@@ -57,9 +58,25 @@ function withTitleThatFits(title: string, make: (title: string) => Notification)
   return make(chars.slice(0, keep).join("") + "…");
 }
 
+/** What a file name of an image ends in. An image saved from the web app is titled by its file's name. */
+const IMAGE_FILE_NAME = /\.(?:png|jpe?g|hei[cf]|gif|webp|bmp|tiff?|avif)$/i;
+
+/**
+ * The title a notification puts in its body, or "" when the item has none of its own. None of its
+ * own: nothing is left once the blanks are off its ends; an image whose title is a file's name
+ * ("IMG_1234.PNG"); a link whose title is only the site's name (`onlySiteName`). Only what the
+ * notification says: `items.title` stays as it is.
+ */
+function ownTitle(item: { title: string | null; kind: string; url: string | null; site: string | null }): string {
+  const title = shown(item.title);
+  if (item.kind === "image" && IMAGE_FILE_NAME.test(title)) return "";
+  if (item.kind === "link" && onlySiteName(title, item)) return "";
+  return title;
+}
+
 interface One {
   id: string;
-  /** As `shown` gives it; empty when the item has no title of its own. */
+  /** As `ownTitle` gives it; empty when the item has no title of its own. */
   title: string;
   /** `items.kind`. */
   kind: string;
@@ -85,7 +102,7 @@ const NAMED_KINDS = ["link", "text", "image", "file"];
  * The notification about one item: the heading line says how it came out (`title_analysis`,
  * `title_deep_read`, or `title_unreadable` for an analysis that could not read the content), the
  * body says which item. With a title of its own, the body is the title and nothing else. Without
- * one, the body names the item by its kind ("A page you saved").
+ * one (`ownTitle`), the body names the item by its kind ("A page you saved").
  */
 function aboutOne(lang: UserRow["lang"], one: One, outcome: NotifyStep | "unreadable" = one.step): Notification {
   const rest = { count: 1, item_id: one.id, kind: one.step };
@@ -112,14 +129,14 @@ export async function composeNotification(env: Env, user: UserRow, events: { ite
   const ids = [...steps.keys()].slice(0, 80);
   if (ids.length === 0) return null;
   const rows = await env.DB.prepare(
-    `SELECT i.id, i.title, i.kind, i.signal, i.viewed_at, i.analysed_at,
+    `SELECT i.id, i.title, i.kind, i.url, i.site, i.signal, i.viewed_at, i.analysed_at,
             q.status AS q_status, a.unavailable AS a_unavailable
      FROM items i LEFT JOIN deep_read_queue q ON q.item_id = i.id AND q.user_id = i.user_id
      LEFT JOIN analyses a ON a.item_id = i.id AND a.user_id = i.user_id
      WHERE i.user_id = ? AND i.archived_at IS NULL AND i.id IN (${ids.map(() => "?").join(",")})`,
   )
     .bind(user.id, ...ids)
-    .all<{ id: string; title: string; kind: string; signal: string | null; viewed_at: number | null; analysed_at: number | null; q_status: string | null; a_unavailable: number | null }>();
+    .all<{ id: string; title: string; kind: string; url: string | null; site: string | null; signal: string | null; viewed_at: number | null; analysed_at: number | null; q_status: string | null; a_unavailable: number | null }>();
   const left: One[] = [];
   const unreadable: One[] = [];
   for (const row of rows.results) {
@@ -128,8 +145,8 @@ export async function composeNotification(env: Env, user: UserRow, events: { ite
     // until the user opened it, marked it, or put it in the queue.
     const deepRead = has.has("deep_read") && row.q_status === "ready";
     const analysis = has.has("analysis") && row.analysed_at !== null && row.signal === null && row.viewed_at === null && row.q_status === null;
-    if (deepRead) left.push({ id: row.id, title: shown(row.title), kind: row.kind, step: "deep_read" });
-    else if (analysis) (row.a_unavailable ? unreadable : left).push({ id: row.id, title: shown(row.title), kind: row.kind, step: "analysis" });
+    if (deepRead) left.push({ id: row.id, title: ownTitle(row), kind: row.kind, step: "deep_read" });
+    else if (analysis) (row.a_unavailable ? unreadable : left).push({ id: row.id, title: ownTitle(row), kind: row.kind, step: "analysis" });
   }
   if (left.length === 1) return aboutOne(user.lang, left[0]);
   if (left.length > 1) {
