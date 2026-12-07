@@ -916,10 +916,15 @@ export function openingLine(title: string, lang: Lang): string {
   return sharedText("opening_line", lang).replace("{first_line}", title);
 }
 
-/** Records that a deep dive on one item started with an assistant (or continues one started in the product). */
+/**
+ * Records that a deep dive on one item started with an assistant (or continues one started in the product).
+ * The opening line is said by the person to the assistant, so the title in it is the one an assistant is given
+ * (`titleForAssistant`): "A page you saved" in the person's mouth would call the assistant "you", and the assistant
+ * looks the item up by that title among the candidates (`q`), where an untitled item is the bare kind's name.
+ */
 export async function recordDeepDive(env: Env, user: UserRow, item: ItemRow, assistantId: string): Promise<string> {
   const t = now();
-  const line = openingLine(displayTitle(item, user.lang), user.lang);
+  const line = openingLine(titleForAssistant(item, user.lang), user.lang);
   await env.DB.batch([
     env.DB.prepare(
       `INSERT INTO deep_dive_requests (id, user_id, item_id, assistant_id, opening_line, created_at, last_activity_at) VALUES (?, ?, ?, ?, ?, ?, ?)

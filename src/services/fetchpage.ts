@@ -6,7 +6,7 @@
 // apps), and a verification wall makes the next one go (pagerules.ts, QA #100).
 import { LIMITS, num, outbound, type Env } from "../env";
 import { truncate } from "../util";
-import { ACCEPT_LANGUAGE, assessPage, endedOnFrontPage, loginAddress, REFUSAL_STATUSES, userAgentsFor, wallHint, type Verdict } from "./pagerules";
+import { ACCEPT_LANGUAGE, assessPage, endedOnFrontPage, loginAddress, REFUSAL_STATUSES, titleShows, userAgentsFor, wallHint, type Verdict } from "./pagerules";
 import { isPublicUrl } from "./publicurl";
 
 export { isPublicUrl };
@@ -71,7 +71,7 @@ async function extract(response: Response, maxChars: number, abort: AbortControl
   // won over a <title> with words in it and then came out empty (core#35).
   const wordsOf = (s: string) => {
     const w = decode(s).replace(/\s+/g, " ").trim();
-    return /[^\s\p{Cc}\p{Cf}]/u.test(w) ? w : "";
+    return titleShows(w) ? w : "";
   };
   let skip = 0;
   let total = 0;

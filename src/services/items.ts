@@ -8,7 +8,7 @@ import type { AssistantRow, ItemRow, UserRow } from "../types";
 import { firstSentence, iso, looksLikeUrl, parseJson, shorten, truncate } from "../util";
 import { assetText, isTextType, type AssetRow } from "./assets";
 import { cancelJob, fetchContent } from "./fetchers";
-import { titleWins, usableTitle, withoutSiteTag } from "./pagerules";
+import { titleShows, titleWins, usableTitle, withoutSiteTag } from "./pagerules";
 import { siteOf } from "./fetchpage";
 
 export const OPENING_CHARS = 500;
@@ -94,14 +94,8 @@ export function signature(names: Names, id: string | null, submittedByUser = fal
   return { id: id ?? "", name: (id && names.get(id)) || "", ...(submittedByUser ? { submitted_by_user: true } : {}) };
 }
 
-/**
- * Whether a title has a character in it that shows something: one that is not a blank, not a
- * control character and not a format character (a zero-width space, a byte-order mark). A title
- * without one is no title. Asked in one place, here, by the pages and by the notification alike.
- * Not looked for: the few other characters that show nothing but are not in those categories
- * (U+3164, U+2800, a variation selector on its own).
- */
-export const titleShows = (title: string | null | undefined): boolean => /[^\s\p{Cc}\p{Cf}]/u.test(title ?? "");
+/** Whether a title has a character in it that shows something; written once, in `pagerules.ts`. */
+export { titleShows };
 
 /** The kinds an item without a title is named by; any other value is "an item". */
 const NAMED_KINDS = ["link", "text", "image", "file"];

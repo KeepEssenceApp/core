@@ -40,8 +40,9 @@ const fits = (note: Notification) => new TextEncoder().encode(JSON.stringify(not
 
 /**
  * An item's title as a notification shows it: no blank at either end, a line break or a run of blanks is one space.
- * Empty: it has none (`titleShows`, the question the pages ask too). The test only asks whether there is a title,
- * it never changes one: a character that shows nothing, among words or at an end, stays.
+ * A byte-order mark (U+FEFF) is a blank here: off at either end, one space among words. Empty: the item has no
+ * title (`titleShows`, the question the pages ask too). Any other format character (a zero-width space, a joiner,
+ * a direction mark) stays where it is, among words or at an end.
  */
 const shown = (title: string | null) => (titleShows(title) ? (title ?? "").trim().replace(/\s+/g, " ") : "");
 

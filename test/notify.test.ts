@@ -355,6 +355,23 @@ describe("K18 notify title", () => {
     }
   });
 
+  it("K18 notify: a byte-order mark (U+FEFF) is a blank — off at the ends of a title, one space among its words; the stored title is not touched", async () => {
+    const { env, ann } = await setup();
+    const { composeNotification } = await import("../src/services/notify");
+    const id = await saveText(env, ann.token, "A thought.");
+    await runMinute(env);
+    const user = (await env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(ann.userId).first()) as any;
+    const events = [{ item_id: id, step: "analysis" as const }];
+    for (const [stored, said] of [
+      ["\ufeffTea\ufeff", "Tea"],
+      ["Keep\ufeffEssence", "Keep Essence"],
+    ]) {
+      await env.DB.prepare("UPDATE items SET title = ? WHERE id = ?").bind(stored, id).run();
+      expect(await composeNotification(env, user, events), JSON.stringify(stored)).toEqual({ title: "Analysis ready", body: said, count: 1, item_id: id, kind: "analysis" });
+      expect(((await env.DB.prepare("SELECT title FROM items WHERE id = ?").bind(id).first()) as any).title).toBe(stored);
+    }
+  });
+
   it("K18 notify: one item without a title — the same heading line, the body names it by its kind; no 'could not be fetched' in its place", async () => {
     const { env, ann, sub, pushes } = await setup();
     const plain = await saveText(env, ann.token, "A thought.");
