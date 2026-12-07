@@ -87,8 +87,10 @@ async function signVapidHeader(env: Env, origin: string, sub: string): Promise<s
 }
 
 /**
- * `refused`: the push service answered, and its answer was neither a success nor 404 / 410. `failed`: no answer
- * was had (the request itself failed).
+ * `refused`: the push service answered that it does not take this registration or our key, and will not until
+ * something is changed: a 4xx other than 404 / 410 (`gone`), 413 and 429. `failed`: this one did not go out and
+ * nothing says the registration is at fault: no answer was had, or the answer was a 5xx (the push service's own
+ * trouble), 429 (sent too fast, RFC 8030) or 413 (this message is too large).
  */
 export type PushOutcome = "sent" | "gone" | "refused" | "failed" | "off";
 
@@ -123,7 +125,8 @@ export async function sendPush(
     // otherwise invisible.
     const reason = (await response.text().catch(() => "")).slice(0, 300);
     console.warn(`push refused: ${response.status} by ${new URL(target.endpoint).host}: ${reason}`);
-    return "refused";
+    const status = response.status;
+    return status >= 400 && status < 500 && status !== 413 && status !== 429 ? "refused" : "failed";
   } catch (e) {
     console.warn("push failed before it was answered", e instanceof Error ? e.message : e);
     return "failed";

@@ -349,6 +349,50 @@ describe("K18 notify: a notification the push service refused", () => {
     }
   });
 
+  for (const status of [503, 429, 413]) {
+    it(`${status} twice: no mark (the push service's trouble, the rate or the size, not this registration)`, async () => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const { env, ann, pushes } = await setup(() => status);
+        await another(env, ann.token, "A thought.");
+        expect(pushes).toHaveLength(2); // retried once, as before
+        expect(await refusedAt(env)).toEqual([{ device_id: ann.deviceId, refused_at: null }]);
+        expect((await call(env, "GET", "/v1/devices/me", { token: ann.token })).json.device).toMatchObject({ notifications: true, notifications_refused: false });
+        expect(warn.mock.calls.map((c) => c.map(String).join(" ")).filter((l) => l.startsWith(`push refused: ${status} by push.example.net: `))).toHaveLength(2);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+  }
+
+  it("a row that has the mark, then 503 twice: the mark is still there, with its hour", async () => {
+    let status = 403;
+    const { env, ann, pushes } = await setup(() => status);
+    await another(env, ann.token, "A thought.");
+    const marked = await refusedAt(env);
+    expect(marked[0].refused_at).not.toBeNull();
+    status = 503;
+    await another(env, ann.token, "Another thought.");
+    expect(pushes).toHaveLength(4);
+    expect(await refusedAt(env)).toEqual(marked);
+    expect((await call(env, "GET", "/v1/devices/me", { token: ann.token })).json.device).toMatchObject({ notifications: true, notifications_refused: true });
+  });
+
+  it("it is the answer to the retry that counts: 503, then 403 at the retry: the mark", async () => {
+    const { env, ann, pushes } = await setup((_, n) => (n === 1 ? 503 : 403));
+    await another(env, ann.token, "A thought.");
+    expect(pushes).toHaveLength(2);
+    expect((await refusedAt(env))[0].refused_at).not.toBeNull();
+    expect((await call(env, "GET", "/v1/devices/me", { token: ann.token })).json.device).toMatchObject({ notifications: true, notifications_refused: true });
+  });
+
+  it("it is the answer to the retry that counts: 403, then 503 at the retry: no mark", async () => {
+    const { env, ann, pushes } = await setup((_, n) => (n === 1 ? 403 : 503));
+    await another(env, ann.token, "A thought.");
+    expect(pushes).toHaveLength(2);
+    expect(await refusedAt(env)).toEqual([{ device_id: ann.deviceId, refused_at: null }]);
+  });
+
   it("404 / 410 delete the row as before, also a row that has the mark", async () => {
     let status = 403;
     const { env, ann } = await setup(() => status);

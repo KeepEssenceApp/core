@@ -103,9 +103,11 @@ export async function sendDueNotifications(env: Env): Promise<number> {
       if (outcome === "gone") {
         await env.DB.prepare("DELETE FROM push_targets WHERE device_id = ? AND user_id = ?").bind(target.device_id, user.id).run();
       }
-      // Refused again at the retry: the row stays and the hour is written on it, so the device's view can say that
-      // its last notification did not go out. The next one that is sent takes the mark away, and so does the device
-      // registering again (a new row). Only for the subscription that was tried: `endpoint` is in the condition.
+      // Refused at the retry (what the first try was answered does not count): the row stays and the hour is written
+      // on it, so the device's view can say that the push service does not take its registration. `failed` at the
+      // retry (no answer, 5xx, 429, 413) writes nothing and takes nothing away: a mark that is there stays. The next
+      // one that is sent takes the mark away, and so does the device registering again (a new row). Only for the
+      // subscription that was tried: `endpoint` is in the condition.
       if (outcome === "refused") {
         await env.DB.prepare("UPDATE push_targets SET refused_at = ? WHERE device_id = ? AND user_id = ? AND endpoint = ?")
           .bind(now(), target.device_id, user.id, target.endpoint)

@@ -1953,7 +1953,7 @@ components:
         created_at: { type: string, format: date-time }
         last_used_at: { type: [string, "null"], format: date-time }
         notifications: { type: boolean, description: Whether this device registered for notifications. }
-        notifications_refused: { type: boolean, description: "True when the push service refused the last notification for this device (not 404 / 410: those end the registration). False again once a notification is sent, or the device registers again." }
+        notifications_refused: { type: boolean, description: "True when, at the last notification for this device, the push service would not take this registration or this server's key: its answer to the one retry was a 4xx other than 404 / 410 (those end the registration), 413 and 429. A 5xx, a 413, a 429 or no answer is not a refusal and leaves the value as it was. False again once a notification is sent, or the device registers again." }
         this_device: { type: boolean }
 
     DeviceGrant:
