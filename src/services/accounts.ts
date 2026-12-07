@@ -3,6 +3,7 @@ import { DAY, MINUTE, now } from "../clock";
 import { LIMITS, type Env } from "../env";
 import { err, type Lang } from "../errors";
 import type { AssistantActor, AssistantRow, DeviceRow, Step, Tier, UserRow } from "../types";
+import { lastSaveView } from "./last-save";
 import { iso, newId, parseJson, randomToken, sha256Hex } from "../util";
 
 const TIER_RANK: Record<Tier, number> = { save: 1, read: 2, manage: 3 };
@@ -153,6 +154,11 @@ export async function createDevice(
     created_at: now(),
     last_used_at: null,
     revoked_at: null,
+    last_save_at: null,
+    last_save_result: null,
+    last_save_kind: null,
+    last_save_item_id: null,
+    last_save_reason: null,
   };
   await env.DB.prepare(
     "INSERT INTO devices (id, user_id, name, client, tier, credential_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -173,6 +179,7 @@ export function deviceView(d: DeviceRow, thisDeviceId: string | null, notificati
     last_used_at: iso(d.last_used_at),
     notifications,
     this_device: d.id === thisDeviceId,
+    last_save: lastSaveView(d),
   };
 }
 

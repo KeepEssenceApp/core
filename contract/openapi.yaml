@@ -1954,6 +1954,49 @@ components:
         last_used_at: { type: [string, "null"], format: date-time }
         notifications: { type: boolean, description: Whether this device registered for notifications. }
         this_device: { type: boolean }
+        last_save:
+          oneOf: [{ $ref: "#/components/schemas/LastSave" }, { type: "null" }]
+          description: |
+            The last final answer the core gave this device on the way of a save; `null` when there was none
+            yet. Only the latest is kept. Absent for an assistant.
+
+    LastSave:
+      type: object
+      required: [at, result, kind]
+      description: |
+        What became of the last save a device sent: saved, a duplicate, or refused and why. One per device,
+        the newer one over the older; no history. It holds no address, no title, no text and none of the
+        sentences the core answered with.
+
+        Written at each of these answers, by the device whose credential the request carried:
+        - `POST /v1/items` 201 → `saved`, 200 → `duplicate`, both with `item_id`;
+        - `POST /v1/items` 400 → `refused`, with `reason` `no_room` (an image or a file the storage has no room
+          for), `bad_address` (the address is not one that can be read, or does not start with http:// or
+          https://), `file_gone` (no row for `asset_id`), `file_pending` (its bytes have not arrived), and
+          `invalid` for any other 400 of a request whose `kind` could be read;
+        - `POST /v1/assets` 413 → `refused` `too_large`; 200 with `status: over_quota` → `refused` `no_room`;
+        - `POST /v1/assets/{id}/complete` 413 → `refused` `too_large`; 415 → `refused` `wrong_type`.
+        At the two asset operations `kind` is `image` for a content type `image/*` and `file` for any other;
+        the core cannot tell there whether the file is for an item or for a note.
+
+        Not written: 401, 409, 429 and 5xx; a request that never got an answer; a repeat under an
+        Idempotency-Key that already has its answer (`at` stays the time of the first answer); a 400 whose
+        `kind` could not be read; `PUT` to the upload address (it carries no device credential); the 409 of
+        `complete` for a file over quota (`POST /v1/assets` wrote it before).
+
+        A client that meets a `result`, a `kind` or a `reason` it does not know treats it as "there was a
+        save, its outcome is unknown" and does not fail: values will be added to these three.
+
+        What each `reason` means for the person, by shortcut revision, is in `contract/last-save.md`.
+      properties:
+        at: { type: string, format: date-time, description: When the core answered. }
+        result: { type: string, enum: [saved, duplicate, refused] }
+        kind: { $ref: "#/components/schemas/ItemKind" }
+        item_id: { type: string, description: "Present for `saved` and `duplicate`. The item may have been deleted or have expired since." }
+        reason:
+          type: string
+          enum: [no_room, too_large, bad_address, file_gone, file_pending, wrong_type, invalid]
+          description: Present for `refused`.
 
     DeviceGrant:
       type: object

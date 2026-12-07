@@ -7,6 +7,7 @@ import { decodeCursor, encodeCursor, firstSentence, iso, newId, parseJson, sha25
 import { listAssistants } from "../services/accounts";
 import { assetText, deleteIfUnreferenced, hasRoom, isTextType, refStatement, storageOf, type AssetRow } from "../services/assets";
 import { keepHandledLines } from "../services/digests";
+import { because, noteLastSave, reasonOf, type RefusedReason } from "../services/last-save";
 import { cancelJob } from "../services/fetchers";
 import { idempotent, rateLimit, type Answer } from "../services/guard";
 import { withoutSiteTag } from "../services/pagerules";
@@ -65,7 +66,10 @@ const REFUSED = {
   // The row is there and its bytes are not yet: an upload that is still under way.
   pending: { zh: "还在上传，等几秒再存一次。", en: "It’s still uploading. Wait a few seconds, then save it again." },
 };
-const refused = (why: keyof typeof REFUSED) => err("bad_request", REFUSED[why].zh, REFUSED[why].en);
+/** The short reason each of them leaves in the device's `last_save` (core#102). The answer is the same as before. */
+const REFUSED_REASON: Record<keyof typeof REFUSED, RefusedReason> = { address: "bad_address", gone: "file_gone", pending: "file_pending" };
+const refused = (why: keyof typeof REFUSED) => because(REFUSED_REASON[why], err("bad_request", REFUSED[why].zh, REFUSED[why].en));
+const noRoom = (kind: "image" | "file") => because("no_room", err("bad_request", NO_ROOM[kind].zh, NO_ROOM[kind].en));
 
 function saveResult(cx: Cx, status: "saved" | "duplicate", itemId: string, key: string, imageStored?: boolean) {
   return {
@@ -83,7 +87,7 @@ async function save(cx: Cx, answer: Answer): Promise<Result> {
   const b = cx.body as { kind: ItemRow["kind"]; url?: string; title?: string; text?: string; asset_id?: string; entry?: string };
   const t = now();
   if (b.url !== undefined && !/^https?:\/\//i.test(b.url)) {
-    throw err("bad_request", "网址必须以 http:// 或 https:// 开头。", "The address must start with http:// or https://.");
+    throw because("bad_address", err("bad_request", "网址必须以 http:// 或 https:// 开头。", "The address must start with http:// or https://."));
   }
   let key: string | null = null;
   if (b.kind === "link") {
@@ -116,13 +120,13 @@ async function save(cx: Cx, answer: Answer): Promise<Result> {
     // has been written yet, and idempotent() gives the key back, so the same key saves once the bytes are stored.
     // The code is `bad_request` and no other: the clients already out end a save on it, and would send the save
     // again and again on another.
-    if (asset.status === "over_quota") throw err("bad_request", NO_ROOM[b.kind].zh, NO_ROOM[b.kind].en);
+    if (asset.status === "over_quota") throw noRoom(b.kind);
     // Stored, but left with archived items only, its bytes stopped counting, and this save would make them count
     // again (core#97). POST /v1/assets answers `stored` for such a file without taking anything, so the room is
     // asked about here, with what counts now; no room, and the save is refused like the one above. A file that
     // counts already adds nothing and is saved however full the storage is.
     const storage = await storageOf(env, user.id, [asset.id]);
-    if (!hasRoom(storage)) throw err("bad_request", NO_ROOM[b.kind].zh, NO_ROOM[b.kind].en);
+    if (!hasRoom(storage)) throw noRoom(b.kind);
     imageStored = true;
     // A text file is read here, once: its content is the item's body, so that triage and every
     // assistant get the text itself (QA #20). Images and PDFs stay files.
@@ -202,9 +206,26 @@ async function save(cx: Cx, answer: Answer): Promise<Result> {
   return saved;
 }
 
+/**
+ * The save, and what became of it on the device's row (`last_save`, core#102). Written when the save itself ran and
+ * ended in saved, duplicate or a 400: a repeat under a key that has its answer runs nothing and writes nothing (the
+ * time stays the first answer's), and neither does a 429, a 409 (the key is still at work) or a failure of the core.
+ */
 export const saveItem: Handler = async (cx) => {
   await rateLimit(cx.env, `save:${cx.device!.id}`, num(cx.env.SAVE_RATE_PER_MINUTE, 120), MINUTE);
-  return idempotent(cx.env, cx.user!.id, "saveItem", cx.idemKey, (answer) => save(cx, answer));
+  const kind = (cx.body as { kind: ItemRow["kind"] }).kind;
+  try {
+    return await idempotent(cx.env, cx.user!.id, "saveItem", cx.idemKey, async (answer) => {
+      const result = await save(cx, answer);
+      const body = result.body as { status: "saved" | "duplicate"; item_id: string };
+      await noteLastSave(cx, { result: body.status, kind, itemId: body.item_id });
+      return result;
+    });
+  } catch (e) {
+    const reason = reasonOf(e);
+    if (reason) await noteLastSave(cx, { result: "refused", kind, reason });
+    throw e;
+  }
 };
 
 async function names(cx: Cx) {

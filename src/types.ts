@@ -39,6 +39,12 @@ export interface DeviceRow {
   created_at: number;
   last_used_at: number | null;
   revoked_at: number | null;
+  // What became of the last save this device sent (core#102, services/last-save.ts). All null until there was one.
+  last_save_at: number | null;
+  last_save_result: "saved" | "duplicate" | "refused" | null;
+  last_save_kind: ItemRow["kind"] | null;
+  last_save_item_id: string | null;
+  last_save_reason: string | null;
 }
 
 export interface AssistantRow {
