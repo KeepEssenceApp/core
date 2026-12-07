@@ -38,8 +38,15 @@ export interface Notification {
 
 const fits = (note: Notification) => new TextEncoder().encode(JSON.stringify(note)).length <= PUSH_MESSAGE_MAX_BYTES;
 
-/** An item's title as a notification shows it: no blank at either end, a line break or a run of blanks is one space. Empty: it has none. */
-const shown = (title: string | null) => (title ?? "").trim().replace(/\s+/g, " ");
+/**
+ * An item's title as a notification shows it: no blank at either end, a line break or a run of blanks is one space.
+ * Empty: it has none. A title with nothing in it that shows (only blanks, control characters, and format characters
+ * such as a zero-width space or a byte-order mark) has none either: the same question `wordsOf` asks of a page's title.
+ */
+const shown = (title: string | null) => {
+  const words = (title ?? "").trim().replace(/\s+/g, " ");
+  return /[^\s\p{Cc}\p{Cf}]/u.test(words) ? words : "";
+};
 
 /**
  * `make(title)` with as much of the title as one push message takes: whole when it fits, otherwise

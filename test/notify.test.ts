@@ -326,7 +326,7 @@ describe("K18 notify title", () => {
     expect(Object.keys(got).sort()).toEqual([...CONTRACT.sharedRules.push_payload.fields].sort());
   });
 
-  it("K18 notify: blanks at the ends of a title are dropped, a line break or a run of blanks inside is one space; a title of blanks only is no title", async () => {
+  it("K18 notify: blanks at the ends of a title are dropped, a line break or a run of blanks inside is one space; a title of blanks only, or of characters that show nothing, is no title", async () => {
     const { env, ann } = await setup();
     const { composeNotification } = await import("../src/services/notify");
     const id = await saveText(env, ann.token, "A thought.");
@@ -337,6 +337,16 @@ describe("K18 notify title", () => {
     expect(await composeNotification(env, user, events)).toEqual({ title: "Analysis ready", body: "Tea at 80 °C today", count: 1, item_id: id, kind: "analysis" });
     await env.DB.prepare("UPDATE items SET title = ? WHERE id = ?").bind(" \n\t　", id).run();
     expect(await composeNotification(env, user, events)).toEqual({ title: "Analysis ready", body: "Text you saved", count: 1, item_id: id, kind: "analysis" });
+    // Characters that show nothing are no title either: a zero-width space, a byte-order mark, a word joiner,
+    // a zero-width joiner, a soft hyphen, a control character, alone or among blanks.
+    for (const nothing of ["\u200b", "\ufeff", "\u2060", "\u200d", "\u00ad", "\u0001", " \u200b\n\ufeff \u2060\t\u200e "]) {
+      await env.DB.prepare("UPDATE items SET title = ? WHERE id = ?").bind(nothing, id).run();
+      expect(await composeNotification(env, user, events), JSON.stringify(nothing)).toEqual({ title: "Analysis ready", body: "Text you saved", count: 1, item_id: id, kind: "analysis" });
+      expect(((await env.DB.prepare("SELECT title FROM items WHERE id = ?").bind(id).first()) as any).title).toBe(nothing);
+    }
+    // One among words stays where it is: only a title with nothing to show is no title.
+    await env.DB.prepare("UPDATE items SET title = ? WHERE id = ?").bind("Tea\u200btime 👩‍👧", id).run();
+    expect(await composeNotification(env, user, events)).toEqual({ title: "Analysis ready", body: "Tea\u200btime 👩‍👧", count: 1, item_id: id, kind: "analysis" });
   });
 
   it("K18 notify: one item without a title — the same heading line, the body names it by its kind; no 'could not be fetched' in its place", async () => {
@@ -765,6 +775,8 @@ describe("K18 notify payload", () => {
     }
     await retitle(a, " \n\t ");
     await says("one analysis, a title of blanks only", [analysis(a)], 1, true);
+    await retitle(a, "\u200b \ufeff");
+    await says("one analysis, a title of characters that show nothing", [analysis(a)], 1, true);
     await retitle(a, "𠀀".repeat(1200));
     await says("one analysis, a title that is cut", [analysis(a)], 1, true);
     // An image titled by its file's name, a link titled by its site's name: no title of its own.
@@ -798,7 +810,7 @@ describe("K18 notify payload", () => {
     await retitle(u1, "𠀀".repeat(1200));
     await says("one unreadable, a title that is cut", [analysis(u1)], 1, true);
     await says("several unreadable", [analysis(u1), analysis(u2)], 2, false);
-    expect(layouts).toBe(31);
+    expect(layouts).toBe(32);
   });
 
   it("K18 notify: the payload has exactly the fields the contract names", async () => {
