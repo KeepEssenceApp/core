@@ -163,6 +163,14 @@ export const CONTRACT: Contract = {
         "zh": "「{title}」的精读好了，可以去深挖队列看精读。",
         "en": "The deep read of “{title}” is ready. See it in the deep-dive queue."
       },
+      "one_analysis_untitled": {
+        "zh": "解读好了，可以看判定。",
+        "en": "The analysis is ready. You can see the verdict."
+      },
+      "one_deep_read_untitled": {
+        "zh": "精读好了，可以去深挖队列看精读。",
+        "en": "The deep read is ready. See it in the deep-dive queue."
+      },
       "many_analysis": {
         "zh": "{n} 条的解读好了，可以去看。",
         "en": "{n} analyses are ready."
@@ -177,12 +185,13 @@ export const CONTRACT: Contract = {
       }
     },
     "push_payload": {
-      "description": "The JSON a device receives in a notification. `body` is the sentence to show. `count` is how many items it covers. `item_id` is set when it covers exactly one item (open that item); otherwise open the today view. `kind` is `analysis`, `deep_read` or `mixed`.\n",
+      "description": "The JSON a device receives in a notification. `body` is the sentence to show. `count` is how many items it covers. `item_id` is set when it covers exactly one item (open that item); otherwise open the today view. `kind` is `analysis`, `deep_read` or `mixed`. `title` is there only when the notification covers exactly one item and that item has a title of its own: it is that title as it is, without quotation marks, for the heading of the notification. In every other case the key is absent (several items; one item without a title, whose `body` is then the `one_*_untitled` sentence), and the heading is the name of the app. A title too long for one push message is cut, in `title` and in `body` alike, and ends in `…`; the rest of the sentence is never cut.\n",
       "fields": [
         "body",
         "count",
         "item_id",
-        "kind"
+        "kind",
+        "title"
       ]
     },
     "opening_line": {

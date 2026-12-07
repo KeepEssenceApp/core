@@ -4,8 +4,8 @@ import { now, SECOND } from "../clock";
 import { LIMITS, type Env } from "../env";
 import type { UserRow } from "../types";
 import { parseJson } from "../util";
-import { displayTitle, sharedText } from "./items";
-import { sendPush } from "./push";
+import { sharedText } from "./items";
+import { PUSH_MESSAGE_MAX_BYTES, sendPush } from "./push";
 
 export type NotifyStep = "analysis" | "deep_read";
 
@@ -31,6 +31,33 @@ export interface Notification {
   count: number;
   item_id: string | null;
   kind: "analysis" | "deep_read" | "mixed";
+  /** The title of the one item, when there is exactly one and it has a title of its own. */
+  title?: string;
+}
+
+const fits = (note: Notification) => new TextEncoder().encode(JSON.stringify(note)).length <= PUSH_MESSAGE_MAX_BYTES;
+
+/**
+ * The notification about one item. With a title of its own, the title is in the sentence and in
+ * `title`; a title too long for one push message is cut in both and ends in "…", the sentence
+ * around it stays whole. Without one, the sentence does without, and there is no `title`.
+ */
+function aboutOne(lang: UserRow["lang"], one: { id: string; title: string; step: NotifyStep }): Notification {
+  const key = one.step === "analysis" ? "notifications.one_analysis" : "notifications.one_deep_read";
+  const rest = { count: 1, item_id: one.id, kind: one.step };
+  if (!one.title) return { body: sharedText(`${key}_untitled`, lang), ...rest };
+  const sentence = sharedText(key, lang);
+  const titled = (title: string): Notification => ({ body: sentence.replace("{title}", () => title), ...rest, title });
+  const whole = titled(one.title);
+  if (fits(whole)) return whole;
+  const chars = [...one.title]; // by character, so that none is cut in half
+  let keep = 0;
+  for (let low = 1, high = chars.length - 1; low <= high; ) {
+    const mid = (low + high) >> 1;
+    if (fits(titled(chars.slice(0, mid).join("") + "…"))) (keep = mid), (low = mid + 1);
+    else high = mid - 1;
+  }
+  return titled(chars.slice(0, keep).join("") + "…");
 }
 
 /** What is left of a batch once everything the user already dealt with is dropped. Null: send nothing. */
@@ -43,13 +70,14 @@ export async function composeNotification(env: Env, user: UserRow, events: { ite
   const ids = [...steps.keys()].slice(0, 80);
   if (ids.length === 0) return null;
   const rows = await env.DB.prepare(
-    `SELECT i.id, i.title, i.kind, i.content_unavailable, i.signal, i.viewed_at, i.analysed_at,
+    `SELECT i.id, i.title, i.signal, i.viewed_at, i.analysed_at,
             q.status AS q_status
      FROM items i LEFT JOIN deep_read_queue q ON q.item_id = i.id AND q.user_id = i.user_id
      WHERE i.user_id = ? AND i.archived_at IS NULL AND i.id IN (${ids.map(() => "?").join(",")})`,
   )
     .bind(user.id, ...ids)
-    .all<{ id: string; title: string; kind: string; content_unavailable: number; signal: string | null; viewed_at: number | null; analysed_at: number | null; q_status: string | null }>();
+    .all<{ id: string; title: string; signal: string | null; viewed_at: number | null; analysed_at: number | null; q_status: string | null }>();
+  // The title is the item's own: an item without one is not called "Web page" or "Text" here.
   const left: { title: string; id: string; step: NotifyStep }[] = [];
   for (const row of rows.results) {
     const has = steps.get(row.id)!;
@@ -57,15 +85,11 @@ export async function composeNotification(env: Env, user: UserRow, events: { ite
     // until the user opened it, marked it, or put it in the queue.
     const deepRead = has.has("deep_read") && row.q_status === "ready";
     const analysis = has.has("analysis") && row.analysed_at !== null && row.signal === null && row.viewed_at === null && row.q_status === null;
-    if (deepRead) left.push({ id: row.id, title: displayTitle(row, user.lang), step: "deep_read" });
-    else if (analysis) left.push({ id: row.id, title: displayTitle(row, user.lang), step: "analysis" });
+    if (deepRead) left.push({ id: row.id, title: row.title, step: "deep_read" });
+    else if (analysis) left.push({ id: row.id, title: row.title, step: "analysis" });
   }
   if (left.length === 0) return null;
-  if (left.length === 1) {
-    const one = left[0];
-    const key = one.step === "analysis" ? "notifications.one_analysis" : "notifications.one_deep_read";
-    return { body: sharedText(key, user.lang).replace("{title}", one.title), count: 1, item_id: one.id, kind: one.step };
-  }
+  if (left.length === 1) return aboutOne(user.lang, left[0]);
   const kinds = new Set(left.map((l) => l.step));
   const kind = kinds.size > 1 ? "mixed" : left[0].step;
   const key = kind === "mixed" ? "notifications.many_mixed" : kind === "analysis" ? "notifications.many_analysis" : "notifications.many_deep_read";
