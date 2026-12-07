@@ -93,18 +93,6 @@ interface One {
   step: NotifyStep;
 }
 
-type Lines = Pick<Notification, "body" | "title">;
-
-/**
- * The one layout user experience may still move (2026-12-07): several items that could not be read.
- * It is decided here and nowhere else: what the heading line and the body say. Counts, `item_id`
- * and `kind` are not decided here.
- */
-const UNSETTLED = {
-  /** Nothing readable is left and several could not be read: no heading line, one sentence with their number. */
-  unreadableMany: (lang: UserRow["lang"], n: number): Lines => ({ body: sharedText("notifications.many_unreadable", lang).replace("{n}", String(n)) }),
-};
-
 /** The kinds an item without a title is named by; any other value is "an item". */
 const NAMED_KINDS = ["link", "text", "image", "file"];
 
@@ -167,7 +155,8 @@ export async function composeNotification(env: Env, user: UserRow, events: { ite
   }
   if (unreadable.length === 0) return null;
   if (unreadable.length === 1) return aboutOne(user.lang, unreadable[0], "unreadable");
-  return { ...UNSETTLED.unreadableMany(user.lang, unreadable.length), count: unreadable.length, item_id: null, kind: "analysis" };
+  // Several that could not be read: no heading line, the sentence with their number is the body.
+  return { body: sharedText("notifications.many_unreadable", user.lang).replace("{n}", String(unreadable.length)), count: unreadable.length, item_id: null, kind: "analysis" };
 }
 
 /** Sends every batch whose wait is over. Returns how many notifications went out. */
