@@ -218,6 +218,16 @@ const same = (s: string): string => s.replace(/\s+/g, " ").trim().toLowerCase();
 const SITE_TAG = /\s+[-–—|]\s*rednote\s*$/i;
 
 /**
+ * Whether a title has a character in it that shows something: one that is not a blank, not a
+ * control character and not a format character (a zero-width space, a byte-order mark). A title
+ * without one is no title. Asked in one place, here, by the pages, by the notification and by the
+ * reading of a page's own title (`wordsOf`) alike.
+ * Not looked for: the few other characters that show nothing but are not in those categories
+ * (U+3164, U+2800, a variation selector on its own).
+ */
+export const titleShows = (title: string | null | undefined): boolean => /[^\s\p{Cc}\p{Cf}]/u.test(title ?? "");
+
+/**
  * A page title of Xiaohongshu without the site's name at its end (QA, "- rednote"). Any other site's title is returned
  * as it is: a blog post that happens to end in "- rednote" is called that. The address is the item's own (the short
  * links count). When nothing would be left, the title is returned as it is.

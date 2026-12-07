@@ -4,7 +4,7 @@ import { now, SECOND } from "../clock";
 import { LIMITS, type Env } from "../env";
 import type { UserRow } from "../types";
 import { parseJson } from "../util";
-import { sharedText } from "./items";
+import { sharedText, titleShows, untitledName } from "./items";
 import { onlySiteName } from "./pagerules";
 import { PUSH_MESSAGE_MAX_BYTES, sendPush } from "./push";
 
@@ -40,16 +40,11 @@ const fits = (note: Notification) => new TextEncoder().encode(JSON.stringify(not
 
 /**
  * An item's title as a notification shows it: no blank at either end, a line break or a run of blanks is one space.
- * Empty: it has none. A title with nothing in it that shows (only blanks, control characters, and format characters
- * such as a zero-width space or a byte-order mark) has none either: the same question `wordsOf` asks of a page's title.
- * The test only asks whether there is a title, it never changes one: such a character among words or at an end stays.
- * Not looked for: the few other characters that show nothing but are not in those categories (U+3164, U+2800,
- * a variation selector on its own). A title of only those is still sent as it is.
+ * A byte-order mark (U+FEFF) is a blank here: off at either end, one space among words. Empty: the item has no
+ * title (`titleShows`, the question the pages ask too). Any other format character (a zero-width space, a joiner,
+ * a direction mark) stays where it is, among words or at an end.
  */
-const shown = (title: string | null) => {
-  const words = (title ?? "").trim().replace(/\s+/g, " ");
-  return /[^\s\p{Cc}\p{Cf}]/u.test(words) ? words : "";
-};
+const shown = (title: string | null) => (titleShows(title) ? (title ?? "").trim().replace(/\s+/g, " ") : "");
 
 /**
  * `make(title)` with as much of the title as one push message takes: whole when it fits, otherwise
@@ -93,9 +88,6 @@ interface One {
   step: NotifyStep;
 }
 
-/** The kinds an item without a title is named by; any other value is "an item". */
-const NAMED_KINDS = ["link", "text", "image", "file"];
-
 /**
  * The notification about one item: the heading line says how it came out (`title_analysis`,
  * `title_deep_read`, or `title_unreadable` for an analysis that could not read the content), the
@@ -105,7 +97,7 @@ const NAMED_KINDS = ["link", "text", "image", "file"];
 function aboutOne(lang: UserRow["lang"], one: One, outcome: NotifyStep | "unreadable" = one.step): Notification {
   const rest = { count: 1, item_id: one.id, kind: one.step };
   const title = sharedText(`notifications.title_${outcome}`, lang);
-  if (!one.title) return { body: sharedText(`notifications.one_untitled_${NAMED_KINDS.includes(one.kind) ? one.kind : "other"}`, lang), ...rest, title };
+  if (!one.title) return { body: untitledName(one.kind, lang), ...rest, title };
   return withTitleThatFits(one.title, (body) => ({ body, ...rest, title }));
 }
 
