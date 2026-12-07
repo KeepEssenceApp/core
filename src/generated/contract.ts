@@ -33,7 +33,7 @@ export const CONTRACT: Contract = {
     "analysis_point_max_chars": 300,
     "analysis_points_max": 3,
     "digest_hour": 21,
-    "notify_wait_seconds": 120,
+    "notify_wait_seconds": 30,
     "notify_max_wait_seconds": 600,
     "text_max_chars": 200000,
     "feedback_per_user_per_day": 20,
@@ -155,33 +155,33 @@ export const CONTRACT: Contract = {
       }
     },
     "notifications": {
-      "one_analysis": {
-        "zh": "「{title}」的解读好了，可以看判定。",
-        "en": "The analysis of “{title}” is ready. You can see the verdict."
+      "title_analysis": {
+        "zh": "解读好了",
+        "en": "Analysis ready"
       },
-      "one_deep_read": {
-        "zh": "「{title}」的精读好了，可以去深挖队列看精读。",
-        "en": "The deep read of “{title}” is ready. See it in the deep-dive queue."
+      "title_deep_read": {
+        "zh": "精读好了",
+        "en": "Deep read ready"
       },
       "one_analysis_untitled": {
-        "zh": "解读好了，可以看判定。",
-        "en": "The analysis is ready. You can see the verdict."
+        "zh": "你存的内容，解读好了。",
+        "en": "The analysis of your saved item is ready."
       },
       "one_deep_read_untitled": {
-        "zh": "精读好了，可以去深挖队列看精读。",
-        "en": "The deep read is ready. See it in the deep-dive queue."
+        "zh": "你存的内容，精读好了。",
+        "en": "The deep read of your saved item is ready."
       },
       "many_analysis": {
-        "zh": "{n} 条的解读好了，可以去看。",
+        "zh": "{n} 条解读好了。",
         "en": "{n} analyses are ready."
       },
       "many_deep_read": {
-        "zh": "{n} 条的精读好了，可以去看。",
+        "zh": "{n} 条精读好了。",
         "en": "{n} deep reads are ready."
       },
       "many_mixed": {
-        "zh": "{n} 条处理好了，可以去看。",
-        "en": "{n} items are ready."
+        "zh": "{n} 条解读和精读好了。",
+        "en": "{n} analyses and deep reads are ready."
       },
       "one_unreadable": {
         "zh": "「{title}」没读到内容，存下的还在。",
@@ -197,7 +197,7 @@ export const CONTRACT: Contract = {
       }
     },
     "push_payload": {
-      "description": "The JSON a device receives in a notification. `body` is the sentence to show. `count` is how many items it covers. `item_id` is set when it covers exactly one item (open that item); otherwise open the today view. `kind` is `analysis`, `deep_read` or `mixed`. `title` is there only when the notification covers exactly one item and that item has a title of its own: it is that title as it is, without quotation marks, for the heading of the notification. In every other case the key is absent (several items; one item without a title, whose `body` is then the `one_*_untitled` sentence), and the heading is the name of the app. A title too long for one push message is cut, in `title` and in `body` alike, and ends in `…`; the rest of the sentence is never cut. An analysis that says the content could not be read (nothing was fetched, or it was not read in three tries) is not counted among the ready ones, and while anything readable is left the sentence is about that alone. Only when nothing else is left does the notification say so: one such item gets `one_unreadable` (or `one_unreadable_untitled`) with its `item_id`, several get `many_unreadable` without one. `kind` is `analysis` then.\n",
+      "description": "The JSON a device receives in a notification. `title` is the heading line of the notification, written by the core; when the key is absent the device shows the name of the app there. `body` is the text under it. `count` is how many items it covers. `item_id` is set when it covers exactly one item (open that item); otherwise open the today view. `kind` is `analysis`, `deep_read` or `mixed`. One item that is ready and has a title of its own (`items.title` is not empty once the blanks at its ends are taken off): `title` is `title_analysis` or `title_deep_read`, and `body` is the item's title and nothing else: no quotation marks, nothing before it, no full stop; a line break or a run of blanks in it is one space. One item without a title: no `title`, `body` is `one_analysis_untitled` or `one_deep_read_untitled`. Several items: no `title`, `body` is `many_analysis`, `many_deep_read` or `many_mixed` with their number. An item's title too long for one push message is cut, by whole characters, and ends in `…`; nothing else is ever cut. An analysis that says the content could not be read (nothing was fetched, or it was not read in three tries) is not counted among the ready ones, and while anything readable is left the notification is about that alone. Only when nothing else is left does the notification say so, without a `title`: one such item gets `one_unreadable` (or `one_unreadable_untitled`) with its `item_id`, several get `many_unreadable` without one. `kind` is `analysis` then.\n",
       "fields": [
         "body",
         "count",

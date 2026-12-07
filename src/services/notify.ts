@@ -1,5 +1,5 @@
 // Notifications: one sentence when a built-in assistant finished an analysis or a deep read.
-// Events are batched per user: wait 2 minutes after the last one, at most 10 minutes after the first.
+// Events are batched per user: wait 30 seconds after the last one, at most 10 minutes after the first.
 import { now, SECOND } from "../clock";
 import { LIMITS, type Env } from "../env";
 import type { UserRow } from "../types";
@@ -31,35 +31,66 @@ export interface Notification {
   count: number;
   item_id: string | null;
   kind: "analysis" | "deep_read" | "mixed";
-  /** The title of the one item, when there is exactly one and it has a title of its own. */
+  /** The heading line of the notification, when the core has one to say. Absent: the device shows the app's name. */
   title?: string;
 }
 
 const fits = (note: Notification) => new TextEncoder().encode(JSON.stringify(note)).length <= PUSH_MESSAGE_MAX_BYTES;
 
-type OneKey = "one_analysis" | "one_deep_read" | "one_unreadable";
+/** An item's title as a notification shows it: no blank at either end, a line break or a run of blanks is one space. Empty: it has none. */
+const shown = (title: string | null) => (title ?? "").trim().replace(/\s+/g, " ");
 
 /**
- * The notification about one item. With a title of its own, the title is in the sentence and in
- * `title`; a title too long for one push message is cut in both and ends in "…", the sentence
- * around it stays whole. Without one, the sentence does without, and there is no `title`.
+ * `make(title)` with as much of the title as one push message takes: whole when it fits, otherwise
+ * cut by whole characters and ending in "…". Only the title is cut, never the words around it.
  */
-function aboutOne(lang: UserRow["lang"], one: { id: string; title: string; step: NotifyStep }, name: OneKey = `one_${one.step}`): Notification {
-  const key = `notifications.${name}`;
-  const rest = { count: 1, item_id: one.id, kind: one.step };
-  if (!one.title) return { body: sharedText(`${key}_untitled`, lang), ...rest };
-  const sentence = sharedText(key, lang);
-  const titled = (title: string): Notification => ({ body: sentence.replace("{title}", () => title), ...rest, title });
-  const whole = titled(one.title);
+function withTitleThatFits(title: string, make: (title: string) => Notification): Notification {
+  const whole = make(title);
   if (fits(whole)) return whole;
-  const chars = [...one.title]; // by character, so that none is cut in half
+  const chars = [...title]; // by character, so that none is cut in half
   let keep = 0;
   for (let low = 1, high = chars.length - 1; low <= high; ) {
     const mid = (low + high) >> 1;
-    if (fits(titled(chars.slice(0, mid).join("") + "…"))) (keep = mid), (low = mid + 1);
+    if (fits(make(chars.slice(0, mid).join("") + "…"))) (keep = mid), (low = mid + 1);
     else high = mid - 1;
   }
-  return titled(chars.slice(0, keep).join("") + "…");
+  return make(chars.slice(0, keep).join("") + "…");
+}
+
+interface One {
+  id: string;
+  /** As `shown` gives it; empty when the item has no title of its own. */
+  title: string;
+  step: NotifyStep;
+}
+
+type Lines = Pick<Notification, "body" | "title">;
+
+/**
+ * The two layouts user experience has not settled (2026-12-07). Each is decided here and nowhere
+ * else: what the heading line and the body say; `title` in a body is where the item's title goes.
+ * Counts, `item_id`, `kind` and the cutting of a long title are not decided here.
+ */
+const UNSETTLED = {
+  /** One item, ready, without a title of its own: no heading line, one sentence. */
+  untitled: (lang: UserRow["lang"], one: One): Lines => ({ body: sharedText(`notifications.one_${one.step}_untitled`, lang) }),
+  /** Nothing readable is left and one item could not be read: no heading line; the sentence names the item when it has a title. */
+  unreadableOne: (lang: UserRow["lang"], _one: One, title: string): Lines => ({
+    body: title ? sharedText("notifications.one_unreadable", lang).replace("{title}", () => title) : sharedText("notifications.one_unreadable_untitled", lang),
+  }),
+  /** Nothing readable is left and several could not be read: no heading line, one sentence with their number. */
+  unreadableMany: (lang: UserRow["lang"], n: number): Lines => ({ body: sharedText("notifications.many_unreadable", lang).replace("{n}", String(n)) }),
+};
+
+/**
+ * The notification about one item that is ready. With a title of its own: the heading line says
+ * what is ready, the body is the title and nothing else. Without one: see `UNSETTLED.untitled`.
+ */
+function aboutOne(lang: UserRow["lang"], one: One): Notification {
+  const rest = { count: 1, item_id: one.id, kind: one.step };
+  if (!one.title) return { ...UNSETTLED.untitled(lang, one), ...rest };
+  const title = sharedText(`notifications.title_${one.step}`, lang);
+  return withTitleThatFits(one.title, (body) => ({ body, ...rest, title }));
 }
 
 /**
@@ -88,16 +119,16 @@ export async function composeNotification(env: Env, user: UserRow, events: { ite
     .bind(user.id, ...ids)
     .all<{ id: string; title: string; signal: string | null; viewed_at: number | null; analysed_at: number | null; q_status: string | null; a_unavailable: number | null }>();
   // The title is the item's own: an item without one is not called "Web page" or "Text" here.
-  const left: { title: string; id: string; step: NotifyStep }[] = [];
-  const unreadable: { title: string; id: string; step: "analysis" }[] = [];
+  const left: One[] = [];
+  const unreadable: One[] = [];
   for (const row of rows.results) {
     const has = steps.get(row.id)!;
     // A deep read still counts while the item is in the queue with its report; an analysis counts
     // until the user opened it, marked it, or put it in the queue.
     const deepRead = has.has("deep_read") && row.q_status === "ready";
     const analysis = has.has("analysis") && row.analysed_at !== null && row.signal === null && row.viewed_at === null && row.q_status === null;
-    if (deepRead) left.push({ id: row.id, title: row.title, step: "deep_read" });
-    else if (analysis) (row.a_unavailable ? unreadable : left).push({ id: row.id, title: row.title, step: "analysis" });
+    if (deepRead) left.push({ id: row.id, title: shown(row.title), step: "deep_read" });
+    else if (analysis) (row.a_unavailable ? unreadable : left).push({ id: row.id, title: shown(row.title), step: "analysis" });
   }
   if (left.length === 1) return aboutOne(user.lang, left[0]);
   if (left.length > 1) {
@@ -107,8 +138,11 @@ export async function composeNotification(env: Env, user: UserRow, events: { ite
     return { body: sharedText(key, user.lang).replace("{n}", String(left.length)), count: left.length, item_id: null, kind };
   }
   if (unreadable.length === 0) return null;
-  if (unreadable.length === 1) return aboutOne(user.lang, unreadable[0], "one_unreadable");
-  return { body: sharedText("notifications.many_unreadable", user.lang).replace("{n}", String(unreadable.length)), count: unreadable.length, item_id: null, kind: "analysis" };
+  if (unreadable.length === 1) {
+    const one = unreadable[0];
+    return withTitleThatFits(one.title, (title) => ({ ...UNSETTLED.unreadableOne(user.lang, one, title), count: 1, item_id: one.id, kind: "analysis" }));
+  }
+  return { ...UNSETTLED.unreadableMany(user.lang, unreadable.length), count: unreadable.length, item_id: null, kind: "analysis" };
 }
 
 /** Sends every batch whose wait is over. Returns how many notifications went out. */
