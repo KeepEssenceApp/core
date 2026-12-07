@@ -37,13 +37,15 @@ export interface Notification {
 
 const fits = (note: Notification) => new TextEncoder().encode(JSON.stringify(note)).length <= PUSH_MESSAGE_MAX_BYTES;
 
+type OneKey = "one_analysis" | "one_deep_read" | "one_unreadable";
+
 /**
  * The notification about one item. With a title of its own, the title is in the sentence and in
  * `title`; a title too long for one push message is cut in both and ends in "…", the sentence
  * around it stays whole. Without one, the sentence does without, and there is no `title`.
  */
-function aboutOne(lang: UserRow["lang"], one: { id: string; title: string; step: NotifyStep }): Notification {
-  const key = one.step === "analysis" ? "notifications.one_analysis" : "notifications.one_deep_read";
+function aboutOne(lang: UserRow["lang"], one: { id: string; title: string; step: NotifyStep }, name: OneKey = `one_${one.step}`): Notification {
+  const key = `notifications.${name}`;
   const rest = { count: 1, item_id: one.id, kind: one.step };
   if (!one.title) return { body: sharedText(`${key}_untitled`, lang), ...rest };
   const sentence = sharedText(key, lang);
@@ -60,7 +62,14 @@ function aboutOne(lang: UserRow["lang"], one: { id: string; title: string; step:
   return titled(chars.slice(0, keep).join("") + "…");
 }
 
-/** What is left of a batch once everything the user already dealt with is dropped. Null: send nothing. */
+/**
+ * What is left of a batch once everything the user already dealt with is dropped. Null: send nothing.
+ *
+ * An analysis that says the content could not be read (`analyses.unavailable`: nothing was fetched,
+ * or the model failed on it three times) is not "ready": it is set aside before anything is counted.
+ * While something readable is left, the sentence is about that alone. Only when nothing else is left
+ * does the notification say that one item, or n items, could not be read.
+ */
 export async function composeNotification(env: Env, user: UserRow, events: { item_id: string; step: NotifyStep }[]): Promise<Notification | null> {
   const steps = new Map<string, Set<NotifyStep>>();
   for (const e of events) {
@@ -71,14 +80,16 @@ export async function composeNotification(env: Env, user: UserRow, events: { ite
   if (ids.length === 0) return null;
   const rows = await env.DB.prepare(
     `SELECT i.id, i.title, i.signal, i.viewed_at, i.analysed_at,
-            q.status AS q_status
+            q.status AS q_status, a.unavailable AS a_unavailable
      FROM items i LEFT JOIN deep_read_queue q ON q.item_id = i.id AND q.user_id = i.user_id
+     LEFT JOIN analyses a ON a.item_id = i.id AND a.user_id = i.user_id
      WHERE i.user_id = ? AND i.archived_at IS NULL AND i.id IN (${ids.map(() => "?").join(",")})`,
   )
     .bind(user.id, ...ids)
-    .all<{ id: string; title: string; signal: string | null; viewed_at: number | null; analysed_at: number | null; q_status: string | null }>();
+    .all<{ id: string; title: string; signal: string | null; viewed_at: number | null; analysed_at: number | null; q_status: string | null; a_unavailable: number | null }>();
   // The title is the item's own: an item without one is not called "Web page" or "Text" here.
   const left: { title: string; id: string; step: NotifyStep }[] = [];
+  const unreadable: { title: string; id: string; step: "analysis" }[] = [];
   for (const row of rows.results) {
     const has = steps.get(row.id)!;
     // A deep read still counts while the item is in the queue with its report; an analysis counts
@@ -86,14 +97,18 @@ export async function composeNotification(env: Env, user: UserRow, events: { ite
     const deepRead = has.has("deep_read") && row.q_status === "ready";
     const analysis = has.has("analysis") && row.analysed_at !== null && row.signal === null && row.viewed_at === null && row.q_status === null;
     if (deepRead) left.push({ id: row.id, title: row.title, step: "deep_read" });
-    else if (analysis) left.push({ id: row.id, title: row.title, step: "analysis" });
+    else if (analysis) (row.a_unavailable ? unreadable : left).push({ id: row.id, title: row.title, step: "analysis" });
   }
-  if (left.length === 0) return null;
   if (left.length === 1) return aboutOne(user.lang, left[0]);
-  const kinds = new Set(left.map((l) => l.step));
-  const kind = kinds.size > 1 ? "mixed" : left[0].step;
-  const key = kind === "mixed" ? "notifications.many_mixed" : kind === "analysis" ? "notifications.many_analysis" : "notifications.many_deep_read";
-  return { body: sharedText(key, user.lang).replace("{n}", String(left.length)), count: left.length, item_id: null, kind };
+  if (left.length > 1) {
+    const kinds = new Set(left.map((l) => l.step));
+    const kind = kinds.size > 1 ? "mixed" : left[0].step;
+    const key = kind === "mixed" ? "notifications.many_mixed" : kind === "analysis" ? "notifications.many_analysis" : "notifications.many_deep_read";
+    return { body: sharedText(key, user.lang).replace("{n}", String(left.length)), count: left.length, item_id: null, kind };
+  }
+  if (unreadable.length === 0) return null;
+  if (unreadable.length === 1) return aboutOne(user.lang, unreadable[0], "one_unreadable");
+  return { body: sharedText("notifications.many_unreadable", user.lang).replace("{n}", String(unreadable.length)), count: unreadable.length, item_id: null, kind: "analysis" };
 }
 
 /** Sends every batch whose wait is over. Returns how many notifications went out. */

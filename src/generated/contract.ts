@@ -182,10 +182,22 @@ export const CONTRACT: Contract = {
       "many_mixed": {
         "zh": "{n} 条处理好了，可以去看。",
         "en": "{n} items are ready."
+      },
+      "one_unreadable": {
+        "zh": "「{title}」没读到内容，存下的还在。",
+        "en": "“{title}” could not be read. What you saved is still here."
+      },
+      "one_unreadable_untitled": {
+        "zh": "有一条没读到内容，存下的还在。",
+        "en": "One item could not be read. What you saved is still here."
+      },
+      "many_unreadable": {
+        "zh": "有 {n} 条没读到内容，存下的还在。",
+        "en": "{n} items could not be read. What you saved is still here."
       }
     },
     "push_payload": {
-      "description": "The JSON a device receives in a notification. `body` is the sentence to show. `count` is how many items it covers. `item_id` is set when it covers exactly one item (open that item); otherwise open the today view. `kind` is `analysis`, `deep_read` or `mixed`. `title` is there only when the notification covers exactly one item and that item has a title of its own: it is that title as it is, without quotation marks, for the heading of the notification. In every other case the key is absent (several items; one item without a title, whose `body` is then the `one_*_untitled` sentence), and the heading is the name of the app. A title too long for one push message is cut, in `title` and in `body` alike, and ends in `…`; the rest of the sentence is never cut.\n",
+      "description": "The JSON a device receives in a notification. `body` is the sentence to show. `count` is how many items it covers. `item_id` is set when it covers exactly one item (open that item); otherwise open the today view. `kind` is `analysis`, `deep_read` or `mixed`. `title` is there only when the notification covers exactly one item and that item has a title of its own: it is that title as it is, without quotation marks, for the heading of the notification. In every other case the key is absent (several items; one item without a title, whose `body` is then the `one_*_untitled` sentence), and the heading is the name of the app. A title too long for one push message is cut, in `title` and in `body` alike, and ends in `…`; the rest of the sentence is never cut. An analysis that says the content could not be read (nothing was fetched, or it was not read in three tries) is not counted among the ready ones, and while anything readable is left the sentence is about that alone. Only when nothing else is left does the notification say so: one such item gets `one_unreadable` (or `one_unreadable_untitled`) with its `item_id`, several get `many_unreadable` without one. `kind` is `analysis` then.\n",
       "fields": [
         "body",
         "count",

@@ -54,10 +54,10 @@ interface Push {
   body: Uint8Array;
 }
 
-async function setup(pushStatus: (url: string, n: number) => number = () => 201) {
+async function setup(pushStatus: (url: string, n: number) => number = () => 201, analysis?: (input: any) => unknown) {
   const keys = await vapidKeys();
   const pushes: Push[] = [];
-  const model = builtinModel();
+  const model = builtinModel([], analysis ? { analysis } : {});
   const outbound: Outbound = async (url, init) => {
     if (url.includes("model.test")) return model(url, init);
     pushes.push({ url, headers: init!.headers as Record<string, string>, body: new Uint8Array(init!.body as ArrayBuffer) });
@@ -386,6 +386,125 @@ describe("K18 notify title", () => {
     const bigger = JSON.stringify({ ...got, body: sentence("one_analysis", "zh", more), title: more });
     expect(enc.encode(JSON.stringify(got)).length).toBeLessThanOrEqual(PUSH_MESSAGE_MAX_BYTES);
     expect(enc.encode(bigger).length).toBeGreaterThan(PUSH_MESSAGE_MAX_BYTES);
+  });
+});
+
+describe("K18 notify unreadable", () => {
+  /** Saves a text whose content then counts as not fetched: the built-in assistant hands it in as `unavailable`. */
+  let nth = 0;
+  async function notFetched(env: any, token: string, title?: string): Promise<string> {
+    const id = await saveText(env, token, `Nothing came back for this one (${++nth}).`, title);
+    await env.DB.prepare("UPDATE items SET content_unavailable = 1, title = ? WHERE id = ?").bind(title ?? "", id).run();
+    return id;
+  }
+  const unavailable = async (env: any, id: string) => (await db(env, "SELECT unavailable FROM analyses WHERE item_id = ?", id))[0]?.unavailable;
+  /** What stands between quotation marks in a sentence. */
+  const quoted = (body: string) => [...body.matchAll(/[「“]([^」”]*)[」”]/g)].map((m) => m[1]).join("\n");
+  const neverQuoted = (body: string) => expect(quoted(body)).not.toMatch(/没取到内容|网页|could not be fetched|Web page/i);
+
+  it("K18 notify: the only item was never fetched and has a title — the sentence says it was not read, names it, and opens it", async () => {
+    const { env, ann, sub, pushes } = await setup();
+    const id = await notFetched(env, ann.token, "A page that never came");
+    await runMinute(env);
+    expect(await unavailable(env, id)).toBe(1);
+    await later(env, 3 * MINUTE);
+    expect(pushes).toHaveLength(1);
+    const got = await sub.read(pushes[0].body);
+    expect(got).toEqual({ body: sentence("one_unreadable", "en", "A page that never came"), count: 1, item_id: id, kind: "analysis", title: "A page that never came" });
+    expect(got.body).not.toBe(sentence("one_analysis", "en", "A page that never came"));
+    neverQuoted(got.body);
+  });
+
+  it("K18 notify: the only item was not read in three tries and has no title — the untitled sentence, no `title`, nothing in quotation marks", async () => {
+    const { env, ann, sub, pushes } = await setup(undefined, () => "this is not an analysis");
+    await env.DB.prepare("UPDATE users SET lang = 'zh' WHERE id = ?").bind(ann.userId).run();
+    const id = await saveText(env, ann.token, "The model cannot make sense of this.");
+    await runMinute(env);
+    // A link without a title: the lists call it "网页" or "没取到内容"; the notification does not.
+    await env.DB.prepare("UPDATE items SET title = '', kind = 'link' WHERE id = ?").bind(id).run();
+    for (let i = 0; i < 12 && (await unavailable(env, id)) === undefined; i++) await later(env, MINUTE);
+    expect(await unavailable(env, id)).toBe(1);
+    expect((await db(env, "SELECT content_unavailable FROM items WHERE id = ?", id))[0].content_unavailable).toBe(0);
+    await later(env, 3 * MINUTE);
+    expect(pushes).toHaveLength(1);
+    const got = await sub.read(pushes[0].body);
+    expect(got).toEqual({ body: "有一条没读到内容，存下的还在。", count: 1, item_id: id, kind: "analysis" });
+    expect(got.body).toBe(sentence("one_unreadable_untitled", "zh"));
+    expect(got.body).not.toMatch(/[「」]|网页|没取到内容/);
+  });
+
+  it("K18 notify: one unreadable and one readable — the sentence is the one-item sentence about the readable one, and does not mention the other", async () => {
+    const { env, ann, sub, pushes } = await setup();
+    await notFetched(env, ann.token, "Never came");
+    const good = await saveText(env, ann.token, "Green tea likes cooler water.", "Tea at 80 °C");
+    await runMinute(env);
+    await later(env, 3 * MINUTE);
+    expect(pushes).toHaveLength(1);
+    const got = await sub.read(pushes[0].body);
+    expect(got).toEqual({ body: sentence("one_analysis", "en", "Tea at 80 °C"), count: 1, item_id: good, kind: "analysis", title: "Tea at 80 °C" });
+    neverQuoted(got.body);
+  });
+
+  it("K18 notify: two unreadable and two readable — the many-items sentence counts the two readable ones only", async () => {
+    const { env, ann, sub, pushes } = await setup();
+    await notFetched(env, ann.token, "Never came");
+    await notFetched(env, ann.token);
+    await saveText(env, ann.token, "First.", "First title");
+    await saveText(env, ann.token, "Second.", "Second title");
+    // Four items take the built-in assistant more than one minute's round.
+    for (let i = 0; i < 5 && (await db(env, "SELECT item_id FROM analyses")).length < 4; i++) await runMinute(env);
+    expect(await db(env, "SELECT unavailable FROM analyses ORDER BY unavailable")).toEqual([{ unavailable: 0 }, { unavailable: 0 }, { unavailable: 1 }, { unavailable: 1 }]);
+    await later(env, 3 * MINUTE);
+    expect(pushes).toHaveLength(1);
+    expect(await sub.read(pushes[0].body)).toEqual({ body: CONTRACT.sharedRules.notifications.many_analysis.en.replace("{n}", "2"), count: 2, item_id: null, kind: "analysis" });
+  });
+
+  it("K18 notify: nothing readable and more than one unreadable — one sentence with their number, no `item_id`, no `title`", async () => {
+    const { env, ann, sub, pushes } = await setup();
+    await notFetched(env, ann.token, "Never came");
+    await notFetched(env, ann.token);
+    await notFetched(env, ann.token, "Nor this");
+    await runMinute(env);
+    await later(env, 3 * MINUTE);
+    expect(pushes).toHaveLength(1);
+    const got = await sub.read(pushes[0].body);
+    expect(got).toEqual({ body: CONTRACT.sharedRules.notifications.many_unreadable.en.replace("{n}", "3"), count: 3, item_id: null, kind: "analysis" });
+    expect(CONTRACT.sharedRules.notifications.many_unreadable.zh.replace("{n}", "3")).toBe("有 3 条没读到内容，存下的还在。");
+  });
+
+  it("K18 notify: an unreadable one the user already opened is left out like any other; with nothing left, nothing is sent", async () => {
+    const { env, ann, sub, pushes } = await setup();
+    const seen = await notFetched(env, ann.token, "Never came");
+    const other = await notFetched(env, ann.token, "Nor this");
+    await runMinute(env);
+    expect((await call(env, "GET", `/v1/items/${seen}`, { token: ann.token })).status).toBe(200);
+    await later(env, 3 * MINUTE);
+    expect(pushes).toHaveLength(1);
+    expect(await sub.read(pushes[0].body)).toEqual({ body: sentence("one_unreadable", "en", "Nor this"), count: 1, item_id: other, kind: "analysis", title: "Nor this" });
+    const third = await notFetched(env, ann.token, "A third");
+    await runMinute(env);
+    expect((await call(env, "GET", `/v1/items/${third}`, { token: ann.token })).status).toBe(200);
+    await later(env, 3 * MINUTE);
+    expect(pushes).toHaveLength(1);
+  });
+
+  it("K18 notify: the deep-read branch is as it was — a deep read beside an unreadable analysis is announced alone, in the user's language", async () => {
+    const { env, ann } = await setup();
+    const { composeNotification } = await import("../src/services/notify");
+    const lost = await notFetched(env, ann.token, "Never came");
+    const d = await saveText(env, ann.token, "Read me closely.", "A long read");
+    await runMinute(env);
+    await call(env, "PUT", `/v1/deep-read-queue/${d}`, { token: ann.token });
+    await env.DB.prepare("UPDATE deep_read_queue SET status = 'ready' WHERE item_id = ?").bind(d).run();
+    const user = (await env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(ann.userId).first()) as any;
+    const events = [{ item_id: lost, step: "analysis" as const }, { item_id: d, step: "deep_read" as const }];
+    for (const lang of ["en", "zh"] as const) {
+      const got = await composeNotification(env, { ...user, lang }, events);
+      expect(got).toEqual({ body: sentence("one_deep_read", lang, "A long read"), count: 1, item_id: d, kind: "deep_read", title: "A long read" });
+      neverQuoted(got!.body);
+    }
+    // And the unreadable one alone, in Chinese.
+    expect(await composeNotification(env, { ...user, lang: "zh" }, [events[0]])).toEqual({ body: "「Never came」没读到内容，存下的还在。", count: 1, item_id: lost, kind: "analysis", title: "Never came" });
   });
 });
 
