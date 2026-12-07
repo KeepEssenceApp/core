@@ -3,7 +3,7 @@
 import { describe, expect, it } from "vitest";
 import { CONTRACT } from "../src/generated/contract";
 import { displayTitle, titleForAssistant, titleShows } from "../src/services/items";
-import { call, idem, makeEnv, signIn } from "./helpers";
+import { call, connectAssistant, db, idem, makeEnv, saveText, signIn } from "./helpers";
 
 const N = CONTRACT.sharedRules.notifications;
 const KINDS = ["link", "text", "image", "file"] as const;
@@ -67,5 +67,32 @@ describe("the name of an item without a title", () => {
     expect((await call(env, "PUT", `/v1/deep-read-queue/${saved.json.item_id}`, { token: li.token })).status).toBeLessThan(300);
     const queue = (await read("/v1/deep-read-queue", "zh")).entries;
     expect(queue.map((x: any) => x.title)).toEqual(["你存的网页"]);
+  });
+
+  it("the opening line of a deep dive names an untitled item as an assistant is given it: its title part, used as `q`, finds the item among the candidates", async () => {
+    const every = Object.entries(N).filter(([key]) => key.startsWith("one_untitled_")).flatMap(([, said]: [string, any]) => [said.zh, said.en]);
+    expect(every.length).toBe(10);
+    for (const lang of ["zh", "en"] as const) {
+      const env = makeEnv();
+      const ann = await signIn(env, `ann-${lang}@example.com`, lang);
+      const chat = await connectAssistant(env, ann, { name: `Desk bot ${lang}`, kind: "chat", steps: ["deep_dive"] });
+      const id = await saveText(env, ann.token, "Green tea wants cooler water.");
+      await db(env, "UPDATE items SET title = '' WHERE id = ?", id);
+      expect((await call(env, "PUT", `/v1/deep-read-queue/${id}`, { token: ann.token })).status).toBeLessThan(300);
+
+      const started = await call(env, "POST", "/v1/deep-dive-requests", { token: ann.token, body: { item_id: id, assistant_id: chat.assistantId }, headers: { "accept-language": lang } });
+      expect(started.status).toBe(201);
+      const line: string = started.json.opening_line;
+      const [before, after] = CONTRACT.sharedRules.opening_line[lang].split("{first_line}");
+      expect(line.startsWith(before) && line.endsWith(after)).toBe(true);
+      const q = line.slice(before.length, line.length - after.length);
+      expect(q).toBe(titleForAssistant({ title: "", kind: "text" }, lang));
+      for (const said of every) expect(line, said).not.toContain(said);
+
+      // The assistant looks the item up by the title it was told, as `list_deep_dive_candidates` takes it.
+      const found = await call(env, "GET", `/v1/assistant/deep-dive-candidates?q=${encodeURIComponent(q)}`, { token: chat.access });
+      expect(found.json.candidates.map((c: any) => [c.item_id, c.title])).toEqual([[id, q]]);
+      expect((await db(env, "SELECT opening_line FROM deep_dive_requests WHERE item_id = ?", id)).map((r) => r.opening_line)).toEqual([line]);
+    }
   });
 });
