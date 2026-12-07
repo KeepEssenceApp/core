@@ -83,7 +83,7 @@ x-limits:
   analysis_point_max_chars: 300
   analysis_points_max: 3
   digest_hour: 21
-  notify_wait_seconds: 120
+  notify_wait_seconds: 30
   notify_max_wait_seconds: 600
   text_max_chars: 200000
   feedback_per_user_per_day: 20
@@ -151,17 +151,48 @@ x-shared-rules:
     recognized_text_label: { zh: "识别出来的文字", en: "Recognized text" }
     recognized_text_note: { zh: "从视频的声音识别出来的，可能有错字。", en: "Recognized from the video's sound. It may contain mistakes." }
   notifications:
-    one_analysis: { zh: "「{title}」的解读好了，可以看判定。", en: "The analysis of “{title}” is ready. You can see the verdict." }
-    one_deep_read: { zh: "「{title}」的精读好了，可以去深挖队列看精读。", en: "The deep read of “{title}” is ready. See it in the deep-dive queue." }
-    many_analysis: { zh: "{n} 条的解读好了，可以去看。", en: "{n} analyses are ready." }
-    many_deep_read: { zh: "{n} 条的精读好了，可以去看。", en: "{n} deep reads are ready." }
-    many_mixed: { zh: "{n} 条处理好了，可以去看。", en: "{n} items are ready." }
+    # The `title_*` sentences: what each one means stands in its first two or three characters (a folded card on Android shows no more of the heading line).
+    title_analysis: { zh: "解读好了", en: "Analysis ready" }
+    title_deep_read: { zh: "精读好了", en: "Deep read ready" }
+    title_unreadable: { zh: "没读出来，存下的还在", en: "Couldn't read it. Still saved." }
+    one_untitled_link: { zh: "你存的网页", en: "A page you saved" }
+    one_untitled_text: { zh: "你存的文字", en: "Text you saved" }
+    one_untitled_image: { zh: "你存的图片", en: "An image you saved" }
+    one_untitled_file: { zh: "你存的文件", en: "A file you saved" }
+    one_untitled_other: { zh: "你存的内容", en: "An item you saved" }
+    many_analysis: { zh: "{n} 条解读好了。", en: "{n} analyses are ready." }
+    many_deep_read: { zh: "{n} 条精读好了。", en: "{n} deep reads are ready." }
+    many_mixed: { zh: "{n} 条解读和精读好了。", en: "{n} analyses and deep reads are ready." }
+    many_unreadable: { zh: "{n} 条没读出来，存下的还在", en: "Couldn't read {n} items. Still saved." }
   push_payload:
     description: >
-      The JSON a device receives in a notification. `body` is the sentence to show. `count` is
-      how many items it covers. `item_id` is set when it covers exactly one item (open that
-      item); otherwise open the today view. `kind` is `analysis`, `deep_read` or `mixed`.
-    fields: [body, count, item_id, kind]
+      The JSON a device receives in a notification. `title` is the heading line of the
+      notification, written by the core: it is there only when the notification is about one
+      item, and is the line that says how it came out (it is ready, or it could not be read);
+      with several items it is absent. When the key is absent the device shows the name of the
+      app there. `body` is the text under it, and it is never empty: whatever the notification
+      is about, `body` alone says enough to be shown without `title` (a device may show only
+      the app's name and `body`). `count` is how many items it covers. `item_id` is
+      set when it covers exactly one item (open that item); otherwise open the today view.
+      `kind` is `analysis`, `deep_read` or `mixed`.
+      One item that is ready: `title` is `title_analysis` or `title_deep_read`, and `body`
+      says which item. When the item has a title of its own (`items.title` is not empty once
+      the blanks at its ends are taken off), `body` is that title and nothing else: no
+      quotation marks, nothing before it, no full stop; a line break or a run of blanks in it
+      is one space. When it has none, `body` names the item by its kind (`items.kind`):
+      `one_untitled_link`, `one_untitled_text`, `one_untitled_image` or `one_untitled_file`,
+      and `one_untitled_other` for any other value; no full stop, nothing added. Several items:
+      no `title`, `body` is `many_analysis`, `many_deep_read` or `many_mixed` with their number.
+      An item's title too long for one push message is cut, by whole characters, and ends in
+      `…`; nothing else is ever cut.
+      An analysis that says the content could not be read (nothing was fetched, or it was not
+      read in three tries) is not counted among the ready ones, and while anything readable is
+      left the notification is about that alone. Only when nothing else is left does the
+      notification say so. One such item looks like one item that is ready: `title` is
+      `title_unreadable`, `body` says which item in the same way (its title and nothing else,
+      or the `one_untitled_*` sentence of its kind), with its `item_id`. Several: no `title`,
+      `body` is `many_unreadable` with their number, no `item_id`. `kind` is `analysis` then.
+    fields: [body, count, item_id, kind, title]
   opening_line:
     description: What a user sends to a chat assistant to start a deep dive. It carries no content; the assistant fetches it.
     zh: "深挖这一条：{first_line}"

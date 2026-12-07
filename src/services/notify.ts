@@ -1,11 +1,11 @@
 // Notifications: one sentence when a built-in assistant finished an analysis or a deep read.
-// Events are batched per user: wait 2 minutes after the last one, at most 10 minutes after the first.
+// Events are batched per user: wait 30 seconds after the last one, at most 10 minutes after the first.
 import { now, SECOND } from "../clock";
 import { LIMITS, type Env } from "../env";
 import type { UserRow } from "../types";
 import { parseJson } from "../util";
-import { displayTitle, sharedText } from "./items";
-import { sendPush } from "./push";
+import { sharedText } from "./items";
+import { PUSH_MESSAGE_MAX_BYTES, sendPush } from "./push";
 
 export type NotifyStep = "analysis" | "deep_read";
 
@@ -31,9 +31,78 @@ export interface Notification {
   count: number;
   item_id: string | null;
   kind: "analysis" | "deep_read" | "mixed";
+  /** The heading line of the notification, when the core has one to say. Absent: the device shows the app's name. */
+  title?: string;
 }
 
-/** What is left of a batch once everything the user already dealt with is dropped. Null: send nothing. */
+const fits = (note: Notification) => new TextEncoder().encode(JSON.stringify(note)).length <= PUSH_MESSAGE_MAX_BYTES;
+
+/** An item's title as a notification shows it: no blank at either end, a line break or a run of blanks is one space. Empty: it has none. */
+const shown = (title: string | null) => (title ?? "").trim().replace(/\s+/g, " ");
+
+/**
+ * `make(title)` with as much of the title as one push message takes: whole when it fits, otherwise
+ * cut by whole characters and ending in "…". Only the title is cut, never the words around it.
+ */
+function withTitleThatFits(title: string, make: (title: string) => Notification): Notification {
+  const whole = make(title);
+  if (fits(whole)) return whole;
+  const chars = [...title]; // by character, so that none is cut in half
+  let keep = 0;
+  for (let low = 1, high = chars.length - 1; low <= high; ) {
+    const mid = (low + high) >> 1;
+    if (fits(make(chars.slice(0, mid).join("") + "…"))) (keep = mid), (low = mid + 1);
+    else high = mid - 1;
+  }
+  return make(chars.slice(0, keep).join("") + "…");
+}
+
+interface One {
+  id: string;
+  /** As `shown` gives it; empty when the item has no title of its own. */
+  title: string;
+  /** `items.kind`. */
+  kind: string;
+  step: NotifyStep;
+}
+
+type Lines = Pick<Notification, "body" | "title">;
+
+/**
+ * The one layout user experience may still move (2026-12-07): several items that could not be read.
+ * It is decided here and nowhere else: what the heading line and the body say. Counts, `item_id`
+ * and `kind` are not decided here.
+ */
+const UNSETTLED = {
+  /** Nothing readable is left and several could not be read: no heading line, one sentence with their number. */
+  unreadableMany: (lang: UserRow["lang"], n: number): Lines => ({ body: sharedText("notifications.many_unreadable", lang).replace("{n}", String(n)) }),
+};
+
+/** The kinds an item without a title is named by; any other value is "an item". */
+const NAMED_KINDS = ["link", "text", "image", "file"];
+
+/**
+ * The notification about one item: the heading line says how it came out (`title_analysis`,
+ * `title_deep_read`, or `title_unreadable` for an analysis that could not read the content), the
+ * body says which item. With a title of its own, the body is the title and nothing else. Without
+ * one, the body names the item by its kind ("A page you saved").
+ */
+function aboutOne(lang: UserRow["lang"], one: One, outcome: NotifyStep | "unreadable" = one.step): Notification {
+  const rest = { count: 1, item_id: one.id, kind: one.step };
+  const title = sharedText(`notifications.title_${outcome}`, lang);
+  if (!one.title) return { body: sharedText(`notifications.one_untitled_${NAMED_KINDS.includes(one.kind) ? one.kind : "other"}`, lang), ...rest, title };
+  return withTitleThatFits(one.title, (body) => ({ body, ...rest, title }));
+}
+
+/**
+ * What is left of a batch once everything the user already dealt with is dropped. Null: send nothing.
+ *
+ * An analysis that says the content could not be read (`analyses.unavailable`: nothing was fetched,
+ * or the model failed on it three times) is not "ready": it is set aside before anything is counted.
+ * While something readable is left, the sentence is about that alone. Only when nothing else is left
+ * does the notification say that one item, or n items, could not be read: one looks like one that is
+ * ready, with the heading line saying it could not be read.
+ */
 export async function composeNotification(env: Env, user: UserRow, events: { item_id: string; step: NotifyStep }[]): Promise<Notification | null> {
   const steps = new Map<string, Set<NotifyStep>>();
   for (const e of events) {
@@ -43,33 +112,35 @@ export async function composeNotification(env: Env, user: UserRow, events: { ite
   const ids = [...steps.keys()].slice(0, 80);
   if (ids.length === 0) return null;
   const rows = await env.DB.prepare(
-    `SELECT i.id, i.title, i.kind, i.content_unavailable, i.signal, i.viewed_at, i.analysed_at,
-            q.status AS q_status
+    `SELECT i.id, i.title, i.kind, i.signal, i.viewed_at, i.analysed_at,
+            q.status AS q_status, a.unavailable AS a_unavailable
      FROM items i LEFT JOIN deep_read_queue q ON q.item_id = i.id AND q.user_id = i.user_id
+     LEFT JOIN analyses a ON a.item_id = i.id AND a.user_id = i.user_id
      WHERE i.user_id = ? AND i.archived_at IS NULL AND i.id IN (${ids.map(() => "?").join(",")})`,
   )
     .bind(user.id, ...ids)
-    .all<{ id: string; title: string; kind: string; content_unavailable: number; signal: string | null; viewed_at: number | null; analysed_at: number | null; q_status: string | null }>();
-  const left: { title: string; id: string; step: NotifyStep }[] = [];
+    .all<{ id: string; title: string; kind: string; signal: string | null; viewed_at: number | null; analysed_at: number | null; q_status: string | null; a_unavailable: number | null }>();
+  const left: One[] = [];
+  const unreadable: One[] = [];
   for (const row of rows.results) {
     const has = steps.get(row.id)!;
     // A deep read still counts while the item is in the queue with its report; an analysis counts
     // until the user opened it, marked it, or put it in the queue.
     const deepRead = has.has("deep_read") && row.q_status === "ready";
     const analysis = has.has("analysis") && row.analysed_at !== null && row.signal === null && row.viewed_at === null && row.q_status === null;
-    if (deepRead) left.push({ id: row.id, title: displayTitle(row, user.lang), step: "deep_read" });
-    else if (analysis) left.push({ id: row.id, title: displayTitle(row, user.lang), step: "analysis" });
+    if (deepRead) left.push({ id: row.id, title: shown(row.title), kind: row.kind, step: "deep_read" });
+    else if (analysis) (row.a_unavailable ? unreadable : left).push({ id: row.id, title: shown(row.title), kind: row.kind, step: "analysis" });
   }
-  if (left.length === 0) return null;
-  if (left.length === 1) {
-    const one = left[0];
-    const key = one.step === "analysis" ? "notifications.one_analysis" : "notifications.one_deep_read";
-    return { body: sharedText(key, user.lang).replace("{title}", one.title), count: 1, item_id: one.id, kind: one.step };
+  if (left.length === 1) return aboutOne(user.lang, left[0]);
+  if (left.length > 1) {
+    const kinds = new Set(left.map((l) => l.step));
+    const kind = kinds.size > 1 ? "mixed" : left[0].step;
+    const key = kind === "mixed" ? "notifications.many_mixed" : kind === "analysis" ? "notifications.many_analysis" : "notifications.many_deep_read";
+    return { body: sharedText(key, user.lang).replace("{n}", String(left.length)), count: left.length, item_id: null, kind };
   }
-  const kinds = new Set(left.map((l) => l.step));
-  const kind = kinds.size > 1 ? "mixed" : left[0].step;
-  const key = kind === "mixed" ? "notifications.many_mixed" : kind === "analysis" ? "notifications.many_analysis" : "notifications.many_deep_read";
-  return { body: sharedText(key, user.lang).replace("{n}", String(left.length)), count: left.length, item_id: null, kind };
+  if (unreadable.length === 0) return null;
+  if (unreadable.length === 1) return aboutOne(user.lang, unreadable[0], "unreadable");
+  return { ...UNSETTLED.unreadableMany(user.lang, unreadable.length), count: unreadable.length, item_id: null, kind: "analysis" };
 }
 
 /** Sends every batch whose wait is over. Returns how many notifications went out. */

@@ -63,6 +63,13 @@ export async function vapidHeader(env: Env, endpoint: string): Promise<string> {
   return `vapid t=${head}.${claims}.${b64url(signature)}, k=${publicKey}`;
 }
 
+/**
+ * The most bytes of JSON one push message can carry. A push service has to take 4096 bytes of
+ * request body (RFC 8030) and some take no more; of those, 86 are the header of the encrypted
+ * content (salt, record size, key) and 17 the padding delimiter and the tag of its one record.
+ */
+export const PUSH_MESSAGE_MAX_BYTES = 4096 - 86 - 17;
+
 export type PushOutcome = "sent" | "gone" | "failed" | "off";
 
 export async function sendPush(
