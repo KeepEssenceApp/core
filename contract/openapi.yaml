@@ -170,7 +170,9 @@ x-shared-rules:
       notification, written by the core: it is there only when the notification is about one
       item, and is the line that says how it came out (it is ready, or it could not be read);
       with several items it is absent. When the key is absent the device shows the name of the
-      app there. `body` is the text under it. `count` is how many items it covers. `item_id` is
+      app there. `body` is the text under it, and it is never empty: whatever the notification
+      is about, `body` alone says enough to be shown without `title` (a device may show only
+      the app's name and `body`). `count` is how many items it covers. `item_id` is
       set when it covers exactly one item (open that item); otherwise open the today view.
       `kind` is `analysis`, `deep_read` or `mixed`.
       One item that is ready: `title` is `title_analysis` or `title_deep_read`, and `body`

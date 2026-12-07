@@ -650,6 +650,73 @@ describe("K18 notify unreadable, long title", () => {
 });
 
 describe("K18 notify payload", () => {
+  it("K18 notify: `body` is never empty, in any layout — a device that shows only the app's name and `body` still says something", async () => {
+    const { env, ann } = await setup();
+    const { composeNotification } = await import("../src/services/notify");
+    const save = async (title: string, lost = false) => {
+      const id = await saveText(env, ann.token, `Something to say about ${title}.`, title);
+      if (lost) await env.DB.prepare("UPDATE items SET content_unavailable = 1 WHERE id = ?").bind(id).run();
+      return id;
+    };
+    const [a, b, d1, d2] = [await save("First"), await save("Second"), await save("Long read one"), await save("Long read two")];
+    const [u1, u2] = [await save("Never came", true), await save("Nor this", true)];
+    for (let i = 0; i < 12 && (await db(env, "SELECT 1 FROM analyses")).length < 6; i++) await later(env, MINUTE);
+    expect(await db(env, "SELECT 1 FROM analyses")).toHaveLength(6);
+    for (const d of [d1, d2]) {
+      await call(env, "PUT", `/v1/deep-read-queue/${d}`, { token: ann.token });
+      await env.DB.prepare("UPDATE deep_read_queue SET status = 'ready' WHERE item_id = ?").bind(d).run();
+    }
+    const user = (await env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(ann.userId).first()) as any;
+    const analysis = (id: string) => ({ item_id: id, step: "analysis" as const });
+    const deepRead = (id: string) => ({ item_id: id, step: "deep_read" as const });
+    const retitle = (id: string, title: string, kind = "text") => env.DB.prepare("UPDATE items SET title = ?, kind = ? WHERE id = ?").bind(title, kind, id).run();
+    let layouts = 0;
+    /** Composes in both languages and says what the layout must be; `body` has something other than blanks in it. */
+    const says = async (what: string, events: { item_id: string; step: "analysis" | "deep_read" }[], count: number, titled: boolean) => {
+      for (const lang of ["zh", "en"] as const) {
+        const got = await composeNotification(env, { ...user, lang }, events);
+        expect(got, what).not.toBeNull();
+        expect(got!.count, what).toBe(count);
+        expect("title" in got!, what).toBe(titled);
+        expect(typeof got!.body, what).toBe("string");
+        expect(got!.body.trim(), `${what} (${lang})`).not.toBe("");
+      }
+      layouts++;
+    };
+
+    // One item that is ready: its title; no title, by its kind; a title of blanks only; a title too long.
+    await says("one analysis, titled", [analysis(a)], 1, true);
+    await says("one deep read, titled", [deepRead(d1)], 1, true);
+    for (const kind of ["link", "text", "image", "file", "something-new"]) {
+      await retitle(a, "", kind);
+      await says(`one analysis, untitled ${kind}`, [analysis(a)], 1, true);
+      await retitle(d1, "", kind);
+      await says(`one deep read, untitled ${kind}`, [deepRead(d1)], 1, true);
+    }
+    await retitle(a, " \n\t ");
+    await says("one analysis, a title of blanks only", [analysis(a)], 1, true);
+    await retitle(a, "𠀀".repeat(1200));
+    await says("one analysis, a title that is cut", [analysis(a)], 1, true);
+    await retitle(a, "First");
+    await retitle(d1, "Long read one");
+
+    // Several that are ready: no heading line, the sentence with their number.
+    await says("several analyses", [analysis(a), analysis(b)], 2, false);
+    await says("several deep reads", [deepRead(d1), deepRead(d2)], 2, false);
+    await says("analyses and deep reads", [analysis(a), deepRead(d1)], 2, false);
+
+    // Nothing readable left: one unreadable (titled, by kind, cut), then several.
+    await says("one unreadable, titled", [analysis(u1)], 1, true);
+    for (const kind of ["link", "text", "image", "file", "something-new"]) {
+      await retitle(u1, "", kind);
+      await says(`one unreadable, untitled ${kind}`, [analysis(u1)], 1, true);
+    }
+    await retitle(u1, "𠀀".repeat(1200));
+    await says("one unreadable, a title that is cut", [analysis(u1)], 1, true);
+    await says("several unreadable", [analysis(u1), analysis(u2)], 2, false);
+    expect(layouts).toBe(25);
+  });
+
   it("K18 notify: the payload has exactly the fields the contract names", async () => {
     const { CONTRACT } = await import("../src/generated/contract");
     expect(CONTRACT.sharedRules.push_payload.fields).toEqual(["body", "count", "item_id", "kind", "title"]);
