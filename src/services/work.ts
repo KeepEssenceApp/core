@@ -11,7 +11,7 @@ import { getUser, listAssistants } from "./accounts";
 import { signedDownloadUrl } from "./assets";
 import { coveredItems, coversOf, digestDay, digestDue, type DigestRow } from "./digests";
 import { mismatchReason, wrongTotal } from "./digestcheck";
-import { countStatement, displayTitle, titleForAssistant, fileOfItem, liveItem, maxExpiryDays, namesOf, OPENING_CHARS, sharedText, signature, WAITING_STATES } from "./items";
+import { countStatement, displayTitle, titleForAssistant, fileOfItem, liveItem, maxExpiryDays, namesOf, OPENING_CHARS, sharedText, signature, unreadableSummary, WAITING_STATES } from "./items";
 import { notifyEventStatement } from "./notify";
 
 export const WORK_KINDS: WorkKind[] = ["triage", "analysis", "digest", "deep_read"];
@@ -718,7 +718,7 @@ export async function getRules(env: Env, actor: AssistantActor, kind: WorkKind) 
 function analysisOf(row: any, names: Map<string, string>, lang: Lang) {
   if (!row) return null;
   const base = { assistant: signature(names, row.assistant_id), created_at: iso(row.created_at) };
-  if (row.unavailable) return { unavailable: true, summary: row.summary || sharedText("content_unavailable", lang), ...base };
+  if (row.unavailable) return { unavailable: true, summary: unreadableSummary(row.summary, lang), ...base };
   const fact = row.key_fact ?? "";
   return {
     unavailable: false,
@@ -731,11 +731,20 @@ function analysisOf(row: any, names: Map<string, string>, lang: Lang) {
   };
 }
 
+/**
+ * The summary of another item's analysis as an assistant is given it beside its work. An analysis
+ * that could not read the content says what a person reads there (`unreadableSummary`): the
+ * contract's sentence, or the words an assistant wrote of its own. No analysis yet: nothing.
+ */
+function summaryForAssistant(row: { summary: string | null; unavailable: number | null }, lang: Lang): string | undefined {
+  return row.unavailable ? unreadableSummary(row.summary, lang) : (row.summary ?? undefined);
+}
+
 async function relatedTo(env: Env, user: UserRow, item: ItemRow) {
   const related: { kind: "item" | "digest" | "note"; ref: string; title: string; excerpt?: string }[] = [];
   const [items, digests, notes] = await env.DB.batch<any>([
     env.DB.prepare(
-      `SELECT i.id, i.title, i.kind, i.content_unavailable, a.summary FROM items i
+      `SELECT i.id, i.title, i.kind, i.content_unavailable, a.summary, a.unavailable FROM items i
        LEFT JOIN analyses a ON a.item_id = i.id AND a.user_id = i.user_id
        WHERE i.user_id = ? AND i.archived_at IS NULL AND i.id <> ? AND i.site IS NOT NULL AND i.site = ?
        ORDER BY i.created_at DESC LIMIT 3`,
@@ -748,7 +757,7 @@ async function relatedTo(env: Env, user: UserRow, item: ItemRow) {
       item.url ?? "",
     ),
   ]);
-  for (const r of items.results) related.push({ kind: "item", ref: r.id, title: titleForAssistant(r, user.lang), excerpt: r.summary ?? undefined });
+  for (const r of items.results) related.push({ kind: "item", ref: r.id, title: titleForAssistant(r, user.lang), excerpt: summaryForAssistant(r, user.lang) });
   for (const r of digests.results) related.push({ kind: "digest", ref: r.day, title: r.day, excerpt: truncate(r.summary ?? "", 200) });
   for (const r of notes.results) related.push({ kind: "note", ref: r.id, title: r.title, excerpt: truncate(r.body, 200) });
   return related;
@@ -822,7 +831,7 @@ export async function getDigestContext(env: Env, actor: AssistantActor, dayParam
       title: titleForAssistant(c, user.lang),
       site: c.site,
       url: c.url,
-      summary: c.unavailable ? c.summary || sharedText("content_unavailable", user.lang) : c.summary,
+      summary: c.unavailable ? unreadableSummary(c.summary, user.lang) : c.summary,
       ...(c.unavailable ? {} : { key_fact: c.key_fact ?? "", points: parseJson<string[]>(c.points, []), verdict: c.verdict }),
       unavailable: c.unavailable === 1,
       signal: c.signal,
@@ -872,7 +881,7 @@ export async function listDeepDiveCandidates(env: Env, actor: AssistantActor, q?
   const out = new Map<string, { item_id: string; title: string; summary?: string; from: "queue" | "digest" | "today"; deep_read_ready?: boolean }>();
   const [queue, digest, today] = await env.DB.batch<any>([
     env.DB.prepare(
-      `SELECT i.id, i.title, i.kind, i.content_unavailable, a.summary, q.status FROM deep_read_queue q
+      `SELECT i.id, i.title, i.kind, i.content_unavailable, a.summary, a.unavailable, q.status FROM deep_read_queue q
        JOIN items i ON i.id = q.item_id AND i.user_id = q.user_id
        LEFT JOIN analyses a ON a.item_id = i.id AND a.user_id = i.user_id
        WHERE q.user_id = ? AND i.archived_at IS NULL ORDER BY q.added_at DESC LIMIT 50`,
@@ -885,7 +894,7 @@ export async function listDeepDiveCandidates(env: Env, actor: AssistantActor, q?
     ).bind(user.id),
   ]);
   for (const r of queue.results) {
-    out.set(r.id, { item_id: r.id, title: titleForAssistant(r, user.lang), summary: r.summary ?? undefined, from: "queue", deep_read_ready: r.status === "ready" });
+    out.set(r.id, { item_id: r.id, title: titleForAssistant(r, user.lang), summary: summaryForAssistant(r, user.lang), from: "queue", deep_read_ready: r.status === "ready" });
   }
   const worth = parseJson<{ item_id: string; line: string }[]>(digest.results[0]?.worth, []).filter((w) => !out.has(w.item_id));
   if (worth.length > 0) {

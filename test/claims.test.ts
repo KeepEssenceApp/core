@@ -262,7 +262,7 @@ describe("K10 analysis fields", () => {
     const ok = await submit(env, helper.access, c.claim_id, [{ kind: "analysis", item_id: id, unavailable: true }]);
     expect(ok.json.outcomes[0].accepted).toBe(true);
     const item = (await call(env, "GET", `/v1/items/${id}`, { token: ann.token })).json;
-    expect(item.analysis).toMatchObject({ unavailable: true, summary: "Content could not be fetched" });
+    expect(item.analysis).toMatchObject({ unavailable: true, summary: "Couldn't read it. Still saved." });
     expect(item.analysis.points).toBeUndefined();
     expect(item.analysis.verdict).toBeUndefined();
   });

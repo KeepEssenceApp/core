@@ -4,11 +4,19 @@ import { runMinute } from "../src/cron";
 import { builtinActor } from "../src/services/accounts";
 import { claimWork, submitResults } from "../src/services/work";
 import { CONTRACT } from "../src/generated/contract";
+import { composeNotifications } from "../src/services/notify";
 import { PUSH_MESSAGE_MAX_BYTES } from "../src/services/push";
 import { b64url, fromB64url } from "../src/util";
 import { analysed, builtinModel, call, connectDevice, db, LLM, makeEnv, saveText, signIn, withHelper, type Outbound, type Session } from "./helpers";
 
 const enc = new TextEncoder();
+
+/** The one notification a batch gives, or null: for the cases whose batch can give one at most. */
+async function composeNotification(...args: Parameters<typeof composeNotifications>) {
+  const notes = await composeNotifications(...args);
+  expect(notes.length).toBeLessThanOrEqual(1);
+  return notes[0] ?? null;
+}
 
 async function vapidKeys() {
   const pair = (await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"])) as CryptoKeyPair;
@@ -228,7 +236,7 @@ describe("K18 notifications", () => {
     expect(await db(flaky.env, "SELECT device_id FROM push_targets")).toHaveLength(1);
   });
 
-  it("K18 notify: a deep read finished by a built-in assistant is announced too, and merged with analyses in one sentence", async () => {
+  it("K18 notify: a deep read finished by a built-in assistant is announced too", async () => {
     const { env, ann, sub, pushes } = await setup();
     // Give the built-in assistant the deep-read step for this test (in production it has analysis and digest).
     const worker = (await builtinActor(env, ann.userId, "worker"))!;
@@ -300,9 +308,10 @@ describe("K18 notify title", () => {
       one_untitled_other: { zh: "你存的内容", en: "An item you saved" },
       many_analysis: { zh: "{n} 条解读好了。", en: "{n} analyses are ready." },
       many_deep_read: { zh: "{n} 条精读好了。", en: "{n} deep reads are ready." },
-      many_mixed: { zh: "{n} 条解读和精读好了。", en: "{n} analyses and deep reads are ready." },
       many_unreadable: { zh: "{n} 条没读出来，存下的还在。", en: "Couldn't read {n} items. Still saved." },
     });
+    // An analysis and a deep read are never counted in one sentence: each has a notification of its own.
+    expect(Object.keys(SAID)).not.toContain("many_mixed");
     // The sentences that carried the title in themselves are gone.
     expect(Object.keys(SAID)).not.toContain("one_analysis");
     expect(Object.keys(SAID)).not.toContain("one_deep_read");
@@ -323,12 +332,11 @@ describe("K18 notify title", () => {
     await later(env, 3 * MINUTE);
     const got = await sub.read(pushes[0].body);
     expect(got).toEqual({ title: "Analysis ready", body: "Tea at 80 °C: “why” $& how", count: 1, item_id: id, kind: "analysis" });
-    expect(Object.keys(got).sort()).toEqual([...CONTRACT.sharedRules.push_payload.fields].sort());
+    expect([...Object.keys(got), "all"].sort()).toEqual([...CONTRACT.sharedRules.push_payload.fields].sort()); // `all` is not there: its group holds this one item
   });
 
   it("K18 notify: blanks at the ends of a title are dropped, a line break or a run of blanks inside is one space; a title of blanks only, or of characters that show nothing, is no title", async () => {
     const { env, ann } = await setup();
-    const { composeNotification } = await import("../src/services/notify");
     const id = await saveText(env, ann.token, "A thought.");
     await runMinute(env);
     const user = (await env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(ann.userId).first()) as any;
@@ -357,7 +365,6 @@ describe("K18 notify title", () => {
 
   it("K18 notify: a byte-order mark (U+FEFF) is a blank — off at the ends of a title, one space among its words; the stored title is not touched", async () => {
     const { env, ann } = await setup();
-    const { composeNotification } = await import("../src/services/notify");
     const id = await saveText(env, ann.token, "A thought.");
     await runMinute(env);
     const user = (await env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(ann.userId).first()) as any;
@@ -380,7 +387,7 @@ describe("K18 notify title", () => {
     await later(env, 3 * MINUTE);
     const first = await sub.read(pushes[0].body);
     expect(first).toEqual({ title: "Analysis ready", body: "Text you saved", count: 1, item_id: plain, kind: "analysis" });
-    expect(Object.keys(first).sort()).toEqual([...CONTRACT.sharedRules.push_payload.fields].sort());
+    expect([...Object.keys(first), "all"].sort()).toEqual([...CONTRACT.sharedRules.push_payload.fields].sort()); // `all` is not there: its group holds this one item
     expect(first.body).not.toMatch(/\{title\}|“”|[.。]/);
     // The same for one whose content could not be fetched.
     const lost = await saveText(env, ann.token, "Another thought.");
@@ -388,13 +395,13 @@ describe("K18 notify title", () => {
     await env.DB.prepare("UPDATE items SET title = '', content_unavailable = 1 WHERE id = ?").bind(lost).run();
     await later(env, 3 * MINUTE);
     const second = await sub.read(pushes[1].body);
-    expect(second).toEqual({ title: "Analysis ready", body: sentence("one_untitled_text", "en"), count: 1, item_id: lost, kind: "analysis" });
+    // The first is still there, not opened: this one is announced as itself, with the sentence about both beside it.
+    expect(second).toEqual({ title: "Analysis ready", body: sentence("one_untitled_text", "en"), count: 1, item_id: lost, kind: "analysis", all: { body: "2 analyses are ready.", count: 2 } });
     expect(second.body).not.toContain(CONTRACT.sharedRules.content_unavailable.en);
   });
 
   it("K18 notify: one item without a title, each of the four kinds, analysis and deep read, zh and en — the heading is word for word the one an item with a title gets, the body is the kind's line", async () => {
     const { env, ann } = await setup();
-    const { composeNotification } = await import("../src/services/notify");
     const user = (await env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(ann.userId).first()) as any;
     const analysed = await saveText(env, ann.token, "A thought.", "Has a title");
     const deep = await saveText(env, ann.token, "Read me closely.", "Has a title");
@@ -421,7 +428,7 @@ describe("K18 notify title", () => {
           const got = (await composeNotification(env, { ...user, lang }, events))!;
           expect(got).toEqual({ title: heading[step][lang], body: body[kind][lang], count: 1, item_id: id, kind: step });
           expect(got.title).toBe(titled.title);
-          expect(Object.keys(got).sort()).toEqual([...CONTRACT.sharedRules.push_payload.fields].sort());
+          expect([...Object.keys(got), "all"].sort()).toEqual([...CONTRACT.sharedRules.push_payload.fields].sort()); // `all` is not there: its group holds this one item
         }
       }
     }
@@ -433,7 +440,6 @@ describe("K18 notify title", () => {
 
   it("K18 notify: an image titled by its file's name, a link titled by its site's name — no title of its own, the body is the kind's line; ready or not read, zh and en; a real title, a text's and a file's are shown", async () => {
     const { env, ann } = await setup();
-    const { composeNotification } = await import("../src/services/notify");
     const user = (await env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(ann.userId).first()) as any;
     const id = await saveText(env, ann.token, "A thought.", "Has a title");
     await runMinute(env);
@@ -475,7 +481,7 @@ describe("K18 notify title", () => {
           await env.DB.prepare("UPDATE items SET kind = ?, title = ?, url = ?, site = ? WHERE id = ?").bind(kind, title, itemUrl, site, id).run();
           const got = (await composeNotification(env, { ...user, lang }, events))!;
           const body = line ? SAID[`one_untitled_${line}`][lang] : title.trim().replace(/\s+/g, " ");
-          expect(got, `${outcome} ${lang} ${kind} ${title}`).toEqual({ title: heading[outcome][lang], body, count: 1, item_id: id, kind: "analysis" });
+          expect(got, `${outcome} ${lang} ${kind} ${title}`).toEqual({ title: heading[outcome][lang], body, count: 1, item_id: id, kind: outcome === "ready" ? "analysis" : "unreadable" });
           expect(got.body).not.toBe("");
           // What the notification says is all that changes: the title in the database is as it was.
           expect((await db(env, "SELECT title FROM items WHERE id = ?", id))[0].title).toBe(title);
@@ -486,7 +492,6 @@ describe("K18 notify title", () => {
 
   it("K18 notify: a deep read of an image titled by its file's name, and of a link titled by its host — the deep-read heading over the kind's line", async () => {
     const { env, ann } = await setup();
-    const { composeNotification } = await import("../src/services/notify");
     const id = await saveText(env, ann.token, "Read me closely.", "A long read");
     await runMinute(env);
     await call(env, "PUT", `/v1/deep-read-queue/${id}`, { token: ann.token });
@@ -503,7 +508,6 @@ describe("K18 notify title", () => {
 
   it("K18 notify: a deep read of one item — with a title, the deep-read heading over the title; without, the same heading over the kind's line; in the user's language", async () => {
     const { env, ann } = await setup();
-    const { composeNotification } = await import("../src/services/notify");
     const id = await saveText(env, ann.token, "Read me closely.", "A long read");
     await runMinute(env);
     await call(env, "PUT", `/v1/deep-read-queue/${id}`, { token: ann.token });
@@ -517,7 +521,7 @@ describe("K18 notify title", () => {
     expect(await composeNotification(env, { ...user, lang: "zh" }, events)).toEqual({ title: "精读好了", body: "你存的文字", count: 1, item_id: id, kind: "deep_read" });
   });
 
-  it("K18 notify: several items, of one kind or mixed, with or without titles — never a `title`", async () => {
+  it("K18 notify: several items of one kind, with or without titles — never a `title`; an analysis and a deep read are two notifications", async () => {
     const { env, ann, sub, pushes } = await setup();
     await saveText(env, ann.token, "First.", "First title");
     const second = await saveText(env, ann.token, "Second.");
@@ -528,7 +532,6 @@ describe("K18 notify title", () => {
     expect(many).toEqual({ body: "2 analyses are ready.", count: 2, item_id: null, kind: "analysis" });
     expect("title" in many).toBe(false);
     // An analysis and a deep read together; two deep reads.
-    const { composeNotification } = await import("../src/services/notify");
     const a = await saveText(env, ann.token, "Third.", "Third title");
     const d = await saveText(env, ann.token, "Fourth.", "Fourth title");
     await runMinute(env);
@@ -536,8 +539,15 @@ describe("K18 notify title", () => {
     await env.DB.prepare("UPDATE deep_read_queue SET status = 'ready' WHERE item_id = ?").bind(d).run();
     const user = (await env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(ann.userId).first()) as any;
     const mixedEvents = [{ item_id: a, step: "analysis" as const }, { item_id: d, step: "deep_read" as const }];
-    expect(await composeNotification(env, user, mixedEvents)).toEqual({ body: "2 analyses and deep reads are ready.", count: 2, item_id: null, kind: "mixed" });
-    expect(await composeNotification(env, { ...user, lang: "zh" }, mixedEvents)).toEqual({ body: "2 条解读和精读好了。", count: 2, item_id: null, kind: "mixed" });
+    // Each its own: the analysis as the one item it is (with the sentence about its group of three), then the deep read.
+    expect(await composeNotifications(env, user, mixedEvents)).toEqual([
+      { title: "Analysis ready", body: "Third title", count: 1, item_id: a, kind: "analysis", all: { body: "3 analyses are ready.", count: 3 } },
+      { title: "Deep read ready", body: "Fourth title", count: 1, item_id: d, kind: "deep_read" },
+    ]);
+    expect((await composeNotifications(env, { ...user, lang: "zh" }, mixedEvents)).map((n) => [n.kind, n.title, n.all?.body])).toEqual([
+      ["analysis", "解读好了", "3 条解读好了。"],
+      ["deep_read", "精读好了", undefined],
+    ]);
     await call(env, "PUT", `/v1/deep-read-queue/${a}`, { token: ann.token });
     await env.DB.prepare("UPDATE deep_read_queue SET status = 'ready' WHERE item_id = ?").bind(a).run();
     const deepEvents = [{ item_id: a, step: "deep_read" as const }, { item_id: d, step: "deep_read" as const }];
@@ -604,7 +614,7 @@ describe("K18 notify unreadable", () => {
     await later(env, 3 * MINUTE);
     expect(pushes).toHaveLength(1);
     const got = await sub.read(pushes[0].body);
-    expect(got).toEqual({ title: "Couldn't read it. Still saved.", body: "A page that never came", count: 1, item_id: id, kind: "analysis" });
+    expect(got).toEqual({ title: "Couldn't read it. Still saved.", body: "A page that never came", count: 1, item_id: id, kind: "unreadable" });
     expect(got.title).toBe(sentence("title_unreadable", "en"));
     neverQuoted(got);
   });
@@ -622,14 +632,13 @@ describe("K18 notify unreadable", () => {
     await later(env, 3 * MINUTE);
     expect(pushes).toHaveLength(1);
     const got = await sub.read(pushes[0].body);
-    expect(got).toEqual({ title: "没读出来，存下的还在", body: "你存的网页", count: 1, item_id: id, kind: "analysis" });
+    expect(got).toEqual({ title: "没读出来，存下的还在", body: "你存的网页", count: 1, item_id: id, kind: "unreadable" });
     expect(got.title).toBe(sentence("title_unreadable", "zh"));
     neverQuoted(got);
   });
 
   it("K18 notify: one unreadable item, with a title and without one for each kind, zh and en — `title` is `title_unreadable`, `body` is the title or the sentence of its kind", async () => {
     const { env, ann } = await setup();
-    const { composeNotification } = await import("../src/services/notify");
     const id = await notFetched(env, ann.token);
     await runMinute(env);
     expect(await unavailable(env, id)).toBe(1);
@@ -646,7 +655,7 @@ describe("K18 notify unreadable", () => {
       await env.DB.prepare("UPDATE items SET title = ?, kind = ? WHERE id = ?").bind(title, kind, id).run();
       for (const lang of ["zh", "en"] as const) {
         const got = (await composeNotification(env, { ...user, lang }, [{ item_id: id, step: "analysis" }]))!;
-        expect(got).toEqual({ title: SAID.title_unreadable[lang], body: key ? SAID[key][lang] : "The page that never came", count: 1, item_id: id, kind: "analysis" });
+        expect(got).toEqual({ title: SAID.title_unreadable[lang], body: key ? SAID[key][lang] : "The page that never came", count: 1, item_id: id, kind: "unreadable" });
         neverQuoted(got);
       }
     }
@@ -687,13 +696,12 @@ describe("K18 notify unreadable", () => {
     await later(env, 3 * MINUTE);
     expect(pushes).toHaveLength(1);
     const got = await sub.read(pushes[0].body);
-    expect(got).toEqual({ body: "Couldn't read 3 items. Still saved.", count: 3, item_id: null, kind: "analysis" });
+    expect(got).toEqual({ body: "Couldn't read 3 items. Still saved.", count: 3, item_id: null, kind: "unreadable" });
     expect(got.body).toBe(SAID.many_unreadable.en.replace("{n}", "3"));
     expect("title" in got).toBe(false);
-    const { composeNotification } = await import("../src/services/notify");
     const user = (await env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(ann.userId).first()) as any;
     const ids = (await db(env, "SELECT id FROM items")).map((r: any) => ({ item_id: r.id as string, step: "analysis" as const }));
-    expect(await composeNotification(env, { ...user, lang: "zh" }, ids)).toEqual({ body: "3 条没读出来，存下的还在。", count: 3, item_id: null, kind: "analysis" });
+    expect(await composeNotification(env, { ...user, lang: "zh" }, ids)).toEqual({ body: "3 条没读出来，存下的还在。", count: 3, item_id: null, kind: "unreadable" });
   });
 
   it("K18 notify: an unreadable one the user already opened is left out like any other; with nothing left, nothing is sent", async () => {
@@ -704,7 +712,11 @@ describe("K18 notify unreadable", () => {
     expect((await call(env, "GET", `/v1/items/${seen}`, { token: ann.token })).status).toBe(200);
     await later(env, 3 * MINUTE);
     expect(pushes).toHaveLength(1);
-    expect(await sub.read(pushes[0].body)).toEqual({ title: sentence("title_unreadable", "en"), body: "Nor this", count: 1, item_id: other, kind: "analysis" });
+    // The one opened is not announced, and is still in the section "could not be read" on the page: `all` counts both.
+    expect(await sub.read(pushes[0].body)).toEqual({
+      title: sentence("title_unreadable", "en"), body: "Nor this", count: 1, item_id: other, kind: "unreadable",
+      all: { body: "Couldn't read 2 items. Still saved.", count: 2 },
+    });
     const third = await notFetched(env, ann.token, "A third");
     await runMinute(env);
     expect((await call(env, "GET", `/v1/items/${third}`, { token: ann.token })).status).toBe(200);
@@ -712,9 +724,8 @@ describe("K18 notify unreadable", () => {
     expect(pushes).toHaveLength(1);
   });
 
-  it("K18 notify: the deep-read branch is as it was — a deep read beside an unreadable analysis is announced alone, in the user's language", async () => {
+  it("K18 notify: the deep-read branch is as it was — a deep read beside an unreadable analysis is announced on its own, after the notification that says the other was not read", async () => {
     const { env, ann } = await setup();
-    const { composeNotification } = await import("../src/services/notify");
     const lost = await notFetched(env, ann.token, "Never came");
     const d = await saveText(env, ann.token, "Read me closely.", "A long read");
     await runMinute(env);
@@ -723,19 +734,21 @@ describe("K18 notify unreadable", () => {
     const user = (await env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(ann.userId).first()) as any;
     const events = [{ item_id: lost, step: "analysis" as const }, { item_id: d, step: "deep_read" as const }];
     for (const lang of ["en", "zh"] as const) {
-      const got = await composeNotification(env, { ...user, lang }, events);
-      expect(got).toEqual({ title: SAID.title_deep_read[lang], body: "A long read", count: 1, item_id: d, kind: "deep_read" });
-      neverQuoted(got!);
+      const got = await composeNotifications(env, { ...user, lang }, events);
+      expect(got).toEqual([
+        { title: SAID.title_unreadable[lang], body: "Never came", count: 1, item_id: lost, kind: "unreadable" },
+        { title: SAID.title_deep_read[lang], body: "A long read", count: 1, item_id: d, kind: "deep_read" },
+      ]);
+      for (const note of got) neverQuoted(note);
     }
     // And the unreadable one alone, in Chinese.
-    expect(await composeNotification(env, { ...user, lang: "zh" }, [events[0]])).toEqual({ title: "没读出来，存下的还在", body: "Never came", count: 1, item_id: lost, kind: "analysis" });
+    expect(await composeNotification(env, { ...user, lang: "zh" }, [events[0]])).toEqual({ title: "没读出来，存下的还在", body: "Never came", count: 1, item_id: lost, kind: "unreadable" });
   });
 });
 
 describe("K18 notify unreadable, long title", () => {
   it("K18 notify: the title of the one unreadable item, too long for one message, is cut in the body and ends in …; the heading line stays whole", async () => {
     const { env, ann } = await setup();
-    const { composeNotification } = await import("../src/services/notify");
     const id = await saveText(env, ann.token, "Nothing came back for this long one.");
     const long = "𠀀".repeat(1200);
     await env.DB.prepare("UPDATE items SET content_unavailable = 1, title = ? WHERE id = ?").bind(long, id).run();
@@ -752,10 +765,258 @@ describe("K18 notify unreadable, long title", () => {
   });
 });
 
+describe("K18 notify numbers", () => {
+  const userOf = async (env: any, id: string) => (await env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(id).first()) as any;
+  const analysis = (id: string) => ({ item_id: id, step: "analysis" as const });
+  /** Saves texts and lets the built-in assistant analyse them all; `lost` ones come out as "could not be read". */
+  async function analysedTexts(env: any, token: string, titles: string[], lost = false): Promise<string[]> {
+    const ids: string[] = [];
+    for (const title of titles) {
+      const id = await saveText(env, token, `Something to say about ${title} (${ids.length}, ${Math.random()}).`, title);
+      if (lost) await env.DB.prepare("UPDATE items SET content_unavailable = 1 WHERE id = ?").bind(id).run();
+      ids.push(id);
+    }
+    const pending = () => db(env, `SELECT id FROM items WHERE analysed_at IS NULL AND id IN (${ids.map(() => "?").join(",")})`, ...ids);
+    for (let i = 0; i < 12 && (await pending()).length > 0; i++) await runMinute(env);
+    expect(await pending()).toHaveLength(0);
+    return ids;
+  }
+  /**
+   * The two numbers as a device gets them: every page of `GET /v1/items?state=today`, sorted by the
+   * contract's two sentences. Nothing here reads the database.
+   */
+  async function onThePage(env: any, token: string): Promise<{ analysed: number; unread: number }> {
+    const items: any[] = [];
+    for (let cursor: string | null = null, first = true; first || cursor; first = false) {
+      const page: any = (await call(env, "GET", `/v1/items?state=today&limit=2${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`, { token })).json;
+      items.push(...page.items);
+      cursor = page.next_cursor;
+    }
+    const sorted = items.filter((x) => x.analysis && x.signal === null && !x.in_queue);
+    return { analysed: sorted.filter((x) => !x.analysis.unavailable).length, unread: sorted.filter((x) => x.analysis.unavailable).length };
+  }
+
+  it("a title too long for one message, with `all` beside it: the whole payload fits, the body ends in …, and one more character would not fit", async () => {
+    const { env, ann } = await setup();
+    const long = "𠀀".repeat(1200);
+    const [, id] = await analysedTexts(env, ann.token, ["Earlier", "Later"]);
+    await env.DB.prepare("UPDATE items SET title = ? WHERE id = ?").bind(long, id).run();
+    const user = await userOf(env, ann.userId);
+    for (const [lang, heading, sentence] of [
+      ["zh", "解读好了", "2 条解读好了。"],
+      ["en", "Analysis ready", "2 analyses are ready."],
+    ] as const) {
+      // Two in the group, one of them in this batch: the notification is about that one and carries `all`.
+      const got = (await composeNotification(env, { ...user, lang }, [analysis(id)]))!;
+      const m = got.body.match(/^(.*)…$/u)!;
+      expect(m, lang).not.toBeNull();
+      expect(long.startsWith(m[1]), lang).toBe(true);
+      expect(m[1].length % 2, lang).toBe(0); // no character cut in half
+      expect(got, lang).toEqual({ title: heading, body: got.body, count: 1, item_id: id, kind: "analysis", all: { body: sentence, count: 2 } });
+      // The size is that of the message as it is sent, `all` in it; as much of the title as fits.
+      expect(enc.encode(JSON.stringify(got)).length, lang).toBeLessThanOrEqual(PUSH_MESSAGE_MAX_BYTES);
+      expect(enc.encode(JSON.stringify({ ...got, body: m[1] + "𠀀…" })).length, lang).toBeGreaterThan(PUSH_MESSAGE_MAX_BYTES);
+    }
+  });
+
+  it("a title of only U+3164, U+2800 or a variation selector on its own is a title of its own: the body is that character, not the item's kind", async () => {
+    const { env, ann } = await setup();
+    const [id] = await analysedTexts(env, ann.token, ["Shows nothing"]);
+    const user = await userOf(env, ann.userId);
+    for (const title of ["\u3164", "\u2800", "\ufe0f"]) {
+      await env.DB.prepare("UPDATE items SET title = ? WHERE id = ?").bind(title, id).run();
+      for (const [lang, heading] of [["zh", "解读好了"], ["en", "Analysis ready"]] as const) {
+        const got = await composeNotification(env, { ...user, lang }, [analysis(id)]);
+        expect(got, `U+${title.codePointAt(0)!.toString(16)} ${lang}`).toEqual({ title: heading, body: title, count: 1, item_id: id, kind: "analysis" });
+        expect(got!.body).not.toBe(CONTRACT.sharedRules.notifications.one_untitled_text[lang]);
+      }
+    }
+  });
+
+  it("(a) two analyses are there, not marked, and one more is ready — the notification is about that one, and `all` says three", async () => {
+    const { env, ann, sub, pushes } = await setup();
+    await analysedTexts(env, ann.token, ["First", "Second"]);
+    await later(env, 3 * MINUTE);
+    expect(await sub.read(pushes[0].body)).toEqual({ body: "2 analyses are ready.", count: 2, item_id: null, kind: "analysis" });
+    const [third] = await analysedTexts(env, ann.token, ["Third"]);
+    await later(env, 3 * MINUTE);
+    expect(pushes).toHaveLength(2);
+    expect(await sub.read(pushes[1].body)).toEqual({ title: "Analysis ready", body: "Third", count: 1, item_id: third, kind: "analysis", all: { body: "3 analyses are ready.", count: 3 } });
+    // Nothing is kept about what was sent: the batch table is empty again and no other table knows.
+    expect(await db(env, "SELECT user_id FROM notify_batches")).toHaveLength(0);
+  });
+
+  it("(a) the only one of its group: no `all`; two or more of the batch: the sentence with the group's number and no `all`", async () => {
+    const { env, ann } = await setup();
+    const user = await userOf(env, ann.userId);
+    const [one] = await analysedTexts(env, ann.token, ["Only"]);
+    expect(await composeNotifications(env, user, [analysis(one)])).toEqual([{ title: "Analysis ready", body: "Only", count: 1, item_id: one, kind: "analysis" }]);
+    const [two, three] = await analysedTexts(env, ann.token, ["Two", "Three"]);
+    // Two of the batch count, three are in the group: the number is the group's.
+    expect(await composeNotifications(env, user, [analysis(two), analysis(three)])).toEqual([{ body: "3 analyses are ready.", count: 3, item_id: null, kind: "analysis" }]);
+    expect(await composeNotifications(env, { ...user, lang: "zh" }, [analysis(two), analysis(three)])).toEqual([{ body: "3 条解读好了。", count: 3, item_id: null, kind: "analysis" }]);
+  });
+
+  it("(b) one the user opened and did not mark is still counted; a new one the user already opened is not announced", async () => {
+    const { env, ann, sub, pushes } = await setup();
+    const [opened] = await analysedTexts(env, ann.token, ["Opened, not marked"]);
+    await later(env, 3 * MINUTE);
+    expect(pushes).toHaveLength(1);
+    expect((await call(env, "GET", `/v1/items/${opened}`, { token: ann.token })).status).toBe(200);
+    expect((await db(env, "SELECT viewed_at FROM items WHERE id = ?", opened))[0].viewed_at).not.toBeNull();
+    const [fresh] = await analysedTexts(env, ann.token, ["Fresh"]);
+    await later(env, 3 * MINUTE);
+    expect(pushes).toHaveLength(2);
+    expect(await sub.read(pushes[1].body)).toEqual({ title: "Analysis ready", body: "Fresh", count: 1, item_id: fresh, kind: "analysis", all: { body: "2 analyses are ready.", count: 2 } });
+    // The new one opened before its notification is due: nothing goes out, though the group now holds three.
+    const [seen] = await analysedTexts(env, ann.token, ["Seen at once"]);
+    expect((await call(env, "GET", `/v1/items/${seen}`, { token: ann.token })).status).toBe(200);
+    await later(env, 3 * MINUTE);
+    expect(pushes).toHaveLength(2);
+    expect(await onThePage(env, ann.token)).toEqual({ analysed: 3, unread: 0 });
+  });
+
+  it("(b) marked, or put in the deep-read queue: out of the group and out of the number", async () => {
+    const { env, ann } = await setup();
+    const user = await userOf(env, ann.userId);
+    const [marked, queued, plain, fresh] = await analysedTexts(env, ann.token, ["Marked", "Queued", "Plain", "Fresh"]);
+    expect((await call(env, "PUT", `/v1/deep-read-queue/${queued}`, { token: ann.token })).status).toBeLessThan(300);
+    await env.DB.prepare("UPDATE items SET signal = 'useful' WHERE id = ?").bind(marked).run();
+    expect(await composeNotifications(env, user, [analysis(fresh)])).toEqual([{ title: "Analysis ready", body: "Fresh", count: 1, item_id: fresh, kind: "analysis", all: { body: "2 analyses are ready.", count: 2 } }]);
+    // Neither is announced when it is the batch's own.
+    expect(await composeNotifications(env, user, [analysis(marked), analysis(queued)])).toEqual([]);
+    expect(plain).toBeTruthy();
+    expect(await onThePage(env, ann.token)).toEqual({ analysed: 2, unread: 0 });
+  });
+
+  it("(c) what a daily digest has taken is not in today's list: not counted, and not announced", async () => {
+    const { env, ann } = await setup();
+    const user = await userOf(env, ann.userId);
+    const [taken, also, fresh] = await analysedTexts(env, ann.token, ["Taken", "Taken too", "Fresh"]);
+    await env.DB.prepare("UPDATE items SET digest_day = '2026-12-06' WHERE id IN (?, ?)").bind(taken, also).run();
+    expect(await composeNotifications(env, user, [analysis(fresh)])).toEqual([{ title: "Analysis ready", body: "Fresh", count: 1, item_id: fresh, kind: "analysis" }]);
+    expect(await composeNotifications(env, user, [analysis(taken), analysis(also)])).toEqual([]);
+    expect(await composeNotifications(env, user, [analysis(taken), analysis(fresh)])).toEqual([{ title: "Analysis ready", body: "Fresh", count: 1, item_id: fresh, kind: "analysis" }]);
+    // An archived one neither.
+    await env.DB.prepare("UPDATE items SET digest_day = NULL, archived_at = 1 WHERE id = ?").bind(also).run();
+    expect(await composeNotifications(env, user, [analysis(fresh)])).toEqual([{ title: "Analysis ready", body: "Fresh", count: 1, item_id: fresh, kind: "analysis" }]);
+    expect(await onThePage(env, ann.token)).toEqual({ analysed: 1, unread: 0 });
+  });
+
+  it("(d) those that could not be read are not in N; they are M, and M is the page's section, not the batch's number", async () => {
+    const { env, ann, sub, pushes } = await setup();
+    const user = await userOf(env, ann.userId);
+    // A batch of one ready and one that could not be read: only the ready one goes out, and N is one.
+    const [good] = await analysedTexts(env, ann.token, ["Ready"]);
+    const [lost] = await analysedTexts(env, ann.token, ["Never came"], true);
+    await later(env, 3 * MINUTE);
+    expect(pushes).toHaveLength(1);
+    expect(await sub.read(pushes[0].body)).toEqual({ title: "Analysis ready", body: "Ready", count: 1, item_id: good, kind: "analysis" });
+    // Then a batch of one that could not be read: it is announced as itself, and `all` counts the earlier one too.
+    const [lostToo] = await analysedTexts(env, ann.token, ["Nor this"], true);
+    await later(env, 3 * MINUTE);
+    expect(pushes).toHaveLength(2);
+    expect(await sub.read(pushes[1].body)).toEqual({
+      title: "Couldn't read it. Still saved.", body: "Nor this", count: 1, item_id: lostToo, kind: "unreadable",
+      all: { body: "Couldn't read 2 items. Still saved.", count: 2 },
+    });
+    // Two of a batch that could not be read: the sentence with M, no `all`. In Chinese too.
+    expect(await composeNotifications(env, user, [analysis(lost), analysis(lostToo)])).toEqual([{ body: "Couldn't read 2 items. Still saved.", count: 2, item_id: null, kind: "unreadable" }]);
+    expect(await composeNotifications(env, { ...user, lang: "zh" }, [analysis(lostToo)])).toEqual([
+      { title: "没读出来，存下的还在", body: "Nor this", count: 1, item_id: lostToo, kind: "unreadable", all: { body: "2 条没读出来，存下的还在。", count: 2 } },
+    ]);
+    // Two more ready: N is three, and the two unreadable ones are not in it.
+    const [b, c] = await analysedTexts(env, ann.token, ["Second ready", "Third ready"]);
+    expect(await composeNotifications(env, user, [analysis(b), analysis(c), analysis(lostToo)])).toEqual([{ body: "3 analyses are ready.", count: 3, item_id: null, kind: "analysis" }]);
+    expect(await onThePage(env, ann.token)).toEqual({ analysed: 3, unread: 2 });
+  });
+
+  it("(e) an analysis and a deep read in one batch — two notifications are sent, each with its own `kind`", async () => {
+    const { env, ann, sub, pushes } = await setup();
+    const worker = (await builtinActor(env, ann.userId, "worker"))!;
+    await env.DB.prepare("UPDATE assistants SET steps = '[\"analysis\",\"digest\",\"deep_read\"]' WHERE id = ?").bind(worker.assistantId).run();
+    await env.DB.prepare("UPDATE users SET role_deep_read = ? WHERE id = ?").bind(worker.assistantId, ann.userId).run();
+    const actor = (await builtinActor(env, ann.userId, "worker"))!;
+    const [deep] = await analysedTexts(env, ann.token, ["A long read"]);
+    await later(env, 3 * MINUTE);
+    expect(pushes).toHaveLength(1);
+    await call(env, "PUT", `/v1/deep-read-queue/${deep}`, { token: ann.token });
+    const c = await claimWork(env, actor, "deep_read");
+    await submitResults(env, actor, c.claim_id!, [{ kind: "deep_read", item_id: deep, read: "It says…", found: "Also…", questions: [] }], undefined, "en");
+    const [fresh] = await analysedTexts(env, ann.token, ["Fresh"]);
+    await later(env, 3 * MINUTE);
+    expect(pushes).toHaveLength(3);
+    expect(await Promise.all(pushes.slice(1).map((p) => sub.read(p.body)))).toEqual([
+      { title: "Analysis ready", body: "Fresh", count: 1, item_id: fresh, kind: "analysis" },
+      { title: "Deep read ready", body: "A long read", count: 1, item_id: deep, kind: "deep_read" },
+    ]);
+    // Several deep reads: their number in the batch, never an `all`.
+    const user = await userOf(env, ann.userId);
+    await call(env, "PUT", `/v1/deep-read-queue/${fresh}`, { token: ann.token });
+    await env.DB.prepare("UPDATE deep_read_queue SET status = 'ready'").run();
+    expect(await composeNotifications(env, user, [{ item_id: deep, step: "deep_read" }, { item_id: fresh, step: "deep_read" }])).toEqual([{ body: "2 deep reads are ready.", count: 2, item_id: null, kind: "deep_read" }]);
+  });
+
+  it("(e) a device the push service reports gone at the first of two notifications is not sent the second", async () => {
+    const { env, ann, pushes } = await setup(() => 410);
+    const [a, d] = await analysedTexts(env, ann.token, ["An analysis", "A long read"]);
+    await call(env, "PUT", `/v1/deep-read-queue/${d}`, { token: ann.token });
+    await env.DB.prepare("UPDATE deep_read_queue SET status = 'ready' WHERE item_id = ?").bind(d).run();
+    await env.DB.prepare("UPDATE notify_batches SET events = json_insert(events, '$[#]', json_object('item_id', ?, 'step', 'deep_read'))").bind(d).run();
+    await later(env, 3 * MINUTE);
+    expect(a).toBeTruthy();
+    expect(pushes).toHaveLength(1);
+    expect(await db(env, "SELECT device_id FROM push_targets")).toHaveLength(0);
+  });
+
+  it("(f) THE GATE: in one database, N and M are the numbers `GET /v1/items?state=today` gives when it is sorted by the contract's two sentences", async () => {
+    const { env, ann } = await setup();
+    const user = await userOf(env, ann.userId);
+    const plain = await analysedTexts(env, ann.token, ["Plain one", "Plain two", "Plain three"]);
+    const [opened, marked, queued, taken, archived] = await analysedTexts(env, ann.token, ["Opened", "Marked", "Queued", "Taken by the digest", "Archived"]);
+    const lost = await analysedTexts(env, ann.token, ["Never came", "Nor this", "Unread and marked", "Unread and taken"], true);
+    expect((await call(env, "GET", `/v1/items/${opened}`, { token: ann.token })).status).toBe(200);
+    expect((await call(env, "GET", `/v1/items/${lost[1]}`, { token: ann.token })).status).toBe(200);
+    expect((await call(env, "PUT", `/v1/deep-read-queue/${queued}`, { token: ann.token })).status).toBeLessThan(300);
+    await env.DB.prepare("UPDATE items SET signal = 'useful' WHERE id IN (?, ?)").bind(marked, lost[2]).run();
+    await env.DB.prepare("UPDATE items SET digest_day = '2026-12-06' WHERE id IN (?, ?)").bind(taken, lost[3]).run();
+    await env.DB.prepare("UPDATE items SET archived_at = 1 WHERE id = ?").bind(archived).run();
+    // Another account's items are nobody else's number.
+    const bo = await signIn(env, "bo@example.com");
+    await analysedTexts(env, bo.token, ["Bo's own", "Bo's other"]);
+    // One that is saved and not analysed yet is in the list and in neither number.
+    const waiting = await saveText(env, ann.token, "Not analysed yet.", "Still waiting");
+
+    const page = await onThePage(env, ann.token);
+    expect(page).toEqual({ analysed: 4, unread: 2 }); // three plain and the opened one; two unread
+    // N: the sentence of two of the batch, and `all` beside one of the batch.
+    const [many] = await composeNotifications(env, user, [analysis(plain[0]), analysis(plain[1])]);
+    expect(many.count).toBe(page.analysed);
+    expect(many.body).toBe(`${page.analysed} analyses are ready.`);
+    const [one] = await composeNotifications(env, user, [analysis(plain[2])]);
+    expect(one.all).toEqual({ body: `${page.analysed} analyses are ready.`, count: page.analysed });
+    // M: the same, for those that could not be read.
+    const [oneLost] = await composeNotifications(env, user, [analysis(lost[0])]);
+    expect(oneLost.kind).toBe("unreadable");
+    expect(oneLost.all).toEqual({ body: `Couldn't read ${page.unread} items. Still saved.`, count: page.unread });
+    // Each change on the page is the same change in the number, with nothing written anywhere else.
+    await env.DB.prepare("UPDATE items SET signal = 'useful' WHERE id = ?").bind(plain[0]).run();
+    for (let i = 0; i < 12 && (await db(env, "SELECT 1 FROM items WHERE id = ? AND analysed_at IS NULL", waiting)).length > 0; i++) await runMinute(env);
+    const then = await onThePage(env, ann.token);
+    expect(then).toEqual({ analysed: 4, unread: 2 }); // one marked, one newly analysed
+    expect((await composeNotifications(env, user, [analysis(waiting)]))[0].all?.count).toBe(then.analysed);
+    await env.DB.prepare("UPDATE items SET signal = 'useful' WHERE id IN (?, ?, ?)").bind(plain[1], plain[2], opened).run();
+    expect(await onThePage(env, ann.token)).toEqual({ analysed: 1, unread: 2 });
+    expect(await composeNotifications(env, user, [analysis(waiting)])).toEqual([{ title: "Analysis ready", body: "Still waiting", count: 1, item_id: waiting, kind: "analysis" }]);
+    // No table keeps what was notified: the schema has none but the batch that is waiting.
+    const tables = (await db(env, "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '%notif%'")).map((r: any) => r.name);
+    expect(tables).toEqual(["notify_batches"]);
+  });
+});
+
 describe("K18 notify payload", () => {
   it("K18 notify: `body` is never empty, in any layout — a device that shows only the app's name and `body` still says something", async () => {
     const { env, ann } = await setup();
-    const { composeNotification } = await import("../src/services/notify");
     const save = async (title: string, lost = false) => {
       const id = await saveText(env, ann.token, `Something to say about ${title}.`, title);
       if (lost) await env.DB.prepare("UPDATE items SET content_unavailable = 1 WHERE id = ?").bind(id).run();
@@ -775,14 +1036,17 @@ describe("K18 notify payload", () => {
     const retitle = (id: string, title: string, kind = "text") => env.DB.prepare("UPDATE items SET title = ?, kind = ? WHERE id = ?").bind(title, kind, id).run();
     let layouts = 0;
     /** Composes in both languages and says what the layout must be; `body` has something other than blanks in it. */
-    const says = async (what: string, events: { item_id: string; step: "analysis" | "deep_read" }[], count: number, titled: boolean) => {
+    const says = async (what: string, events: { item_id: string; step: "analysis" | "deep_read" }[], count: number, titled: boolean, notifications = 1) => {
       for (const lang of ["zh", "en"] as const) {
-        const got = await composeNotification(env, { ...user, lang }, events);
-        expect(got, what).not.toBeNull();
-        expect(got!.count, what).toBe(count);
-        expect("title" in got!, what).toBe(titled);
-        expect(typeof got!.body, what).toBe("string");
-        expect(got!.body.trim(), `${what} (${lang})`).not.toBe("");
+        const notes = await composeNotifications(env, { ...user, lang }, events);
+        expect(notes, what).toHaveLength(notifications);
+        for (const got of notes) {
+          expect(got.count, what).toBe(count);
+          expect("title" in got, what).toBe(titled);
+          expect(typeof got.body, what).toBe("string");
+          expect(got.body.trim(), `${what} (${lang})`).not.toBe("");
+          if (got.all) expect(got.all.body.trim(), `${what} (${lang}) all`).not.toBe("");
+        }
       }
       layouts++;
     };
@@ -818,7 +1082,8 @@ describe("K18 notify payload", () => {
     // Several that are ready: no heading line, the sentence with their number.
     await says("several analyses", [analysis(a), analysis(b)], 2, false);
     await says("several deep reads", [deepRead(d1), deepRead(d2)], 2, false);
-    await says("analyses and deep reads", [analysis(a), deepRead(d1)], 2, false);
+    // An analysis and a deep read: two notifications, each about its one item.
+    await says("an analysis and a deep read", [analysis(a), deepRead(d1)], 1, true, 2);
 
     // Nothing readable left: one unreadable (titled, by kind, cut), then several.
     await says("one unreadable, titled", [analysis(u1)], 1, true);
@@ -838,6 +1103,6 @@ describe("K18 notify payload", () => {
 
   it("K18 notify: the payload has exactly the fields the contract names", async () => {
     const { CONTRACT } = await import("../src/generated/contract");
-    expect(CONTRACT.sharedRules.push_payload.fields).toEqual(["body", "count", "item_id", "kind", "title"]);
+    expect(CONTRACT.sharedRules.push_payload.fields).toEqual(["all", "body", "count", "item_id", "kind", "title"]);
   });
 });

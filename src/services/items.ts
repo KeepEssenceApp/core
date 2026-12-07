@@ -94,6 +94,23 @@ export function signature(names: Names, id: string | null, submittedByUser = fal
   return { id: id ?? "", name: (id && names.get(id)) || "", ...(submittedByUser ? { submitted_by_user: true } : {}) };
 }
 
+/**
+ * The two sentences the built-in assistant used to store as the `summary` of an item it gave up
+ * on. They are still in the rows of that time; nothing rewrites them.
+ */
+const OLD_COULD_NOT_READ = new Set(["内容读不出来", "Content could not be read"]);
+
+/**
+ * What a person reads as the `summary` of an analysis that says the item could not be read: the
+ * one sentence of the contract (`content_unavailable`), unless an assistant wrote words of its
+ * own, which are shown as they are. A stored summary that is one of the two old sentences counts
+ * as none.
+ */
+export function unreadableSummary(stored: string | null | undefined, lang: Lang): string {
+  const own = stored ?? "";
+  return own && !OLD_COULD_NOT_READ.has(own) ? own : sharedText("content_unavailable", lang);
+}
+
 /** Whether a title has a character in it that shows something; written once, in `pagerules.ts`. */
 export { titleShows };
 
@@ -155,7 +172,7 @@ export function analysisView(row: ItemJoined, names: Names, lang: Lang) {
   if (row.a_assistant_id === null) return null;
   const base = { assistant: signature(names, row.a_assistant_id), created_at: iso(row.a_created_at) };
   if (row.a_unavailable) {
-    return { unavailable: true, summary: row.a_summary || sharedText("content_unavailable", lang), ...base };
+    return { unavailable: true, summary: unreadableSummary(row.a_summary, lang), ...base };
   }
   const fact = row.a_key_fact ?? "";
   return {
