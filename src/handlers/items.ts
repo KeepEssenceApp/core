@@ -1,9 +1,10 @@
 // Saving, and everything a reading client does with items.
 import { DAY, MINUTE, now } from "../clock";
+import { CONTRACT } from "../generated/contract";
 import { LIMITS, num, type Env } from "../env";
 import { err } from "../errors";
 import { NO_CONTENT, ok, type Cx, type Handler, type ItemRow, type Result } from "../types";
-import { decodeCursor, encodeCursor, firstSentence, iso, newId, parseJson, sha256Hex, truncate } from "../util";
+import { charLen, decodeCursor, encodeCursor, firstSentence, iso, newId, parseJson, sha256Hex, truncate } from "../util";
 import { listAssistants } from "../services/accounts";
 import { assetText, deleteIfUnreferenced, hasRoom, isTextType, refStatement, storageOf, type AssetRow } from "../services/assets";
 import { keepHandledLines } from "../services/digests";
@@ -23,6 +24,8 @@ import {
   itemView,
   liveItem,
   maxExpiryDays,
+  filesOfItem,
+  picturesOf,
   namesOf,
   OPENING_CHARS,
   sharedText,
@@ -71,24 +74,177 @@ const REFUSED_REASON: Record<keyof typeof REFUSED, RefusedReason> = { address: "
 const refused = (why: keyof typeof REFUSED) => because(REFUSED_REASON[why], err("bad_request", REFUSED[why].zh, REFUSED[why].en));
 const noRoom = (kind: "image" | "file") => because("no_room", err("bad_request", NO_ROOM[kind].zh, NO_ROOM[kind].en));
 
-function saveResult(cx: Cx, status: "saved" | "duplicate", itemId: string, key: string, imageStored?: boolean) {
+/** The four types a picture of an item may have: the image types among those a file may have at all. */
+const PICTURE_TYPES: readonly string[] = (CONTRACT.enums.AssetType as readonly string[]).filter((type) => type.startsWith("image/"));
+
+/**
+ * What is heard for a file that was sent as a picture of an item and is not an image (`attachment_ids`,
+ * POST /v1/items/{id}/attachments). Shown after the client's own "Not saved: ", like the sentences above.
+ */
+const NOT_A_PICTURE = { zh: "这不是图片，加不进这一条。", en: "This isn’t an image, so it can’t be added to the item." };
+const notAPicture = () => because("wrong_type", err("bad_request", NOT_A_PICTURE.zh, NOT_A_PICTURE.en));
+
+/** What SQLite says when a picture's row is written for a file, or for an item, that went a moment before. */
+const NO_PICTURE_FILE = "NOT NULL constraint failed: item_attachments.user_id";
+const NO_PICTURE_ITEM = "NOT NULL constraint failed: item_attachments.item_id";
+/** And when a fingerprint's row is written for an item that did not take the text. */
+const NO_CLIP_ITEM = "NOT NULL constraint failed: clip_keys.item_id";
+
+interface SaveBody {
+  kind: ItemRow["kind"];
+  url?: string;
+  title?: string;
+  text?: string;
+  asset_id?: string;
+  entry?: string;
+  clip_key?: string;
+  attachment_ids?: string[];
+}
+
+function saveResult(cx: Cx, status: "saved" | "duplicate", itemId: string, key: string, more: { imageStored?: boolean; clip?: "wanted" | "already"; attachTo?: string } = {}) {
   return {
     status,
     item_id: itemId,
     message_key: key,
     message: sharedText(`save_messages.${key}`, cx.lang),
-    ...(imageStored === undefined ? {} : { image_stored: imageStored }),
+    ...(more.imageStored === undefined ? {} : { image_stored: more.imageStored }),
+    ...(more.clip ? { clip: more.clip } : {}),
+    ...(more.attachTo ? { attach_to: more.attachTo } : {}),
   };
+}
+
+/** The key under which the same words are the same text: a text item has it in `url_key`, a copied text in `clip_text_key`. */
+async function wordsKey(text: string): Promise<string> {
+  return `text:${await sha256Hex(text.trim().replace(/\s+/g, " "))}`;
+}
+
+/**
+ * Statement: the fingerprint of a text (`x-shared-rules.clip_key`, over the string as it was received) is remembered
+ * with the item that holds the text. Neither the fingerprint nor the text goes anywhere else: not into a log, not
+ * into the sentence of an error.
+ */
+async function rememberClip(env: Env, userId: string, text: string, itemId: string, t: number): Promise<D1PreparedStatement> {
+  return env.DB.prepare(
+    `INSERT INTO clip_keys (user_id, clip_key, item_id, created_at) VALUES (?, ?, ?, ?)
+     ON CONFLICT (user_id, clip_key) DO UPDATE SET item_id = excluded.item_id, created_at = excluded.created_at`,
+  ).bind(userId, await sha256Hex(text), itemId, t);
+}
+
+/** Has the core seen this fingerprint, and is the item it was remembered with still living? */
+async function clipSeen(env: Env, userId: string, clipKey: string): Promise<boolean> {
+  const row = await env.DB.prepare(
+    `SELECT 1 AS seen FROM clip_keys c JOIN items i ON i.id = c.item_id AND i.user_id = c.user_id
+     WHERE c.user_id = ? AND c.clip_key = ? AND i.archived_at IS NULL`,
+  )
+    .bind(userId, clipKey)
+    .first();
+  return !!row;
+}
+
+/** Is this the item the last final answer to the calling device named, and is that answer inside the window? */
+function namedLast(cx: Cx, itemId: string, t: number): boolean {
+  const d = cx.device!;
+  return d.last_save_item_id === itemId && d.last_save_at != null && t - d.last_save_at <= LIMITS.attach_window_minutes * MINUTE;
+}
+
+/**
+ * A file that is to be a picture of an item, read as it is now: there, its bytes arrived, counted or countable, and
+ * an image. Each fault is the 400 a save gives for the same fault of its own file, with the same short reason.
+ * Whether the quota has room for it is asked apart (`hasRoom`): several may be asked about at once.
+ */
+async function pictureFile(env: Env, userId: string, assetId: string): Promise<AssetRow> {
+  const asset = await env.DB.prepare("SELECT * FROM assets WHERE id = ? AND user_id = ?").bind(assetId, userId).first<AssetRow>();
+  if (!asset) throw refused("gone");
+  if (asset.status === "pending") throw refused("pending");
+  if (asset.status === "over_quota") throw noRoom("image");
+  if (!PICTURE_TYPES.includes(asset.content_type)) throw notAPicture();
+  return asset;
+}
+
+/**
+ * Statements: one picture of an item, and its reference to the file. The row takes its owner from the file's row and
+ * its item from the item's row as they are when the batch runs: a file that is gone or an item that is no longer
+ * living gives NULL, the column refuses it, and the batch as a whole writes nothing (as for an item's own file, above).
+ */
+function pictureStatements(env: Env, userId: string, itemId: string, assetId: string, t: number, itemIsNew = false): D1PreparedStatement[] {
+  const item = itemIsNew ? "?" : "(SELECT id FROM items WHERE id = ? AND user_id = ? AND archived_at IS NULL)";
+  return [
+    env.DB.prepare(
+      `INSERT INTO item_attachments (item_id, user_id, asset_id, created_at)
+       VALUES (${item}, (SELECT user_id FROM assets WHERE id = ? AND user_id = ? AND status = 'stored'), ?, ?)`,
+    ).bind(...(itemIsNew ? [itemId] : [itemId, userId]), assetId, userId, assetId, t),
+    refStatement(env, userId, assetId, 1),
+  ];
+}
+
+/** Statements: a new item's row, its source tag and its count. `owner` is SQL for the row's `user_id`, with its binds. */
+function itemStatements(
+  cx: Cx,
+  row: { id: string; kind: ItemRow["kind"]; url: string | null; key: string | null; title: string; titleFrom: "client" | "derived"; text: string; assetId: string | null; entry?: string; fetch: boolean },
+  t: number,
+  owner: { sql: string; binds: unknown[] } = { sql: "?", binds: [cx.user!.id] },
+): D1PreparedStatement[] {
+  const env = cx.env;
+  const user = cx.user!;
+  const source = cx.device!.client + (row.entry ? "/" + row.entry.replace(/[^\w.-]/g, "").slice(0, 40) : "");
+  const days = LIMITS.item_expiry_default_days;
+  return [
+    env.DB.prepare(
+      `INSERT INTO items (id, user_id, kind, url, url_key, title, title_from, site, opening, body, asset_id, source, content_unavailable,
+         fetch_state, expiry_days, expires_at, hard_expires_at, created_at)
+       VALUES (?, ${owner.sql}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(
+      row.id,
+      ...owner.binds,
+      row.kind,
+      row.url,
+      row.key,
+      row.title,
+      row.titleFrom,
+      defaultSite(row.url),
+      truncate(row.text, OPENING_CHARS),
+      row.text || null,
+      row.assetId,
+      source,
+      0,
+      row.fetch ? "pending" : "none",
+      days,
+      t + days * DAY,
+      t + LIMITS.item_expiry_max_days * DAY,
+      t,
+    ),
+    env.DB.prepare("INSERT INTO item_tags (item_id, user_id, kind, value, set_by) VALUES (?, ?, 'source', ?, 'core')").bind(row.id, user.id, source),
+    countStatement(env, user, "saved", source, t),
+  ];
 }
 
 async function save(cx: Cx, answer: Answer): Promise<Result> {
   const env = cx.env;
   const user = cx.user!;
-  const b = cx.body as { kind: ItemRow["kind"]; url?: string; title?: string; text?: string; asset_id?: string; entry?: string };
+  const b = cx.body as SaveBody;
   const t = now();
+  // A field sent with a kind it does not go with: nothing is written (r7.7). Neither sentence carries the value.
+  if (b.clip_key !== undefined && b.kind !== "link") {
+    throw err("bad_request", "clip_key 只能和 kind: link 一起发。", "`clip_key` goes only with `kind: link`.");
+  }
+  if (b.attachment_ids !== undefined && b.kind !== "link" && b.kind !== "text") {
+    throw err("bad_request", "attachment_ids 只能和 kind: link 或 text 一起发。", "`attachment_ids` goes only with `kind: link` or `kind: text`.");
+  }
   if (b.url !== undefined && !/^https?:\/\//i.test(b.url)) {
     throw because("bad_address", err("bad_request", "网址必须以 http:// 或 https:// 开头。", "The address must start with http:// or https://."));
   }
+  // The same thing saved again: nothing is added, the pictures of the request neither. What the answer says besides:
+  // whether the copied text is wanted, and, for a press that repeats the device's last one and has nothing new to
+  // save, that a picture of the screen may be added to the item (`attach_to`). A text's fingerprint is remembered
+  // with the item that holds its words, here too.
+  const duplicate = async (itemId: string): Promise<Result> => {
+    const clip = b.clip_key === undefined ? undefined : (await clipSeen(env, user.id, b.clip_key)) ? "already" : "wanted";
+    const result = ok(saveResult(cx, "duplicate", itemId, "duplicate", { clip, attachTo: clip !== "wanted" && namedLast(cx, itemId, t) ? itemId : undefined }));
+    if (b.kind === "text") await env.DB.batch([await rememberClip(env, user.id, b.text ?? "", itemId, t), answer(result)]);
+    return result;
+  };
+  const living = (column: "url_key" | "clip_text_key", value: string) =>
+    env.DB.prepare(`SELECT id FROM items WHERE user_id = ? AND ${column} = ? AND archived_at IS NULL`).bind(user.id, value).first<{ id: string }>();
   let key: string | null = null;
   if (b.kind === "link") {
     if (!b.url) throw err("bad_request", "存入链接需要 url。", "Saving a link needs `url`.");
@@ -97,16 +253,17 @@ async function save(cx: Cx, answer: Answer): Promise<Result> {
     } catch {
       throw refused("address");
     }
-    const existing = await env.DB.prepare("SELECT id FROM items WHERE user_id = ? AND url_key = ? AND archived_at IS NULL").bind(user.id, key).first<{ id: string }>();
-    if (existing) return ok(saveResult(cx, "duplicate", existing.id, "duplicate"));
+    const existing = await living("url_key", key);
+    if (existing) return duplicate(existing.id);
   }
   let text = (b.text ?? "").trim();
   if (b.kind === "text" && !text) throw err("bad_request", "存入文字需要 text。", "Saving text needs `text`.");
   if (b.kind === "text") {
-    // The same text saved again while the first one still exists is swallowed, like a repeated link (rule B3).
-    key = `text:${await sha256Hex(text.replace(/\s+/g, " "))}`;
-    const existing = await env.DB.prepare("SELECT id FROM items WHERE user_id = ? AND url_key = ? AND archived_at IS NULL").bind(user.id, key).first<{ id: string }>();
-    if (existing) return ok(saveResult(cx, "duplicate", existing.id, "duplicate"));
+    // The same text saved again while the first one still exists is swallowed, like a repeated link (rule B3). So is
+    // a text whose words a living item carries as the text that was copied when it was saved (r7.7).
+    key = await wordsKey(text);
+    const existing = (await living("url_key", key)) ?? (await living("clip_text_key", key));
+    if (existing) return duplicate(existing.id);
   }
   let asset: AssetRow | null = null;
   let imageStored: boolean | undefined;
@@ -135,6 +292,13 @@ async function save(cx: Cx, answer: Answer): Promise<Result> {
       if (fileText) text = truncate(text ? `${text}\n\n${fileText}` : fileText, bodyMaxChars(env));
     }
   }
+  // Pictures saved with a link or a text (r7.7): each is checked as a picture added afterwards is, and one that fails
+  // refuses the whole save. Nothing has been written yet: the link or the text is not saved either.
+  const pictures = b.attachment_ids ?? [];
+  if (new Set(pictures).size !== pictures.length) throw err("bad_request", "attachment_ids 里同一个 id 写了两遍。", "`attachment_ids` names the same id twice.");
+  if (pictures.length > LIMITS.item_attachments_max) throw err("bad_request", `attachment_ids 最多 ${LIMITS.item_attachments_max} 个。`, `\`attachment_ids\` takes at most ${LIMITS.item_attachments_max} ids.`);
+  for (const id of pictures) await pictureFile(env, user.id, id);
+  if (pictures.length > 0 && !hasRoom(await storageOf(env, user.id, pictures))) throw noRoom("image");
 
   const id = newId("itm");
   // A browser sends the page's title, and Xiaohongshu's ends in its own name: not part of what the note is called.
@@ -142,60 +306,46 @@ async function save(cx: Cx, answer: Answer): Promise<Result> {
   const site = defaultSite(b.url);
   const title = clientTitle || firstSentence(text) || (b.kind === "link" ? (site ?? "") : "");
   const fetchNeeded = b.kind === "link" && (!text || !clientTitle);
-  const source = cx.device!.client + (b.entry ? "/" + b.entry.replace(/[^\w.-]/g, "").slice(0, 40) : "");
-  const days = LIMITS.item_expiry_default_days;
+  // A link saved with the fingerprint of a copied text: the text itself comes after this answer when the core has
+  // not seen it (`wanted`), with POST /v1/items/{id}/attachments.
+  const clip = b.clip_key === undefined ? undefined : (await clipSeen(env, user.id, b.clip_key)) ? "already" : "wanted";
   // `image_stored` is there for an image and for a file, and is true: an item is only saved with its bytes.
-  const saved = ok(saveResult(cx, "saved", id, "saved", imageStored), 201);
+  const saved = ok(saveResult(cx, "saved", id, "saved", { imageStored, clip }), 201);
   // The file's row was read above, and since then the file may have been removed (the last item that held it was
   // deleted, or the hourly job took a file nothing referred to). The item must not be written with a file that is
   // gone, and neither must its tag, its count, the key's answer or the reference. So an item that comes with a file
   // takes its owner from the file's row as it is when this batch runs: with no stored row the value is NULL,
   // `items.user_id` refuses it, and the batch as a whole writes nothing. A removal looks at `refs` in its own batch
   // (deleteIfUnreferenced), so either this batch sees the row and takes the reference, or it sees no row and fails.
-  const owner = imageStored ? "(SELECT user_id FROM assets WHERE id = ? AND user_id = ? AND status = 'stored')" : "?";
+  const owner = imageStored
+    ? { sql: "(SELECT user_id FROM assets WHERE id = ? AND user_id = ? AND status = 'stored')", binds: [asset!.id, user.id] }
+    : { sql: "?", binds: [user.id] };
   const statements = [
-    env.DB.prepare(
-      `INSERT INTO items (id, user_id, kind, url, url_key, title, title_from, site, opening, body, asset_id, source, content_unavailable,
-         fetch_state, expiry_days, expires_at, hard_expires_at, created_at)
-       VALUES (?, ${owner}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).bind(
-      id,
-      ...(imageStored ? [asset!.id, user.id] : [user.id]),
-      b.kind,
-      b.url ?? null,
-      key,
-      title,
-      clientTitle ? "client" : "derived",
-      site,
-      truncate(text, OPENING_CHARS),
-      text || null,
-      imageStored ? asset!.id : null,
-      source,
-      0,
-      fetchNeeded ? "pending" : "none",
-      days,
-      t + days * DAY,
-      t + LIMITS.item_expiry_max_days * DAY,
+    ...itemStatements(
+      cx,
+      { id, kind: b.kind, url: b.url ?? null, key, title, titleFrom: clientTitle ? "client" : "derived", text, assetId: imageStored ? asset!.id : null, entry: b.entry, fetch: fetchNeeded },
       t,
+      owner,
     ),
-    env.DB.prepare("INSERT INTO item_tags (item_id, user_id, kind, value, set_by) VALUES (?, ?, 'source', ?, 'core')").bind(id, user.id, source),
-    countStatement(env, user, "saved", source, t),
     // The key's answer goes in with the item: a retry under the same key finds both or neither (core#39).
     answer(saved),
   ];
   if (imageStored) statements.push(refStatement(env, user.id, asset!.id, 1));
+  // The pictures go in after the item, in the order of the request: that order is the order they are listed in.
+  for (const picture of pictures) statements.push(...pictureStatements(env, user.id, id, picture, t, true));
+  if (b.kind === "text") statements.push(await rememberClip(env, user.id, b.text ?? "", id, t));
   try {
     await env.DB.batch(statements);
   } catch (e) {
     // Two saves of the same address at the same moment: the second one is the duplicate.
     if (key && String(e).includes("UNIQUE")) {
-      const existing = await env.DB.prepare("SELECT id FROM items WHERE user_id = ? AND url_key = ? AND archived_at IS NULL").bind(user.id, key).first<{ id: string }>();
-      if (existing) return ok(saveResult(cx, "duplicate", existing.id, "duplicate"));
+      const existing = await living("url_key", key);
+      if (existing) return duplicate(existing.id);
     }
     // The file went between the read and this batch: nothing was written, and the answer is the one a save gets
     // when the file is already gone as it starts. The key is given back by idempotent(), so the client can save
     // again under it once the file is uploaded again.
-    if (imageStored && String(e).includes(NO_OWNER)) throw refused("gone");
+    if ((imageStored && String(e).includes(NO_OWNER)) || String(e).includes(NO_PICTURE_FILE)) throw refused("gone");
     throw e;
   }
   if (fetchNeeded) {
@@ -210,6 +360,8 @@ async function save(cx: Cx, answer: Answer): Promise<Result> {
  * The save, and what became of it on the device's row (`last_save`, core#102). Written when the save itself ran and
  * ended in saved, duplicate or a 400: a repeat under a key that has its answer runs nothing and writes nothing (the
  * time stays the first answer's), and neither does a 429, a 409 (the key is still at work) or a failure of the core.
+ * The kind written is always the kind of the request, also when what failed is one of its pictures: what was
+ * refused is this save.
  */
 export const saveItem: Handler = async (cx) => {
   await rateLimit(cx.env, `save:${cx.device!.id}`, num(cx.env.SAVE_RATE_PER_MINUTE, 120), MINUTE);
@@ -224,6 +376,145 @@ export const saveItem: Handler = async (cx) => {
   } catch (e) {
     const reason = reasonOf(e);
     if (reason) await noteLastSave(cx, { result: "refused", kind, reason });
+    throw e;
+  }
+};
+
+// ---------------------------------------------------------------- a picture or the copied text, for the item just saved
+
+/**
+ * The one gate of POST /v1/items/{id}/attachments: the item is the one the last final answer to this device named,
+ * that answer is inside the window, the item is still living, and it is of a kind that takes what was sent (a
+ * picture: a link or a text; the copied text: a link). Anything else is one 403 with one sentence, which does not
+ * tell whether the item exists. Whether the answer carried `attach_to` is not asked.
+ */
+async function attachable(cx: Cx, picture: boolean, t: number): Promise<ItemRow> {
+  const item = namedLast(cx, cx.path.id, t) ? await liveItem(cx.env, cx.user!.id, cx.path.id) : null;
+  if (!item || !(item.kind === "link" || (picture && item.kind === "text"))) throw err("forbidden");
+  return item;
+}
+
+async function addPicture(cx: Cx, item: ItemRow, assetId: string, answer: Answer, t: number): Promise<Result> {
+  const env = cx.env;
+  const user = cx.user!;
+  const result = (status: "added" | "already" | "full", ids: string[]) => ({ item_id: item.id, status, asset_id: assetId, attachment_ids: ids });
+  const had = await picturesOf(env, user.id, item.id);
+  // A picture the item has is `already`, also when the item has all it can take: `already` comes before `full`.
+  if (had.includes(assetId)) return ok(result("already", had));
+  await pictureFile(env, user.id, assetId);
+  // Not an error: nothing is added and nothing is written on the device's row. The same file can be saved as an
+  // item of its own as it is.
+  if (had.length >= LIMITS.item_attachments_max) return ok(result("full", had));
+  if (!hasRoom(await storageOf(env, user.id, [assetId]))) throw noRoom("image");
+  const added = ok(result("added", [...had, assetId]), 201);
+  try {
+    await env.DB.batch([...pictureStatements(env, user.id, item.id, assetId, t), answer(added)]);
+  } catch (e) {
+    // The same picture sent twice at the same moment: the second one finds it there.
+    if (String(e).includes("UNIQUE")) return ok(result("already", await picturesOf(env, user.id, item.id)));
+    if (String(e).includes(NO_PICTURE_FILE)) throw refused("gone");
+    // The item went between the gate and this batch: what the gate says for an item that is not living.
+    if (String(e).includes(NO_PICTURE_ITEM)) throw err("forbidden");
+    throw e;
+  }
+  await noteLastSave(cx, { result: "attached", kind: "image", itemId: item.id });
+  return added;
+}
+
+/**
+ * The copied text whose fingerprint a save answered `wanted`. It is the second half of that save: whatever becomes of
+ * it, the device's `last_save` stays what the save wrote. The fingerprint is computed again here, over the string as
+ * it was received, and remembered with the item that holds the words.
+ */
+async function addClip(cx: Cx, item: ItemRow, clipText: string, answer: Answer, t: number): Promise<Result> {
+  const env = cx.env;
+  const user = cx.user!;
+  if (!clipText.trim()) throw err("bad_request", "补上的文字是空的。", "The text to add is empty.");
+  if (charLen(clipText) > LIMITS.clip_text_max_chars) {
+    throw err("bad_request", `补上的文字最多 ${LIMITS.clip_text_max_chars} 个字。`, `The text to add must be at most ${LIMITS.clip_text_max_chars} characters.`);
+  }
+  const key = await wordsKey(clipText);
+  const holder = async () =>
+    (await env.DB.prepare("SELECT id FROM items WHERE user_id = ? AND url_key = ? AND archived_at IS NULL").bind(user.id, key).first<{ id: string }>()) ??
+    (await env.DB.prepare("SELECT id FROM items WHERE user_id = ? AND clip_text_key = ? AND archived_at IS NULL").bind(user.id, key).first<{ id: string }>());
+  // A living item holds these words already, as its text or as its copied text: nothing is stored.
+  const already = async (holderId: string): Promise<Result> => {
+    const result = ok({ item_id: item.id, status: "already" });
+    await env.DB.batch([await rememberClip(env, user.id, clipText, holderId, t), answer(result)]);
+    return result;
+  };
+  const held = await holder();
+  if (held) return already(held.id);
+  if (item.clip_text == null && t - item.created_at < LIMITS.attach_window_minutes * MINUTE) {
+    // Into the item just saved. The fingerprint's row takes its item from the item's row as it is once the text is
+    // in: an item that got another text, or went, a moment before gives NULL, the column refuses it, and the batch
+    // as a whole writes nothing, the key's answer neither.
+    const added = ok({ item_id: item.id, status: "added" }, 201);
+    try {
+      await env.DB.batch([
+        env.DB.prepare("UPDATE items SET clip_text = ?, clip_text_key = ? WHERE id = ? AND user_id = ? AND archived_at IS NULL AND clip_text IS NULL").bind(clipText, key, item.id, user.id),
+        env.DB.prepare(
+          `INSERT INTO clip_keys (user_id, clip_key, item_id, created_at)
+           VALUES (?, ?, (SELECT id FROM items WHERE id = ? AND user_id = ? AND archived_at IS NULL AND clip_text_key = ?), ?)
+           ON CONFLICT (user_id, clip_key) DO UPDATE SET item_id = excluded.item_id, created_at = excluded.created_at`,
+        ).bind(user.id, await sha256Hex(clipText), item.id, user.id, key, t),
+        answer(added),
+      ]);
+    } catch (e) {
+      if (!String(e).includes(NO_CLIP_ITEM)) throw e;
+      // The same text sent twice at once (the other request put it in), or the item went: what the gate says then.
+      const other = await holder();
+      if (other) return already(other.id);
+      throw err("forbidden");
+    }
+    return added;
+  }
+  // The item is older than the window, or has a copied text of its own: the words become a text item, saved as
+  // POST /v1/items saves a text.
+  const text = clipText.trim();
+  const id = newId("itm");
+  const added = ok({ item_id: item.id, status: "added", clip_item_id: id }, 201);
+  try {
+    await env.DB.batch([
+      ...itemStatements(cx, { id, kind: "text", url: null, key, title: firstSentence(text), titleFrom: "derived", text, assetId: null, fetch: false }, t),
+      await rememberClip(env, user.id, clipText, id, t),
+      answer(added),
+    ]);
+  } catch (e) {
+    if (String(e).includes("UNIQUE")) {
+      const other = await holder();
+      if (other) return already(other.id);
+    }
+    throw e;
+  }
+  return added;
+}
+
+/**
+ * `POST /v1/items/{id}/attachments`: one picture, or the copied text, for the item this device has just saved. The
+ * body holds exactly one of the two (the contract's schema; both or neither is answered before this runs and writes
+ * nothing). The gate is judged first, inside the key: a repeat under a key that has its answer gets that answer
+ * whatever the gate says by then, and a 400 or a 403 is not kept under the key.
+ *
+ * On the device's row (`last_save`): a picture that went in is `attached`; a picture refused with a 400 after the
+ * gate is `refused` and still names the item, so the device can add to it again; `already`, `full`, a 403 and
+ * everything about the copied text write nothing.
+ */
+export const addItemAttachment: Handler = async (cx) => {
+  await rateLimit(cx.env, `save:${cx.device!.id}`, num(cx.env.SAVE_RATE_PER_MINUTE, 120), MINUTE);
+  const b = cx.body as { asset_id?: string; clip_text?: string };
+  const picture = b.asset_id !== undefined;
+  let passed: string | null = null;
+  try {
+    return await idempotent(cx.env, cx.user!.id, "addItemAttachment", cx.idemKey, async (answer) => {
+      const t = now();
+      const item = await attachable(cx, picture, t);
+      passed = item.id;
+      return picture ? addPicture(cx, item, b.asset_id!, answer, t) : addClip(cx, item, b.clip_text ?? "", answer, t);
+    });
+  } catch (e) {
+    const reason = picture && passed ? reasonOf(e) : null;
+    if (reason) await noteLastSave(cx, { result: "refused", kind: "image", reason, itemId: passed! });
     throw e;
   }
 };
@@ -267,10 +558,10 @@ export const searchItems: Handler = async (cx) => {
 
 async function detail(cx: Cx, id: string) {
   const [row, tags] = await cx.env.DB.batch<any>([
-    cx.env.DB.prepare(`SELECT ${ITEM_SELECT}, i.body, i.recognized_text ${ITEM_FROM} WHERE i.user_id = ? AND i.id = ? AND i.archived_at IS NULL`).bind(cx.user!.id, id),
+    cx.env.DB.prepare(`SELECT ${ITEM_SELECT}, i.body, i.recognized_text, i.clip_text ${ITEM_FROM} WHERE i.user_id = ? AND i.id = ? AND i.archived_at IS NULL`).bind(cx.user!.id, id),
     cx.env.DB.prepare("SELECT kind, value, set_by FROM item_tags WHERE user_id = ? AND item_id = ? ORDER BY kind").bind(cx.user!.id, id),
   ]);
-  const item = row.results[0] as (ItemJoined & { body: string | null; recognized_text: string | null }) | undefined;
+  const item = row.results[0] as (ItemJoined & { body: string | null; recognized_text: string | null; clip_text: string | null }) | undefined;
   if (!item) throw err("not_found");
   const n = await names(cx);
   // Who decided each value: the user, the sorting step, or nobody yet (the default stands).
@@ -286,6 +577,8 @@ async function detail(cx: Cx, id: string) {
     // Recognized from the video's sound, never the author's words: shown apart from the body.
     recognized_text: item.recognized_text ?? null,
     asset_id: item.asset_id,
+    // The text that was copied when the link was saved: not the page's words, shown apart from the body.
+    clip_text: item.clip_text ?? null,
     // A kept item has no end date, so its expiry tag does not apply and is not listed (QA #7).
     tags: (tags.results as { kind: string; value: string; set_by: string }[])
       .filter((t) => !(item.pinned && t.kind === "expiry"))
@@ -412,6 +705,12 @@ export function purgeItemStatements(env: Env, userId: string, itemId: string, op
       userId,
       itemId,
     ),
+    // The item's pictures (r7.7): each row is one reference to its file, and the rows are there only while the item
+    // is (this batch removes both), so the references come off exactly when this batch is the one that removes them.
+    env.DB.prepare(`UPDATE assets SET refs = MAX(0, refs - 1) WHERE user_id = ?1 AND id IN (SELECT asset_id FROM item_attachments WHERE user_id = ?1 AND item_id = ?2)${active()}`).bind(userId, itemId),
+    env.DB.prepare(`DELETE FROM item_attachments WHERE user_id = ? AND item_id = ?${active()}`).bind(userId, itemId),
+    // The fingerprints remembered with the item: a copied text is "seen" only while its item is.
+    env.DB.prepare(`DELETE FROM clip_keys WHERE user_id = ? AND item_id = ?${active()}`).bind(userId, itemId),
     env.DB.prepare(`DELETE FROM items WHERE user_id = ? AND id = ?${active()}`).bind(userId, itemId),
   ];
 }
@@ -421,8 +720,9 @@ export const deleteItem: Handler = async (cx) => {
   const item = await liveItem(cx.env, cx.user!.id, cx.path.id);
   if (!item) throw err("not_found");
   if ((cx.env.DELETE_COPIES_ON_USER_DELETE ?? "true") !== "false") {
+    const files = await filesOfItem(cx.env, item);
     await cx.env.DB.batch(purgeItemStatements(cx.env, cx.user!.id, item.id));
-    if (item.asset_id) await deleteIfUnreferenced(cx.env, cx.user!.id, item.asset_id);
+    for (const file of files) await deleteIfUnreferenced(cx.env, cx.user!.id, file);
     // The row is gone, so the minute job could never find the job again: the runner is told now.
     if (item.fetch_job) {
       const cancel = cancelJob(cx.env, item.fetch_job);

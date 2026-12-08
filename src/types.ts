@@ -41,10 +41,14 @@ export interface DeviceRow {
   revoked_at: number | null;
   // What became of the last save this device sent (core#102, services/last-save.ts). All null until there was one.
   last_save_at: number | null;
-  last_save_result: "saved" | "duplicate" | "refused" | null;
+  last_save_result: "saved" | "duplicate" | "refused" | "attached" | null;
   last_save_kind: ItemRow["kind"] | null;
   last_save_item_id: string | null;
   last_save_reason: string | null;
+  // The last save of the device that was refused (r7.7). All null until there was one.
+  last_failed_at: number | null;
+  last_failed_kind: ItemRow["kind"] | null;
+  last_failed_reason: string | null;
 }
 
 export interface AssistantRow {
@@ -83,6 +87,9 @@ export interface ItemRow {
   opening: string;
   body: string | null;
   asset_id: string | null;
+  /** A text that was copied when the link was saved, as received, and the key its words have as a text (r7.7). */
+  clip_text: string | null;
+  clip_text_key: string | null;
   source: string;
   content_unavailable: number;
   /** pending: the page is being read; video_wait: the words of its video are being read (#103); done, failed, none. */

@@ -65,7 +65,7 @@ interface ExportFile {
   size: number;
 }
 
-type ExportItemRow = ItemJoined & { body: string | null; recognized_text: string | null; f_bytes: number | null; f_type: string | null };
+type ExportItemRow = ItemJoined & { body: string | null; recognized_text: string | null; clip_text: string | null; f_bytes: number | null; f_type: string | null };
 
 /**
  * The document, piece by piece. Each table is read a page at a time by its own key (never by
@@ -155,7 +155,7 @@ async function* exportParts(cx: Cx): AsyncGenerator<string> {
     const page = "SELECT id FROM items WHERE user_id = ?1 AND archived_at IS NULL AND (created_at, id) > (?2, ?3) ORDER BY created_at, id LIMIT ?4";
     const [items, tags] = await env.DB.batch<any>([
       env.DB.prepare(
-        `SELECT ${ITEM_SELECT}, i.body, i.recognized_text, f.bytes AS f_bytes, f.content_type AS f_type ${ITEM_FROM}
+        `SELECT ${ITEM_SELECT}, i.body, i.recognized_text, i.clip_text, f.bytes AS f_bytes, f.content_type AS f_type ${ITEM_FROM}
          LEFT JOIN assets f ON f.id = i.asset_id AND f.user_id = i.user_id AND f.status = 'stored'
          WHERE i.user_id = ?1 AND i.archived_at IS NULL AND (i.created_at, i.id) > (?2, ?3) ORDER BY i.created_at, i.id LIMIT ?4`,
       ).bind(user.id, at, id, ITEM_PAGE),
@@ -181,6 +181,9 @@ async function* exportParts(cx: Cx): AsyncGenerator<string> {
         body: r.body,
         recognized_text: r.recognized_text ?? null,
         asset_id: r.asset_id,
+        // The copied text goes with its item (its pictures are in the view, as `attachment_ids`, and among `files`);
+        // the fingerprint of a copied text is not exported.
+        clip_text: r.clip_text ?? null,
         // As on the item itself: a kept item has no end date, so no expiry tag is listed.
         tags: (tagsOf.get(r.id) ?? []).filter((t) => !(r.pinned && t.kind === "expiry")).map((t) => `${t.kind}:${t.kind === "assistant" ? (names.get(t.value) ?? t.value) : t.value}`),
         expiry_days: r.pinned ? null : r.expiry_days,

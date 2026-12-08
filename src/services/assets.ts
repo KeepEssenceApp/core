@@ -124,10 +124,15 @@ export function refStatement(env: Env, userId: string, assetId: string, delta: 1
  * when the query's condition implies the index's, and it does not see through a rewording. With a condition that no
  * longer matches, the count still comes out right but opens every row of the user again, bodies and all. A test
  * (test/quota-seen.test.ts) holds the plan to both index names and holds these words to the migration's.
+ *
+ * The third list is the pictures of the items the user still has (r7.7): a picture counts while its item is living,
+ * once however many refer to it. The pictures come from `item_attachments_user` alone, and whether the item of each
+ * is living from `items_live_id` alone (migration 0105), one look-up for each picture: the item's row is not opened.
  */
 const COUNTS = `(a.refs = 0
   OR a.id IN (SELECT asset_id FROM items WHERE user_id = ?1 AND archived_at IS NULL AND asset_id IS NOT NULL)
-  OR a.id IN (SELECT j.value FROM notes n, json_each(n.asset_ids) j WHERE n.user_id = ?1 AND n.asset_ids <> '[]'))`;
+  OR a.id IN (SELECT j.value FROM notes n, json_each(n.asset_ids) j WHERE n.user_id = ?1 AND n.asset_ids <> '[]')
+  OR a.id IN (SELECT p.asset_id FROM item_attachments p CROSS JOIN items li ON li.id = p.item_id AND li.user_id = p.user_id AND li.archived_at IS NULL WHERE p.user_id = ?1))`;
 
 export interface Storage {
   /** Bytes that count towards the quota now. */

@@ -797,6 +797,18 @@ export async function getContext(env: Env, actor: AssistantActor, itemId: string
       content_unavailable: item.content_unavailable === 1,
       asset_url: item.asset_id ? await signedDownloadUrl(env, origin, user.id, item.asset_id) : null,
       asset_type: file.type,
+      // What the user had copied when saving the link, and the item's pictures (r7.7): neither is the page's.
+      clip_text: item.clip_text ?? null,
+      attachments: await Promise.all(
+        (
+          await env.DB.prepare(
+            `SELECT p.asset_id, f.content_type FROM item_attachments p JOIN assets f ON f.id = p.asset_id AND f.user_id = p.user_id AND f.status = 'stored'
+             WHERE p.user_id = ? AND p.item_id = ? ORDER BY p.seq`,
+          )
+            .bind(user.id, item.id)
+            .all<{ asset_id: string; content_type: string }>()
+        ).results.map(async (p) => ({ asset_type: p.content_type, asset_url: await signedDownloadUrl(env, origin, user.id, p.asset_id) })),
+      ),
       saved_at: iso(item.created_at),
     },
     analysis: analysisOf(analysis, names, user.lang),

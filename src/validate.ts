@@ -95,6 +95,8 @@ export function check(value: unknown, schema: Schema, path = ""): Problem | null
       return problem(name, `最多 ${schema.maxItems} 条，现在是 ${value.length} 条`, `must have at most ${schema.maxItems} entries, got ${value.length}`);
     if (schema.minItems !== undefined && value.length < schema.minItems)
       return problem(name, `至少 ${schema.minItems} 条`, `must have at least ${schema.minItems} entries`);
+    if (schema.uniqueItems && new Set(value.map((v) => JSON.stringify(v))).size !== value.length)
+      return problem(name, "同一项写了两遍", "holds the same entry twice");
     if (schema.items) {
       for (let i = 0; i < value.length; i++) {
         const p = check(value[i], schema.items, `${path}[${i}]`);

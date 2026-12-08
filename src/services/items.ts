@@ -61,6 +61,8 @@ export interface ItemJoined extends ItemRow {
   a_assistant_id: string | null;
   a_created_at: number | null;
   q_item_id: string | null;
+  /** The item's pictures as a JSON list of file ids, in their order (`PICTURES`). */
+  attachment_ids?: string | null;
 }
 
 /**
@@ -77,7 +79,8 @@ export const ITEM_SELECT = `
   i.triaged_at, i.analysed_at, i.digest_day, i.signal, i.created_at,
   a.unavailable AS a_unavailable, a.summary AS a_summary, a.key_fact AS a_key_fact, a.points AS a_points,
   a.verdict AS a_verdict, a.related_hint AS a_related_hint, a.assistant_id AS a_assistant_id, a.created_at AS a_created_at,
-  q.item_id AS q_item_id`;
+  q.item_id AS q_item_id,
+  (SELECT json_group_array(p.asset_id) FROM (SELECT asset_id FROM item_attachments WHERE item_id = i.id AND user_id = i.user_id ORDER BY seq) p) AS attachment_ids`;
 
 export const ITEM_FROM = `
   FROM items i
@@ -162,7 +165,20 @@ export function itemView(row: ItemJoined, names: Names, lang: Lang, tz?: string)
     signal: row.signal,
     in_queue: row.q_item_id !== null,
     analysis: analysisView(row, names, lang),
+    // The pictures saved with the item and those added after it (r7.7), not the item's own file.
+    attachment_ids: parseJson<string[]>(row.attachment_ids, []),
   };
+}
+
+/** The pictures of an item, as file ids: those saved with it in the order of the request, then those added, the first added first. */
+export async function picturesOf(env: Env, userId: string, itemId: string): Promise<string[]> {
+  const rows = await env.DB.prepare("SELECT asset_id FROM item_attachments WHERE user_id = ? AND item_id = ? ORDER BY seq").bind(userId, itemId).all<{ asset_id: string }>();
+  return rows.results.map((r) => r.asset_id);
+}
+
+/** Every file an item refers to, its own and its pictures: read before the item is removed, asked about after. */
+export async function filesOfItem(env: Env, item: { id: string; user_id: string; asset_id: string | null }): Promise<string[]> {
+  return [...(item.asset_id ? [item.asset_id] : []), ...(await picturesOf(env, item.user_id, item.id))];
 }
 
 /** One live (not archived) item of this user, or null. */
