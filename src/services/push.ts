@@ -1,6 +1,6 @@
 // Web Push with WebCrypto only: VAPID (ES256 JWT, RFC 8292) and payload encryption
 // (aes128gcm, RFC 8291 / RFC 8188).
-import { now } from "../clock";
+import { MINUTE, now } from "../clock";
 import { outbound, type Env } from "../env";
 import { b64url, fromB64url } from "../util";
 
@@ -43,7 +43,31 @@ export async function encryptPayload(payload: Uint8Array, p256dh: string, auth: 
   return concat(header, cipher);
 }
 
+/**
+ * How long one signed JWT is used for a push service before another is signed. Apple: "Don't refresh your JWT
+ * more frequently than once per hour." Its `exp` is 12 hours after the signing, so it is far from over at 50 minutes.
+ */
+export const VAPID_REUSE_MS = 50 * MINUTE;
+
+// One header per push service (its origin) and server key, in this process's memory only: never stored, and a
+// process that starts signs anew.
+const signedHeaders = new Map<string, { header: string; signedAt: number }>();
+
+/** The VAPID header for this endpoint's push service: the one signed less than 50 minutes ago, or a new one. */
 export async function vapidHeader(env: Env, endpoint: string): Promise<string> {
+  const origin = new URL(endpoint).origin;
+  const sub = env.APP_ORIGIN?.startsWith("https://") ? env.APP_ORIGIN : "mailto:admin@localhost.invalid";
+  const cacheKey = `${origin}|${env.VAPID_PUBLIC_KEY}|${sub}`;
+  const t = now();
+  const kept = signedHeaders.get(cacheKey);
+  if (kept && t >= kept.signedAt && t - kept.signedAt < VAPID_REUSE_MS) return kept.header;
+  const header = await signVapidHeader(env, origin, sub);
+  for (const [k, v] of signedHeaders) if (t < v.signedAt || t - v.signedAt >= VAPID_REUSE_MS) signedHeaders.delete(k);
+  signedHeaders.set(cacheKey, { header, signedAt: t });
+  return header;
+}
+
+async function signVapidHeader(env: Env, origin: string, sub: string): Promise<string> {
   const publicKey = env.VAPID_PUBLIC_KEY!;
   const point = fromB64url(publicKey);
   const jwk = {
@@ -54,10 +78,9 @@ export async function vapidHeader(env: Env, endpoint: string): Promise<string> {
     y: b64url(point.slice(33, 65)),
   };
   const key = await crypto.subtle.importKey("jwk", jwk, { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]);
-  const sub = env.APP_ORIGIN?.startsWith("https://") ? env.APP_ORIGIN : "mailto:admin@localhost.invalid";
   const head = b64url(enc.encode(JSON.stringify({ typ: "JWT", alg: "ES256" })));
   const claims = b64url(
-    enc.encode(JSON.stringify({ aud: new URL(endpoint).origin, exp: Math.floor(now() / 1000) + 12 * 3600, sub })),
+    enc.encode(JSON.stringify({ aud: origin, exp: Math.floor(now() / 1000) + 12 * 3600, sub })),
   );
   const signature = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, key, enc.encode(`${head}.${claims}`));
   return `vapid t=${head}.${claims}.${b64url(signature)}, k=${publicKey}`;
@@ -70,7 +93,13 @@ export async function vapidHeader(env: Env, endpoint: string): Promise<string> {
  */
 export const PUSH_MESSAGE_MAX_BYTES = 4096 - 86 - 17;
 
-export type PushOutcome = "sent" | "gone" | "failed" | "off";
+/**
+ * `refused`: the push service answered that it does not take this registration or our key, and will not until
+ * something is changed: a 4xx other than 404 / 410 (`gone`), 413 and 429. `failed`: this one did not go out and
+ * nothing says the registration is at fault: no answer was had, or the answer was a 5xx (the push service's own
+ * trouble), 429 (sent too fast, RFC 8030) or 413 (this message is too large).
+ */
+export type PushOutcome = "sent" | "gone" | "refused" | "failed" | "off";
 
 export async function sendPush(
   env: Env,
@@ -103,7 +132,8 @@ export async function sendPush(
     // otherwise invisible.
     const reason = (await response.text().catch(() => "")).slice(0, 300);
     console.warn(`push refused: ${response.status} by ${new URL(target.endpoint).host}: ${reason}`);
-    return "failed";
+    const status = response.status;
+    return status >= 400 && status < 500 && status !== 413 && status !== 429 ? "refused" : "failed";
   } catch (e) {
     console.warn("push failed before it was answered", e instanceof Error ? e.message : e);
     return "failed";

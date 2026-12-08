@@ -168,7 +168,11 @@ export async function createDevice(
   return { device, credential };
 }
 
-export function deviceView(d: DeviceRow, thisDeviceId: string | null, notifications: boolean) {
+/**
+ * `notificationsRefused`: the push service refused the last notification for this device (push_targets.refused_at
+ * is set). Never true without `notifications`.
+ */
+export function deviceView(d: DeviceRow, thisDeviceId: string | null, notifications: boolean, notificationsRefused = false) {
   return {
     id: d.id,
     name: d.name,
@@ -178,6 +182,7 @@ export function deviceView(d: DeviceRow, thisDeviceId: string | null, notificati
     created_at: iso(d.created_at),
     last_used_at: iso(d.last_used_at),
     notifications,
+    notifications_refused: notifications && notificationsRefused,
     this_device: d.id === thisDeviceId,
     last_save: lastSaveView(d),
   };
@@ -192,6 +197,7 @@ export function assistantDeviceView(a: AssistantRow) {
     created_at: iso(a.connected_at ?? 0),
     last_used_at: iso(a.last_seen_at),
     notifications: false,
+    notifications_refused: false,
     this_device: false,
   };
 }

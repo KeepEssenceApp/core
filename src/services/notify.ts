@@ -170,12 +170,28 @@ export async function sendDueNotifications(env: Env): Promise<number> {
       .all<{ device_id: string; endpoint: string; p256dh: string; auth: string }>();
     for (const target of targets.results) {
       let outcome = await sendPush(env, target, note);
-      if (outcome === "failed") outcome = await sendPush(env, target, note); // one retry
+      if (outcome === "failed" || outcome === "refused") outcome = await sendPush(env, target, note); // one retry
       if (outcome === "gone") {
         await env.DB.prepare("DELETE FROM push_targets WHERE device_id = ? AND user_id = ?").bind(target.device_id, user.id).run();
       }
-      if (outcome === "sent") sent++;
-      console.log(`notify: ${note.kind} x${note.count} to one device: ${outcome}`);
+      // Refused at the retry (what the first try was answered does not count): the row stays and the hour is written
+      // on it, so the device's view can say that the push service does not take its registration. `failed` at the
+      // retry (no answer, 5xx, 429, 413) writes nothing and takes nothing away: a mark that is there stays. The next
+      // one that is sent takes the mark away, and so does the device registering again (a new row). Only for the
+      // subscription that was tried: `endpoint` is in the condition.
+      if (outcome === "refused") {
+        await env.DB.prepare("UPDATE push_targets SET refused_at = ? WHERE device_id = ? AND user_id = ? AND endpoint = ?")
+          .bind(now(), target.device_id, user.id, target.endpoint)
+          .run();
+      }
+      if (outcome === "sent") {
+        sent++;
+        await env.DB.prepare("UPDATE push_targets SET refused_at = NULL WHERE device_id = ? AND user_id = ? AND endpoint = ? AND refused_at IS NOT NULL")
+          .bind(target.device_id, user.id, target.endpoint)
+          .run();
+      }
+      // The push service's host only: the rest of the endpoint is the subscription's own address.
+      console.log(`notify: ${note.kind} x${note.count} to one device (${new URL(target.endpoint).host}): ${outcome}`);
     }
     if (targets.results.length === 0) console.log("notify: no device of this user receives notifications");
   }
