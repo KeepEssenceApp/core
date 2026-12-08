@@ -630,16 +630,31 @@ paths:
         has `item_attachments_max` pictures is given `attach_to` like any other: the client takes
         the picture, is answered `full`, and saves it as an item of its own.
 
-        `attachment_ids` saves a link or a text together with pictures already uploaded. Each is
-        checked as in `POST /v1/items/{id}/attachments`. When one of them fails, the whole save is
-        answered 400 `bad_request` and nothing is written: the link or the text is not saved
-        either. The device's `last_save` is then `refused` with the `kind` of the request (`link`
-        or `text`: what was refused is this save, not a picture) and the `reason` that operation
-        gives for the same fault: `no_room`, `file_gone`, `file_pending`, `wrong_type` (not an
-        image). With `image` or `file`, with one id twice, or with more than
-        `item_attachments_max` ids, the answer is 400 as well, and the `reason` is `invalid`. When
-        the answer is `duplicate` nothing is added, the pictures neither: a picture for an item
-        already saved goes the way of `attach_to`.
+        `attachment_ids` saves a link or a text together with pictures already uploaded. Such a
+        save is judged in three steps, in this order:
+
+        1. What is wrong with the request itself is answered first: `attachment_ids` with `image`
+           or `file`, one id twice, or more than `item_attachments_max` ids. 400, and the `reason`
+           is `invalid`, whether or not the link or the text is a duplicate. (The same place as a
+           `clip_key` sent with the wrong `kind`: the request alone shows it.)
+        2. Then whether the link or the text is a duplicate. If it is: 200 `duplicate`, and none
+           of the pictures is looked at, not whether it is there, not whether it is an image, not
+           whether there is room. Nothing is added, the pictures neither. `last_save` is
+           `duplicate` with `item_id`, and `attach_to` is given on its own condition, which the
+           pictures of the request do not change. A picture for an item already saved goes the way
+           of `POST /v1/items/{id}/attachments`: this answer has made the item the one `last_save`
+           names, so its gate is open.
+        3. Only when a new item is to be stored are the pictures looked at, one by one in the
+           order of the request, each for what is wrong with the file itself, in this order: no
+           such file (`file_gone`), bytes not arrived yet (`file_pending`), not an image
+           (`wrong_type`). The first picture at fault gives the `reason` and the sentence; those
+           after it are not looked at. Only when none of them is at fault is the room asked about,
+           once for all of them together (`no_room`).
+
+        A save refused at step 3 is answered 400 `bad_request` and nothing is written: the link or
+        the text is not saved either. The device's `last_save` is then `refused` with the `kind`
+        of the request (`link` or `text`: what was refused is this save, not a picture) and the
+        `reason` `POST /v1/items/{id}/attachments` gives for the same fault.
       x-tier: save
       parameters:
         - { $ref: "#/components/parameters/IdempotencyKey" }
@@ -776,14 +791,19 @@ paths:
         answer carried `attach_to`: a picture may be added to an item just answered 201 `saved`.
         That a client takes a picture of the screen only when it got `attach_to` is the client's
         rule, not the core's. The gate is judged first: the picture or the text is looked at only
-        once the request has passed it.
+        once the request has passed it. One 400 comes before the gate: a body that holds both
+        `asset_id` and `clip_text`, or neither. The gate has to know whether a picture or a text
+        was sent, and this 400 reads the body alone, so it tells nothing about the item; it does
+        not write `last_save`. Every other 400 of this operation comes after the gate.
 
         A 400 or a 403 of this operation is not kept under the `Idempotency-Key`: the same key sent
         again is handled as a new request. Only an answer that succeeded (200, 201) is replayed.
 
         **A picture.** `asset_id` is a file of this user, stored, of one of the four image types.
         No such file, bytes not arrived yet, no room in the storage quota: 400, with the sentences
-        `POST /v1/items` answers for the same three; not an image: 400. After such a 400 the
+        `POST /v1/items` answers for the same three; not an image: 400. When more than one of
+        these holds, the answer is the first in this order: no such file, bytes not arrived yet,
+        not an image, no room. After such a 400 the
         device's `last_save` is `refused` and still carries the `item_id` of this item, with this
         answer's time: the same item can be added to again within `attach_window_minutes` of the
         refusal, and the next press on the same thing is answered `duplicate` with `attach_to`.
@@ -794,7 +814,8 @@ paths:
         `asset_id` and the item's `attachment_ids`.
         The same picture added again under a new key: 200 `already`, nothing written. `already`
         comes before `full`: a picture the item already has is answered `already` even when the
-        item has `item_attachments_max` pictures. A picture
+        item has `item_attachments_max` pictures. `full` comes after what is wrong with the file
+        itself and before the room: nothing would be added, so no room is not the reason. A picture
         counts towards the storage quota while its item is living, once however many refer to it.
         After 201 the device's `last_save` is `attached` and its time is this answer's, so the next
         press may add another.
@@ -2304,7 +2325,7 @@ components:
         item_id: { type: string, description: The item of the path. }
         status: { type: string, enum: [added, already, full], description: "`full`: the item already has `item_attachments_max` pictures and this one was not added." }
         asset_id: { type: string, description: Present when a picture was sent. }
-        attachment_ids: { type: array, items: { type: string }, description: "Present when a picture was sent: the pictures of the item after this request (with `full`, unchanged), the first added first." }
+        attachment_ids: { type: array, items: { type: string }, description: "Present when a picture was sent: the pictures of the item after this request (with `full`, unchanged), in the order of `Item.attachment_ids`." }
         clip_item_id: { type: string, description: "Present when the copied text was stored as a text item of its own: that item's id." }
 
     Analysis:

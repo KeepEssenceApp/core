@@ -78,11 +78,18 @@ const noRoom = (kind: "image" | "file") => because("no_room", err("bad_request",
 const PICTURE_TYPES: readonly string[] = (CONTRACT.enums.AssetType as readonly string[]).filter((type) => type.startsWith("image/"));
 
 /**
- * What is heard for a file that was sent as a picture of an item and is not an image (`attachment_ids`,
- * POST /v1/items/{id}/attachments). Shown after the client's own "Not saved: ", like the sentences above.
+ * What is heard for a file that was sent as a picture and is not an image. Two sentences, because the two requests
+ * leave different things behind. `added` is POST /v1/items/{id}/attachments: the item was saved before and this
+ * request touched nothing of it, so the sentence says it is still there and what to do next (the words are given,
+ * not written here: core#126, the comment that replaces 7510251757; it has no "try again", which Today's line for
+ * an unsupported file says changes nothing). `saved` is a save that carries pictures (`attachment_ids`): the
+ * whole save is refused and no item exists, so it must not say one is still there.
  */
-const NOT_A_PICTURE = { zh: "这不是图片，加不进这一条。", en: "This isn’t an image, so it can’t be added to the item." };
-const notAPicture = () => because("wrong_type", err("bad_request", NOT_A_PICTURE.zh, NOT_A_PICTURE.en));
+const NOT_A_PICTURE = {
+  added: { zh: "这张不是图片，没加进去。原来那条还在，可以换一张图片来加。", en: "That isn’t an image, so it wasn’t added. Your saved item is still there — you can add an image instead." },
+  saved: { zh: "这不是图片，加不进这一条。", en: "This isn’t an image, so it can’t be added to the item." },
+};
+const notAPicture = (sent: keyof typeof NOT_A_PICTURE) => because("wrong_type", err("bad_request", NOT_A_PICTURE[sent].zh, NOT_A_PICTURE[sent].en));
 
 /** What SQLite says when a picture's row is written for a file, or for an item, that went a moment before. */
 const NO_PICTURE_FILE = "NOT NULL constraint failed: item_attachments.user_id";
@@ -148,17 +155,25 @@ function namedLast(cx: Cx, itemId: string, t: number): boolean {
 }
 
 /**
- * A file that is to be a picture of an item, read as it is now: there, its bytes arrived, counted or countable, and
- * an image. Each fault is the 400 a save gives for the same fault of its own file, with the same short reason.
- * Whether the quota has room for it is asked apart (`hasRoom`): several may be asked about at once.
+ * A file that is to be a picture of an item, read as it is now. What is wrong with the file itself is told here, in
+ * this order (spec#44): not there, its bytes not arrived, not an image. The first two are the 400 a save gives for
+ * the same fault of its own file, with the same short reason. Whether there is room for it comes after all of that
+ * and is the caller's to ask (`fits`): a file that is not an image gets the same answer however often it is sent, so
+ * that is said first, and several pictures are asked about at once. `sent` says which request brought the file: it
+ * chooses the sentence for a file that is not an image, and nothing else.
  */
-async function pictureFile(env: Env, userId: string, assetId: string): Promise<AssetRow> {
+async function pictureFile(env: Env, userId: string, assetId: string, sent: "added" | "saved"): Promise<AssetRow> {
   const asset = await env.DB.prepare("SELECT * FROM assets WHERE id = ? AND user_id = ?").bind(assetId, userId).first<AssetRow>();
   if (!asset) throw refused("gone");
   if (asset.status === "pending") throw refused("pending");
-  if (asset.status === "over_quota") throw noRoom("image");
-  if (!PICTURE_TYPES.includes(asset.content_type)) throw notAPicture();
+  if (!PICTURE_TYPES.includes(asset.content_type)) throw notAPicture(sent);
   return asset;
+}
+
+/** Whether the storage has room for these pictures together. One whose bytes were never taken (over quota) has none. */
+async function fits(env: Env, userId: string, files: AssetRow[]): Promise<boolean> {
+  if (files.some((f) => f.status === "over_quota")) return false;
+  return hasRoom(await storageOf(env, userId, files.map((f) => f.id)));
 }
 
 /**
@@ -230,6 +245,11 @@ async function save(cx: Cx, answer: Answer): Promise<Result> {
   if (b.attachment_ids !== undefined && b.kind !== "link" && b.kind !== "text") {
     throw err("bad_request", "attachment_ids 只能和 kind: link 或 text 一起发。", "`attachment_ids` goes only with `kind: link` or `kind: text`.");
   }
+  // What can be told from the request alone is answered first, whether or not the link or the text is a duplicate
+  // (spec#44). The contract's schema says the same two things and is checked before this runs.
+  const pictures = b.attachment_ids ?? [];
+  if (new Set(pictures).size !== pictures.length) throw err("bad_request", "attachment_ids 里同一个 id 写了两遍。", "`attachment_ids` names the same id twice.");
+  if (pictures.length > LIMITS.item_attachments_max) throw err("bad_request", `attachment_ids 最多 ${LIMITS.item_attachments_max} 个。`, `\`attachment_ids\` takes at most ${LIMITS.item_attachments_max} ids.`);
   if (b.url !== undefined && !/^https?:\/\//i.test(b.url)) {
     throw because("bad_address", err("bad_request", "网址必须以 http:// 或 https:// 开头。", "The address must start with http:// or https://."));
   }
@@ -292,13 +312,14 @@ async function save(cx: Cx, answer: Answer): Promise<Result> {
       if (fileText) text = truncate(text ? `${text}\n\n${fileText}` : fileText, bodyMaxChars(env));
     }
   }
-  // Pictures saved with a link or a text (r7.7): each is checked as a picture added afterwards is, and one that fails
-  // refuses the whole save. Nothing has been written yet: the link or the text is not saved either.
-  const pictures = b.attachment_ids ?? [];
-  if (new Set(pictures).size !== pictures.length) throw err("bad_request", "attachment_ids 里同一个 id 写了两遍。", "`attachment_ids` names the same id twice.");
-  if (pictures.length > LIMITS.item_attachments_max) throw err("bad_request", `attachment_ids 最多 ${LIMITS.item_attachments_max} 个。`, `\`attachment_ids\` takes at most ${LIMITS.item_attachments_max} ids.`);
-  for (const id of pictures) await pictureFile(env, user.id, id);
-  if (pictures.length > 0 && !hasRoom(await storageOf(env, user.id, pictures))) throw noRoom("image");
+  // Pictures saved with a link or a text (r7.7). They are looked at only here, when a new item is to be stored: a
+  // duplicate above has looked at none of them. One by one in the order of the request, each for what is wrong with
+  // the file itself; the first at fault refuses the whole save and those after it are not looked at. Only when none
+  // is at fault is the room asked about, once for all of them. Nothing has been written yet: the link or the text is
+  // not saved either.
+  const files: AssetRow[] = [];
+  for (const id of pictures) files.push(await pictureFile(env, user.id, id, "saved"));
+  if (files.length > 0 && !(await fits(env, user.id, files))) throw noRoom("image");
 
   const id = newId("itm");
   // A browser sends the page's title, and Xiaohongshu's ends in its own name: not part of what the note is called.
@@ -401,11 +422,12 @@ async function addPicture(cx: Cx, item: ItemRow, assetId: string, answer: Answer
   const had = await picturesOf(env, user.id, item.id);
   // A picture the item has is `already`, also when the item has all it can take: `already` comes before `full`.
   if (had.includes(assetId)) return ok(result("already", had));
-  await pictureFile(env, user.id, assetId);
+  // The file itself first (not there, bytes not arrived, not an image), the room last (spec#44).
+  const file = await pictureFile(env, user.id, assetId, "added");
   // Not an error: nothing is added and nothing is written on the device's row. The same file can be saved as an
-  // item of its own as it is.
+  // item of its own as it is. It comes before the room: nothing would be added here, so no room is not the reason.
   if (had.length >= LIMITS.item_attachments_max) return ok(result("full", had));
-  if (!hasRoom(await storageOf(env, user.id, [assetId]))) throw noRoom("image");
+  if (!(await fits(env, user.id, [file]))) throw noRoom("image");
   const added = ok(result("added", [...had, assetId]), 201);
   try {
     await env.DB.batch([...pictureStatements(env, user.id, item.id, assetId, t), answer(added)]);
@@ -492,8 +514,9 @@ async function addClip(cx: Cx, item: ItemRow, clipText: string, answer: Answer, 
 
 /**
  * `POST /v1/items/{id}/attachments`: one picture, or the copied text, for the item this device has just saved. The
- * body holds exactly one of the two (the contract's schema; both or neither is answered before this runs and writes
- * nothing). The gate is judged first, inside the key: a repeat under a key that has its answer gets that answer
+ * body holds exactly one of the two (the contract's schema; both or neither is a 400 answered before this runs, so
+ * before the gate, which has to know whether a picture or a text was sent; it reads the body alone, tells nothing
+ * about the item and writes nothing). The gate is judged first, inside the key: a repeat under a key that has its answer gets that answer
  * whatever the gate says by then, and a 400 or a 403 is not kept under the key.
  *
  * On the device's row (`last_save`): a picture that went in is `attached`; a picture refused with a 400 after the

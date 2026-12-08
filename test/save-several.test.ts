@@ -403,8 +403,17 @@ describe("a picture for the item just saved (POST /v1/items/{id}/attachments)", 
     const cases: [string, string, string][] = [
       ["fil_nothere", "file_gone", "It didn’t come through. Just save it again."],
       [pending, "file_pending", "It’s still uploading. Wait a few seconds, then save it again."],
-      [pdf, "wrong_type", "This isn’t an image, so it can’t be added to the item."],
+      // The words are given (core#126, comment 7510251757). They say the item is still there, so it is held below.
+      [pdf, "wrong_type", "That isn’t an image, so it wasn’t added. Your saved item is still there — you can add an image instead."],
     ];
+    // What a refusal must leave as it was: the item as it is read, its row, its pictures, and what each file is held by.
+    const untouched = async () => ({
+      read: await item(env, ann.token, first.json.item_id),
+      row: await db(env, "SELECT * FROM items WHERE id = ?", first.json.item_id),
+      pictures: await db(env, "SELECT * FROM item_attachments"),
+      refs: await db(env, "SELECT id, refs FROM assets ORDER BY id"),
+    });
+    const was = await untouched();
     let t = T0;
     for (const [assetId, reason, sentence] of cases) {
       advance(60000);
@@ -415,7 +424,13 @@ describe("a picture for the item just saved (POST /v1/items/{id}/attachments)", 
       const device = await me(env, ann.token);
       expect(device.last_save, reason).toEqual({ at: iso(t), result: "refused", kind: "image", item_id: first.json.item_id, reason });
       expect(device.last_failed, reason).toEqual({ at: iso(t), kind: "image", reason });
+      expect(await untouched(), reason).toEqual(was);
     }
+    // The same in the other language.
+    advance(60000);
+    const zh = await call(env, "POST", `/v1/items/${first.json.item_id}/attachments`, { token: ann.token, body: { asset_id: pdf }, idem: idem(), headers: { "accept-language": "zh-CN" } });
+    expect(zh.json.error.message).toBe("这张不是图片，没加进去。原来那条还在，可以换一张图片来加。");
+    expect(await untouched()).toEqual(was);
     // No room: the file is stored and stopped counting, and the storage is full.
     const kept = makeEnv({ DELETE_COPIES_ON_USER_DELETE: "false" });
     const left = await stored(kept, ann.token, PNG([8, 8, 8]));
@@ -450,6 +465,7 @@ describe("a picture for the item just saved (POST /v1/items/{id}/attachments)", 
   it("a body with both, or with neither: 400, and nothing is written on the device's row", async () => {
     const env = makeEnv();
     const ann = await signIn(env);
+    const earlier = await save(env, ann.token, { kind: "link", url: "https://example.org/earlier" });
     const first = await save(env, ann.token, { kind: "link", url: A });
     const was = await row(env, ann.deviceId);
     advance(1000);
@@ -459,7 +475,44 @@ describe("a picture for the item just saved (POST /v1/items/{id}/attachments)", 
       expect(r.json.error.code).toBe("bad_request");
     }
     expect((await attach(env, ann.token, first.json.item_id, { asset_id: "fil_x" }, false)).status).toBe(400);
+    // This 400 comes before the gate (spec#44): the gate has to know whether a picture or a text was sent. For an
+    // item the gate refuses, a body with both or with neither is still 400; one that can be read is the gate's 403.
+    for (const id of ["itm_nothere", earlier.json.item_id]) {
+      for (const body of [{}, { asset_id: "fil_x", clip_text: "words" }]) expect((await attach(env, ann.token, id, body)).status, id).toBe(400);
+      for (const body of [{ asset_id: "fil_x" }, { clip_text: "words" }]) expect((await attach(env, ann.token, id, body)).status, id).toBe(403);
+    }
     expect(await row(env, ann.deviceId)).toEqual(was);
+  });
+
+  it("the file itself comes before the room: a file that is not an image is `wrong_type` however full the storage; an item that is full is `full` before the room is asked about", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const nine = [];
+    for (let i = 1; i <= 9; i++) nine.push(await stored(env, ann.token, PNG([i])));
+    const full = await save(env, ann.token, { kind: "link", url: "https://example.org/full", attachment_ids: nine });
+    expect(full.status).toBe(201);
+    const first = await save(env, ann.token, { kind: "link", url: A });
+    await fillStorage(env, ann.userId, QUOTA);
+    const pdf = await ask(env, ann.token, PDF("no room for it"), "application/pdf");
+    const png = await ask(env, ann.token, PNG([4, 4, 4, 4]));
+    expect([pdf.json.status, png.json.status]).toEqual(["over_quota", "over_quota"]);
+    // Asking for the upload was refused for room (`no_room`); the save names the item again.
+    await save(env, ann.token, { kind: "link", url: A });
+    const notImage = await attach(env, ann.token, first.json.item_id, { asset_id: pdf.json.asset_id });
+    expect(notImage.status).toBe(400);
+    expect(await lastSave(env, ann.token)).toMatchObject({ result: "refused", kind: "image", item_id: first.json.item_id, reason: "wrong_type" });
+    const noRoom = await attach(env, ann.token, first.json.item_id, { asset_id: png.json.asset_id });
+    expect(noRoom.status).toBe(400);
+    expect(await lastSave(env, ann.token)).toMatchObject({ result: "refused", kind: "image", item_id: first.json.item_id, reason: "no_room" });
+    // The item that has all it can take: the file is looked at first, then `full`, and the room not at all.
+    await save(env, ann.token, { kind: "link", url: "https://example.org/full" });
+    const was = await row(env, ann.deviceId);
+    const r = await attach(env, ann.token, full.json.item_id, { asset_id: png.json.asset_id });
+    expect(r.status).toBe(200);
+    expect(r.json).toMatchObject({ status: "full", attachment_ids: nine });
+    expect(await row(env, ann.deviceId)).toEqual(was);
+    expect((await attach(env, ann.token, full.json.item_id, { asset_id: pdf.json.asset_id })).status).toBe(400);
+    expect(await lastSave(env, ann.token)).toMatchObject({ result: "refused", item_id: full.json.item_id, reason: "wrong_type" });
   });
 });
 
@@ -509,6 +562,8 @@ describe("pictures saved with a link or a text (attachment_ids)", () => {
       const device = await me(env, ann.token);
       expect(device.last_save, JSON.stringify(body)).toEqual({ at: iso(t), result: "refused", kind, reason });
       expect(device.last_failed).toEqual({ at: iso(t), kind, reason });
+      // Here no item exists, so the sentence is not the one of the add-a-picture operation ("your saved item is still there").
+      if (reason === "wrong_type") expect(r.json.error.message).toBe("This isn’t an image, so it can’t be added to the item.");
     }
     // No room for a picture whose bytes stopped counting.
     const kept = makeEnv({ DELETE_COPIES_ON_USER_DELETE: "false" });
@@ -521,6 +576,80 @@ describe("pictures saved with a link or a text (attachment_ids)", () => {
     expect(await db(env, "SELECT id FROM items WHERE archived_at IS NULL")).toEqual([]);
     expect(await db(env, "SELECT * FROM item_attachments")).toEqual([]);
     expect(await db(env, "SELECT refs FROM assets WHERE id = ?", good)).toEqual([{ refs: 0 }]);
+  });
+
+  it("a duplicate looks at none of the pictures: 200 `duplicate` with `item_id`, `attach_to` as without them; what is wrong with the request itself is 400 all the same", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const good = await stored(env, ann.token, PNG([1]));
+    const pending = (await ask(env, ann.token, PNG([5]))).json.asset_id;
+    const pdf = await stored(env, ann.token, PDF("one"), "application/pdf");
+    const first = await save(env, ann.token, { kind: "link", url: A });
+    const words = await save(env, ann.token, { kind: "text", text: "Words." });
+    await fillStorage(env, ann.userId, QUOTA);
+    const none = await ask(env, ann.token, PNG([4, 4, 4, 4]));
+    expect(none.json.status).toBe("over_quota");
+    let t = T0;
+    for (const ids of [["fil_nothere"], [pending], [pdf], [none.json.asset_id], [good, "fil_nothere", pdf]]) {
+      for (const [body, id] of [[{ kind: "link", url: A }, first.json.item_id], [{ kind: "text", text: " Words. " }, words.json.item_id]] as const) {
+        advance(1000);
+        t += 1000;
+        // A press that repeats the device's last one carries `attach_to`; one that does not, does not. The pictures
+        // of the request change neither.
+        for (const again of [false, true]) {
+          const r = await save(env, ann.token, { ...body, attachment_ids: ids });
+          expect(r.status, JSON.stringify(ids)).toBe(200);
+          expect(r.json).toMatchObject({ status: "duplicate", item_id: id });
+          expect(r.json.attach_to, JSON.stringify(ids)).toBe(again ? id : undefined);
+          expect(await lastSave(env, ann.token)).toEqual({ at: iso(t), result: "duplicate", kind: body.kind, item_id: id });
+        }
+      }
+    }
+    // The one refusal on the device's row is the upload that was asked for with no room, before all of these.
+    expect((await me(env, ann.token)).last_failed).toEqual({ at: iso(T0), kind: "image", reason: "no_room" });
+    expect(await db(env, "SELECT * FROM item_attachments")).toEqual([]);
+    // What the request alone shows comes before the duplicate.
+    const ten = Array.from({ length: 10 }, (_, i) => `fil_${i}`);
+    for (const ids of [[good, good], ten]) {
+      const r = await save(env, ann.token, { kind: "link", url: A, attachment_ids: ids });
+      expect(r.status).toBe(400);
+      expect(await lastSave(env, ann.token)).toMatchObject({ result: "refused", kind: "link", reason: "invalid" });
+    }
+    // The picture then goes the way of `attach_to`: the duplicate named the item, so the gate is open.
+    await fillStorage(env, ann.userId, 0);
+    expect((await save(env, ann.token, { kind: "link", url: A, attachment_ids: [good] })).json.status).toBe("duplicate");
+    expect((await attach(env, ann.token, first.json.item_id, { asset_id: good })).status).toBe(201);
+  });
+
+  it("a new item: the pictures are looked at in the order of the request, each for gone, then still uploading, then not an image; the first at fault names the reason, and the room is asked about last, once", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const good = await stored(env, ann.token, PNG([1]));
+    const pending = (await ask(env, ann.token, PNG([5]))).json.asset_id;
+    const pdf = await stored(env, ann.token, PDF("one"), "application/pdf");
+    await fillStorage(env, ann.userId, QUOTA);
+    const none = (await ask(env, ann.token, PNG([4, 4, 4, 4]))).json;
+    const nonePdf = (await ask(env, ann.token, PDF("no room for it"), "application/pdf")).json;
+    expect([none.status, nonePdf.status]).toEqual(["over_quota", "over_quota"]);
+    const cases: [string[], string][] = [
+      [[pdf, "fil_nothere"], "wrong_type"],
+      [["fil_nothere", pdf], "file_gone"],
+      [[pending, "fil_nothere"], "file_pending"],
+      [[pdf, pending], "wrong_type"],
+      // No room is said only when every picture is itself in order.
+      [[none.asset_id, pdf], "wrong_type"],
+      [[none.asset_id, good, "fil_nothere"], "file_gone"],
+      [[none.asset_id, pending], "file_pending"],
+      [[nonePdf.asset_id], "wrong_type"],
+      [[none.asset_id, good], "no_room"],
+      [[good, none.asset_id], "no_room"],
+    ];
+    for (const [ids, reason] of cases) {
+      const r = await save(env, ann.token, { kind: "link", url: A, attachment_ids: ids });
+      expect(r.status, JSON.stringify(ids)).toBe(400);
+      expect(await lastSave(env, ann.token), `${reason} ${ids.length}`).toMatchObject({ result: "refused", kind: "link", reason });
+    }
+    expect(await db(env, "SELECT id FROM items")).toEqual([]);
   });
 });
 
