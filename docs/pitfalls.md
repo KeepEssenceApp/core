@@ -336,6 +336,16 @@
 没有解决的：OFFSET 游标在翻页期间有新笔记写入时仍然会错位（新的一篇把后面的都往后推一位，下一页会再给一次上一页的最后一篇）。这是这种游标本来的性质，这次没有动游标格式。
 验证方式：本机自动测试（`test/notes-same-moment.test.ts` 2 条：带 `item_id` 和不带各一条，每条四种读法；在 `3fd30497` 上 2 条都不过）。索引读不了是测试里让那一句查询抛错模拟的，数据和索引都留着；线上索引多久会读不了一次没有测过。
 
+**设备的 `last_save`：记的是核心在存入这条路上的终局答复，不是每一次请求（core#102）**
+现在怎么做：`devices` 上五个可空列（迁移 `0103`），`src/services/last-save.ts` 一处写。写的地方只有三个接口的终局答复：`POST /v1/items` 的 201／200 和 400，`POST /v1/assets` 的 413 和 200 `over_quota`，`POST /v1/assets/{id}/complete` 的 413 和 415。每次都写，不过 `last_used_at` 那个一分钟的闸。写不进去只打一行警告，答复照旧。
+- 给 `POST /v1/items` 加一种新的 400 时，用 `because(原因, err(...))` 标上原因短词；不标的 400 一律记成 `invalid`。加新的短词要先改契约（`LastSave.reason`）和 spec 的 `contract/last-save.md`。
+- 不记的：401、409、429、5xx；同一把 `Idempotency-Key` 的重放（`save()` 不跑，所以不写，时刻留第一次的）；`kind` 读不出来的 400；`POST /v1/assets` 的 415（类型不在允许的清单里）；`complete` 的 409。
+- `PUT /v1/uploads/{id}` 记不了：那个地址靠签名，不带设备凭据，核心不知道是哪台设备。
+- `POST /v1/assets` 分不出文件是给条目的还是给笔记配的，两种都记；`kind` 只按 `content_type` 分 `image`／`file`。
+- 请求在处理函数之前就被契约校验拒掉的（多了字段、标题太长），在 `src/app.ts` 的 `noteRefusedEarly` 里记。
+- 没有处理的：`save()` 的那一批已经写进库、但调用本身报了错的那种情形（答复从 `Idempotency-Key` 里取回），这一次不记；`last_save` 停在上一次。
+验证方式：本机自动测试（`test/last-save.test.ts` 12 条，Workers 和 Node 两边都跑）。没有在线上验过；网页还没有读这个字段。
+
 **抓网页防不住「域名解析到内网」**
 Workers 里查不了 DNS，只能按地址的写法拦：非 http/https、内网和回环和链路本地的 IP（含十进制、十六进制写法和 IPv6）、`localhost`、`.local`、`.internal` 等，每次跳转都重查。一个公网域名解析到内网地址这种情况拦不住；不过 Workers 发出的请求本来也到不了账号的内网。
 
