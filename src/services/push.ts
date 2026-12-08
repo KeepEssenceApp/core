@@ -87,6 +87,13 @@ async function signVapidHeader(env: Env, origin: string, sub: string): Promise<s
 }
 
 /**
+ * The most bytes of JSON one push message can carry. A push service has to take 4096 bytes of
+ * request body (RFC 8030) and some take no more; of those, 86 are the header of the encrypted
+ * content (salt, record size, key) and 17 the padding delimiter and the tag of its one record.
+ */
+export const PUSH_MESSAGE_MAX_BYTES = 4096 - 86 - 17;
+
+/**
  * `refused`: the push service answered that it does not take this registration or our key, and will not until
  * something is changed: a 4xx other than 404 / 410 (`gone`), 413 and 429. `failed`: this one did not go out and
  * nothing says the registration is at fault: no answer was had, or the answer was a 5xx (the push service's own

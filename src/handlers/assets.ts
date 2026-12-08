@@ -16,6 +16,22 @@ import {
   verifyUpload,
   type AssetRow,
 } from "../services/assets";
+import { kindOfType, noteLastSave, type RefusedReason } from "../services/last-save";
+
+/**
+ * A file that was refused, on the device's row (`last_save`, core#102). The kind is all the content type says: a
+ * picture or a file. Whether it was for an item or for a note is not known here, and both are written.
+ */
+async function noteRefusedFile(cx: Parameters<Handler>[0], contentType: string, reason: RefusedReason): Promise<void> {
+  const kind = kindOfType(contentType);
+  if (kind) await noteLastSave(cx, { result: "refused", kind, reason });
+}
+
+/** `over_quota`: a 200, and for the client that asked the end of this save. */
+async function refusedOverQuota(cx: Parameters<Handler>[0], asset: AssetRow) {
+  await noteRefusedFile(cx, asset.content_type, "no_room");
+  return ok({ asset_id: asset.id, status: "over_quota" });
+}
 
 export const requestUpload: Handler = async (cx) => {
   const { sha256, bytes, content_type } = cx.body as { sha256: string; bytes: number; content_type: string };
@@ -29,7 +45,7 @@ export const requestUpload: Handler = async (cx) => {
   // something is saved with it, and then they have to fit like new ones: the size is the row's, not the one
   // announced now. With no room the answer is the one a new file gets, and the row stays as it is: stored, with
   // its archived items still pointing at it. A save with this id is refused in its own right (saveItem, createNote).
-  if (read?.status === "stored") return ok({ asset_id: read.id, status: hasRoom(storage) ? "stored" : "over_quota" });
+  if (read?.status === "stored") return hasRoom(storage) ? ok({ asset_id: read.id, status: "stored" }) : refusedOverQuota(cx, read);
   const overQuota = storage.used + bytes > LIMITS.storage_quota_bytes;
   // What was read may be gone or different by now: another ask for the same bytes may have made the row, a complete
   // may have stored it, the hourly job or a refused complete may have removed it. So the row is written by one
@@ -56,7 +72,7 @@ export const requestUpload: Handler = async (cx) => {
   if (asset.status === "stored") return ok({ asset_id: asset.id, status: "stored" });
   // Over quota: nothing is uploaded, and this is still a 200 (clients already out repeat this step for as long as it
   // fails). A save with this id is refused (saveItem): nothing is saved without its bytes.
-  if (asset.status === "over_quota") return ok({ asset_id: asset.id, status: "over_quota" });
+  if (asset.status === "over_quota") return refusedOverQuota(cx, asset);
   const { url, expires } = await signedUploadUrl(cx.env, cx.origin, asset);
   return ok({ asset_id: asset.id, status: "upload", upload_url: url, expires_at: iso(expires) });
 };
@@ -74,6 +90,9 @@ export const completeUpload: Handler = async (cx) => {
   const discard = async (e: ApiError) => {
     await cx.env.FILES.delete(asset.r2_key);
     await cx.env.DB.prepare("DELETE FROM assets WHERE id = ? AND user_id = ? AND status = 'pending'").bind(asset.id, user.id).run();
+    // The two of them that end a save for good. The others (a size or a hash that differs) are a 409 and not written.
+    if (e.code === "too_large") await noteRefusedFile(cx, asset.content_type, "too_large");
+    if (e.code === "unsupported_type") await noteRefusedFile(cx, asset.content_type, "wrong_type");
     return e;
   };
   if (bytes.byteLength > LIMITS.asset_max_bytes) throw await discard(err("too_large"));

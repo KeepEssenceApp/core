@@ -18,6 +18,7 @@ import { ADMIN_ROUTES, runAdmin } from "./handlers/admin";
 import { getMeta, requestLoginCode, signIn } from "./handlers/signin";
 import { handleMcp } from "./mcp";
 import { authAssistant, authDevice, bearerOf, tierAllows } from "./services/accounts";
+import { kindOf, kindOfType, noteLastSave } from "./services/last-save";
 import { noteCode, noteDevice, noteRoute, noteRoutePaths } from "./services/request-log";
 import type { Cx, Handler, Result } from "./types";
 import { assertValid, coerce } from "./validate";
@@ -100,6 +101,23 @@ const PRECHECKS: Record<string, (body: Record<string, any>) => void> = {
     if (typeof body.content_type === "string" && !CONTRACT.enums.AssetType.includes(body.content_type)) throw err("unsupported_type");
   },
 };
+
+/**
+ * A save that was refused before its handler ran, on the device's row (`last_save`, core#102): a body the schema does
+ * not take, when its `kind` can still be read, and a file announced with more bytes than one file may have. Anything
+ * else that fails here is not a refusal of a save and is not written.
+ */
+async function noteRefusedEarly(cx: Cx, e: unknown): Promise<void> {
+  if (!(e instanceof ApiError) || !cx.device) return;
+  if (cx.op.operationId === "saveItem" && e.code === "bad_request") {
+    const kind = kindOf(cx.body);
+    if (kind) await noteLastSave(cx, { result: "refused", kind, reason: "invalid" });
+  }
+  if (cx.op.operationId === "requestUpload" && e.code === "too_large") {
+    const kind = kindOfType(cx.body.content_type);
+    if (kind) await noteLastSave(cx, { result: "refused", kind, reason: "too_large" });
+  }
+}
 
 /** Routes the core serves that are not operations of the contract. Kept short and listed in one place. */
 export const EXTRA_ROUTES: { method: string; path: string; why: string }[] = [
@@ -203,8 +221,13 @@ async function run(op: ContractOperation, handler: Handler, env: Env, request: R
     }
     // The assistant endpoint reads its own body: JSON-RPC has its own error shape.
     if (op.operationId !== "assistantEndpoint") cx.body = await readBody(op, request);
-    PRECHECKS[op.operationId]?.(cx.body);
-    if (op.body && op.operationId !== "assistantEndpoint") assertValid(cx.body, op.body, op.operationId === "submitResult" ? "invalid_result" : "bad_request");
+    try {
+      PRECHECKS[op.operationId]?.(cx.body);
+      if (op.body && op.operationId !== "assistantEndpoint") assertValid(cx.body, op.body, op.operationId === "submitResult" ? "invalid_result" : "bad_request");
+    } catch (e) {
+      await noteRefusedEarly(cx, e);
+      throw e;
+    }
     return respond(await handler(cx));
   } catch (e) {
     return errorResponse(e, lang, request);
