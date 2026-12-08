@@ -176,20 +176,61 @@ describe("last_save: what became of the last save a device sent", () => {
     expect(await lastSave(env, ann, ann.deviceId)).toEqual({ at: iso(T0), result: "refused", kind: "image", reason: "wrong_type" });
   });
 
-  it("not written: a body whose kind cannot be read, a missing key, a type that is not allowed at the ask, a size or hash that differs", async () => {
+  it("not written: a body whose kind cannot be read, a missing key, a size or hash that differs", async () => {
     const env = makeEnv();
     const ann = await signIn(env);
     expect((await save(env, ann.token, { kind: "video", url: "https://example.org/a" })).status).toBe(400);
     expect((await save(env, ann.token, { url: "https://example.org/a" })).status).toBe(400);
     expect((await call(env, "POST", "/v1/items", { token: ann.token, raw: "{not json", headers: { "content-type": "application/json" }, idem: idem() })).status).toBe(400);
     expect((await save(env, ann.token, { kind: "text", text: "Words." }, false)).status).toBe(400);
-    expect((await ask(env, ann.token, PNG([1]), "application/zip")).status).toBe(415);
     // The bytes that arrived are not the ones announced: a 409 at complete, and the file may be sent again.
     const up = await ask(env, ann.token, PNG([1, 2]));
     await plant(env, up.json.asset_id, PNG([9, 9]));
     expect((await call(env, "POST", `/v1/assets/${up.json.asset_id}/complete`, { token: ann.token })).status).toBe(409);
     expect(await lastSave(env, ann, ann.deviceId)).toBeNull();
     expect(await db(env, "SELECT id FROM items")).toHaveLength(0);
+  });
+
+  it("a type the core does not take, at the ask: 415 as before, written as refused `unsupported` (not `wrong_type`)", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const zip = await ask(env, ann.token, PNG([1]), "application/zip");
+    expect(zip.status).toBe(415);
+    expect(zip.json.error.code).toBe("unsupported_type");
+    expect(await lastSave(env, ann, ann.deviceId)).toEqual({ at: iso(T0), result: "refused", kind: "file", reason: "unsupported" });
+    await forget(env, ann);
+    expect((await ask(env, ann.token, PNG([1]), "image/heic")).status).toBe(415);
+    expect(await lastSave(env, ann, ann.deviceId)).toEqual({ at: iso(T0), result: "refused", kind: "image", reason: "unsupported" });
+  });
+
+  it("when the row cannot be written the answers are what they were: 201, 400 and 413, and the row is as it was", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const before = await save(env, ann.token, { kind: "text", text: "The one before." });
+    const was = { at: iso(T0), result: "saved", kind: "text", item_id: before.json.item_id };
+    advance(1000);
+    // The statement of noteLastSave fails as the database runs it, and no other statement does.
+    // (`exec`, not `prepare`: the trigger's body ends in a semicolon of its own, which the Node adapter takes for a second statement.)
+    await env.DB.exec("CREATE TRIGGER last_save_fails BEFORE UPDATE OF last_save_at ON devices BEGIN SELECT RAISE(ABORT, 'last_save cannot be written'); END");
+    try {
+      const saved = await save(env, ann.token, { kind: "link", url: "https://example.org/a" });
+      expect(saved.status).toBe(201);
+      expect(saved.json).toMatchObject({ status: "saved", message_key: "saved" });
+      expect(await db(env, "SELECT id FROM items WHERE id = ?", saved.json.item_id)).toHaveLength(1);
+      const refused = await save(env, ann.token, { kind: "link", url: "ftp://example.org/a" });
+      expect(refused.status).toBe(400);
+      expect(refused.json.error).toMatchObject({ code: "bad_request", message: "The address must start with http:// or https://." });
+      const large = await ask(env, ann.token, PNG([1]), "image/png", MAX + 1);
+      expect(large.status).toBe(413);
+      expect(large.json.error.code).toBe("too_large");
+    } finally {
+      await env.DB.exec("DROP TRIGGER last_save_fails");
+    }
+    expect(await lastSave(env, ann, ann.deviceId)).toEqual(was);
+    expect((await db(env, "SELECT last_failed_at FROM devices WHERE id = ?", ann.deviceId))[0].last_failed_at).toBeNull();
+    // With the trigger gone the next answer is written again.
+    const next = await save(env, ann.token, { kind: "text", text: "The one after." });
+    expect(await lastSave(env, ann, ann.deviceId)).toEqual({ at: iso(T0 + 1000), result: "saved", kind: "text", item_id: next.json.item_id });
   });
 
   it("not written: 401, 429, 409 while the key is at work, and a failure of the core", async () => {

@@ -90,6 +90,9 @@ export const LIMITS = CONTRACT.limits as {
   notify_wait_seconds: number;
   notify_max_wait_seconds: number;
   text_max_chars: number;
+  clip_text_max_chars: number;
+  attach_window_minutes: number;
+  item_attachments_max: number;
   feedback_per_user_per_day: number;
   connect_credentials_per_user_per_day: number;
 };

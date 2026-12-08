@@ -41,6 +41,7 @@ export const HANDLERS: Record<string, Handler> = {
   revokeDevice: devices.revokeDevice,
   getPushKey: devices.getPushKey,
   saveItem: items.saveItem,
+  addItemAttachment: items.addItemAttachment,
   listItems: items.listItems,
   searchItems: items.searchItems,
   getItem: items.getItem,
@@ -113,9 +114,11 @@ async function noteRefusedEarly(cx: Cx, e: unknown): Promise<void> {
     const kind = kindOf(cx.body);
     if (kind) await noteLastSave(cx, { result: "refused", kind, reason: "invalid" });
   }
-  if (cx.op.operationId === "requestUpload" && e.code === "too_large") {
+  // A file announced with more bytes than one file may have, or of a type the core does not take (asking again gets
+  // the same answer, which is why the second has a word of its own).
+  if (cx.op.operationId === "requestUpload" && (e.code === "too_large" || e.code === "unsupported_type")) {
     const kind = kindOfType(cx.body.content_type);
-    if (kind) await noteLastSave(cx, { result: "refused", kind, reason: "too_large" });
+    if (kind) await noteLastSave(cx, { result: "refused", kind, reason: e.code === "too_large" ? "too_large" : "unsupported" });
   }
 }
 

@@ -86,7 +86,8 @@ describe("K5 saving", () => {
     const first = await call(env, "POST", "/v1/items", { token: ann.token, body: { kind: "link", url: "https://example.org/a?utm_source=x#top" }, idem: idem() });
     const dup = await call(env, "POST", "/v1/items", { token: ann.token, body: { kind: "link", url: "https://example.org/a/" }, idem: idem(), headers: { "accept-language": "zh-CN" } });
     expect(dup.status).toBe(200);
-    expect(dup.json).toEqual({ status: "duplicate", item_id: first.json.item_id, message_key: "duplicate", message: "之前存过了，没有重复存。" });
+    // `attach_to` (r7.7): this press repeats the device's last one, so a picture of the screen may be added to the item.
+    expect(dup.json).toEqual({ status: "duplicate", item_id: first.json.item_id, message_key: "duplicate", message: "之前存过了，没有重复存。", attach_to: first.json.item_id });
     expect(await db(env, "SELECT id FROM items")).toHaveLength(1);
     await call(env, "DELETE", `/v1/items/${first.json.item_id}`, { token: ann.token });
     const fresh = await call(env, "POST", "/v1/items", { token: ann.token, body: { kind: "link", url: "https://example.org/a" }, idem: idem() });

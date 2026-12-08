@@ -36,12 +36,15 @@ export const CONTRACT: Contract = {
     "notify_wait_seconds": 30,
     "notify_max_wait_seconds": 600,
     "text_max_chars": 200000,
+    "clip_text_max_chars": 200000,
+    "attach_window_minutes": 10,
+    "item_attachments_max": 9,
     "feedback_per_user_per_day": 20,
     "connect_credentials_per_user_per_day": 10
   },
   "sharedRules": {
     "secret_like": {
-      "description": "Content that looks like a password or a credential. A client must ask the user before saving it, and must not silently drop it. A match on any pattern counts. Only text of at most `max_length_checked` characters after trimming is checked; longer text never counts, except for a pattern marked `any_length`, which is checked on text of any length. `regex` is written without inline flags so every language can compile it; `flags: i` means match without regard to case.\n",
+      "description": "Content that looks like a password or a credential. A client must ask the user before saving it, and must not silently drop it. An entry point that has no way to ask (a shortcut started by a button, with no screen of its own) does not save it, and says so in the same run. A match on any pattern counts. Only text of at most `max_length_checked` characters after trimming is checked; longer text never counts, except for a pattern marked `any_length`, which is checked on text of any length. `regex` is written without inline flags so every language can compile it; `flags: i` means match without regard to case.\n",
       "max_length_checked": 200,
       "patterns": [
         {
@@ -67,6 +70,45 @@ export const CONTRACT: Contract = {
           "name": "single_dense_string",
           "description": "One line, no spaces, 12 to 64 characters, with a lower-case letter, an upper-case letter, a digit and a symbol, and not a URL.",
           "regex": "^(?!https?://)(?=\\S*[a-z])(?=\\S*[A-Z])(?=\\S*\\d)(?=\\S*[^A-Za-z0-9])\\S{12,64}$"
+        },
+        {
+          "name": "short_digits_only",
+          "description": "Nothing but 4 to 6 digits, with at most one space or hyphen between them (482913, 482 913, 482-913). Seven digits and more do not count. Known and accepted, an ordinary number of that length counts too (2026, 10086, 3000).",
+          "regex": "^(?=(?:[ -]?[0-9]){4,6}$)[0-9]+[ -]?[0-9]+$"
+        },
+        {
+          "name": "labelled_secret_zh",
+          "description": "A Chinese label (密码, 口令, 验证码), a word that gives a value (是, 为, a colon of either width, =) and four or more visible ASCII characters. Known and accepted, a sentence that only talks about one counts too (如何设置密码: https://example.org/help).",
+          "regex": "(?:密码|口令|验证码)\\s*(?:是|为|：|:|=)\\s*[\\x21-\\x7e]{4,}"
+        },
+        {
+          "name": "verification_code_zh",
+          "description": "验证码 followed by four digits or more, as a text message writes it. The pattern reads the first 4 to 8 and does not look at what follows, so a longer number counts too.",
+          "regex": "验证码\\s*[0-9]{4,8}"
+        }
+      ]
+    },
+    "clip_key": {
+      "description": "The fingerprint a client sends in place of a copied text (`SaveRequest.clip_key`): SHA-256 of the UTF-8 bytes of the very string the client would send as `clip_text`, written as 64 lower-case hexadecimal characters. The string hashed and the string sent are the same, to the character. Neither side trims it or changes it in any way before hashing: the core computes the fingerprint again over the string it receives, as received. A client that trims what it read from the clipboard hashes the trimmed string and sends the trimmed string. The core's tests and the clients' tests read the samples below. Each sample line ends with `# gitleaks:allow`: the values are public test vectors, and a secret scanner that reads a copy of this file would otherwise take them for keys.\n",
+      "algorithm": "sha256",
+      "input": "utf-8",
+      "output": "hex-lower",
+      "samples": [
+        {
+          "text": "明天上午十点开会",
+          "clip_key": "330a37c308419c1a156650f8e9ad4d49c78dcd94811105f98aac34a8fd16afea"
+        },
+        {
+          "text": "好的👍",
+          "clip_key": "24fa063683105381cbc535c29559f18545a58e4a677d71b3394c26198ffe5e6e"
+        },
+        {
+          "text": "第一行\n第二行",
+          "clip_key": "61f8655a9b219b9ce122c6c7cd59ad09feac38240699cfec8d0c9b1e81a748ab"
+        },
+        {
+          "text": "  hello  ",
+          "clip_key": "344104d101f749841284439fff5c0bba31d272f7f7606b63bbb36694e71d02fe"
         }
       ]
     },
@@ -850,6 +892,20 @@ export const CONTRACT: Contract = {
             "type": "string",
             "maxLength": 40,
             "description": "Which entry point was used, for counts only. Example: `toolbar`, `context-menu`, `share`."
+          },
+          "clip_key": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "Only with `link`. The fingerprint of a copied text the client also holds (`x-shared-rules.clip_key`). The text itself is not in this request."
+          },
+          "attachment_ids": {
+            "type": "array",
+            "maxItems": 9,
+            "uniqueItems": true,
+            "items": {
+              "type": "string"
+            },
+            "description": "Only with `link` and `text`. Ids of stored pictures to save with the item, in this order."
           }
         }
       }
@@ -971,6 +1027,67 @@ export const CONTRACT: Contract = {
       "bodyType": null,
       "bodyRequired": false,
       "body": null
+    },
+    {
+      "operationId": "addItemAttachment",
+      "method": "POST",
+      "path": "/v1/items/{id}/attachments",
+      "auth": "device",
+      "tier": "save",
+      "tool": null,
+      "readOnly": false,
+      "idempotent": true,
+      "params": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "Idempotency-Key",
+          "in": "header",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "minLength": 8,
+            "maxLength": 128
+          }
+        }
+      ],
+      "bodyType": "application/json",
+      "bodyRequired": true,
+      "body": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "asset_id"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "asset_id": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "clip_text"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "clip_text": {
+                "type": "string",
+                "maxLength": 200000
+              }
+            }
+          }
+        ]
+      }
     },
     {
       "operationId": "pinItem",

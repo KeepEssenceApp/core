@@ -1,15 +1,25 @@
 // What became of the last save a device sent (core#102, `Device.last_save` in the contract): saved, a duplicate, or
 // refused and why. One per device, the newer one over the older. It is written at the core's final answers on the
-// way of a save (POST /v1/items, POST /v1/assets, POST /v1/assets/{id}/complete) and nowhere else; the answers
-// themselves, their codes and their sentences, are what they were.
+// way of a save (POST /v1/items, POST /v1/assets, POST /v1/assets/{id}/complete, and a picture sent to
+// POST /v1/items/{id}/attachments) and nowhere else; the answers themselves, their codes and their sentences, are
+// what they were.
+//
+// `Device.last_failed` (r7.7) is the last of them that was refused: the same time, kind and reason, written in the
+// same statement as a refused `last_save` and at no other moment, so a later save that went through leaves it.
 import { now } from "../clock";
 import { ApiError } from "../errors";
 import type { Cx, DeviceRow, ItemRow } from "../types";
 import { iso } from "../util";
 
 export type SaveKind = ItemRow["kind"];
-export type RefusedReason = "no_room" | "too_large" | "bad_address" | "file_gone" | "file_pending" | "wrong_type" | "invalid";
-export type Outcome = { result: "saved" | "duplicate"; kind: SaveKind; itemId: string } | { result: "refused"; kind: SaveKind; reason: RefusedReason };
+export type RefusedReason = "no_room" | "too_large" | "bad_address" | "file_gone" | "file_pending" | "wrong_type" | "unsupported" | "invalid";
+/**
+ * A refusal names an item only when it is the 400 of a picture sent to POST /v1/items/{id}/attachments: the item the
+ * picture was sent for, so that the device can still add to it (the gate of that operation reads this id).
+ */
+export type Outcome =
+  | { result: "saved" | "duplicate" | "attached"; kind: SaveKind; itemId: string }
+  | { result: "refused"; kind: SaveKind; reason: RefusedReason; itemId?: string };
 
 const KINDS: readonly string[] = ["link", "text", "image", "file"];
 
@@ -49,15 +59,18 @@ export async function noteLastSave(cx: Pick<Cx, "env" | "device">, outcome: Outc
   const device = cx.device;
   if (!device) return;
   const at = now();
-  const itemId = outcome.result === "refused" ? null : outcome.itemId;
+  const itemId = outcome.itemId ?? null;
   const reason = outcome.result === "refused" ? outcome.reason : null;
+  // A refusal is also the device's last refused save, in the same statement: both are written or neither is.
+  const failed = reason ? ", last_failed_at = ?1, last_failed_kind = ?3, last_failed_reason = ?5" : "";
   try {
     await cx.env.DB.prepare(
-      "UPDATE devices SET last_save_at = ?, last_save_result = ?, last_save_kind = ?, last_save_item_id = ?, last_save_reason = ? WHERE id = ? AND user_id = ?",
+      `UPDATE devices SET last_save_at = ?1, last_save_result = ?2, last_save_kind = ?3, last_save_item_id = ?4, last_save_reason = ?5${failed} WHERE id = ?6 AND user_id = ?7`,
     )
       .bind(at, outcome.result, outcome.kind, itemId, reason, device.id, device.user_id)
       .run();
     Object.assign(device, { last_save_at: at, last_save_result: outcome.result, last_save_kind: outcome.kind, last_save_item_id: itemId, last_save_reason: reason });
+    if (reason) Object.assign(device, { last_failed_at: at, last_failed_kind: outcome.kind, last_failed_reason: reason });
   } catch (e) {
     console.warn("last_save: not written", String(e));
   }
@@ -73,4 +86,10 @@ export function lastSaveView(d: DeviceRow) {
     ...(d.last_save_item_id ? { item_id: d.last_save_item_id } : {}),
     ...(d.last_save_reason ? { reason: d.last_save_reason } : {}),
   };
+}
+
+/** `Device.last_failed`: null until a save of the device was refused. It names no item, whichever answer wrote it. */
+export function lastFailedView(d: DeviceRow) {
+  if (d.last_failed_at == null || !d.last_failed_kind || !d.last_failed_reason) return null;
+  return { at: iso(d.last_failed_at), kind: d.last_failed_kind, reason: d.last_failed_reason };
 }

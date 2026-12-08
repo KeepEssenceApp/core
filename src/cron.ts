@@ -9,7 +9,7 @@ import { purgeItemStatements } from "./handlers/items";
 import { cleanAssets, deleteIfUnreferenced, errorCode, ObjectNotDeleted, SuccessorUnknown } from "./services/assets";
 import { keepHandledLines } from "./services/digests";
 import { loadFetchSettings } from "./services/fetchers";
-import { fetchItemContent, WAITING_STATES } from "./services/items";
+import { fetchItemContent, filesOfItem, WAITING_STATES } from "./services/items";
 import { leaveQueueStatements } from "./services/notes";
 import { sendDueNotifications } from "./services/notify";
 import { cancelArchivedJob, pollVideo, POLLS_PER_RUN, type WaitingItem } from "./services/video";
@@ -202,11 +202,14 @@ export async function cleanArchive(env: Env): Promise<void> {
   let removed = 0;
   let failed = 0;
   for (const item of rows.results) {
+    // The item's own file and its pictures (r7.7), read before the item goes: each is asked about once it has.
+    let files: string[] = [];
     try {
       // The rows above were read a moment ago. Since then another run, or the user's own delete, may have removed
       // the item, and an administrator may have suspended the account. So the batch asks again as it writes
       // (purgeItemStatements): the item's reference to its file comes off only when the batch still finds the item,
       // and nothing at all is written when the account is suspended by then.
+      files = await filesOfItem(env, item);
       const done = await env.DB.batch(purgeItemStatements(env, item.user_id, item.id, { unlessSuspended: true }));
       if (!done[done.length - 1]?.meta.changes) continue;
       removed++;
@@ -215,25 +218,26 @@ export async function cleanArchive(env: Env): Promise<void> {
       console.error(`cron archive: item ${item.id} not removed: ${e instanceof Error ? e.message : String(e)}`);
       continue;
     }
-    if (!item.asset_id) continue;
-    try {
-      await deleteIfUnreferenced(env, item.user_id, item.asset_id);
-    } catch (e) {
-      // The item is gone and its reference with it. What is left depends on where the file step stopped, and the
-      // line says which; the error's code only, since the file store's message names a path with the account in it.
-      if (e instanceof ObjectNotDeleted) {
-        // The asset's row and its bytes in the quota went, the object did not: no row names it any more, so
-        // cleanAssets will not find it. It stays on disk until the same bytes are uploaded again; this line is
-        // the only trace of it.
-        console.error(`cron archive: item ${item.id} removed, delete of its stored object failed (${e.code}): the object is left, no row names it`);
-      } else if (e instanceof SuccessorUnknown) {
-        // The asset's row and its bytes in the quota went; whether the same bytes were uploaded again since could
-        // not be read, so the object was not deleted: it may be the new row's. If there is no new row, it is left
-        // like the one above, with no row to find it by.
-        console.error(`cron archive: item ${item.id} removed, its file's old row is removed, whether a new row has the same file could not be read (${e.code}): the stored object is kept, its delete was skipped`);
-      } else {
-        // The database step failed: the asset's row is still there with no reference, and cleanAssets takes it.
-        console.error(`cron archive: item ${item.id} removed, removing its file's row failed (${errorCode(e)}): left for the clean-up of unreferenced files`);
+    for (const file of files) {
+      try {
+        await deleteIfUnreferenced(env, item.user_id, file);
+      } catch (e) {
+        // The item is gone and its reference with it. What is left depends on where the file step stopped, and the
+        // line says which; the error's code only, since the file store's message names a path with the account in it.
+        if (e instanceof ObjectNotDeleted) {
+          // The asset's row and its bytes in the quota went, the object did not: no row names it any more, so
+          // cleanAssets will not find it. It stays on disk until the same bytes are uploaded again; this line is
+          // the only trace of it.
+          console.error(`cron archive: item ${item.id} removed, delete of its stored object failed (${e.code}): the object is left, no row names it`);
+        } else if (e instanceof SuccessorUnknown) {
+          // The asset's row and its bytes in the quota went; whether the same bytes were uploaded again since could
+          // not be read, so the object was not deleted: it may be the new row's. If there is no new row, it is left
+          // like the one above, with no row to find it by.
+          console.error(`cron archive: item ${item.id} removed, its file's old row is removed, whether a new row has the same file could not be read (${e.code}): the stored object is kept, its delete was skipped`);
+        } else {
+          // The database step failed: the asset's row is still there with no reference, and cleanAssets takes it.
+          console.error(`cron archive: item ${item.id} removed, removing its file's row failed (${errorCode(e)}): left for the clean-up of unreferenced files`);
+        }
       }
     }
   }

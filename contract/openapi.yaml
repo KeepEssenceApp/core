@@ -86,6 +86,9 @@ x-limits:
   notify_wait_seconds: 30
   notify_max_wait_seconds: 600
   text_max_chars: 200000
+  clip_text_max_chars: 200000
+  attach_window_minutes: 10
+  item_attachments_max: 9
   feedback_per_user_per_day: 20
   connect_credentials_per_user_per_day: 10
 
@@ -94,7 +97,9 @@ x-shared-rules:
   secret_like:
     description: >
       Content that looks like a password or a credential. A client must ask the user before
-      saving it, and must not silently drop it. A match on any pattern counts. Only text of at
+      saving it, and must not silently drop it. An entry point that has no way to ask (a shortcut
+      started by a button, with no screen of its own) does not save it, and says so in the same
+      run. A match on any pattern counts. Only text of at
       most `max_length_checked` characters after trimming is checked; longer text never counts,
       except for a pattern marked `any_length`, which is checked on text of any length.
       `regex` is written without inline flags so every language can compile it; `flags: i`
@@ -115,6 +120,34 @@ x-shared-rules:
       - name: single_dense_string
         description: One line, no spaces, 12 to 64 characters, with a lower-case letter, an upper-case letter, a digit and a symbol, and not a URL.
         regex: "^(?!https?://)(?=\\S*[a-z])(?=\\S*[A-Z])(?=\\S*\\d)(?=\\S*[^A-Za-z0-9])\\S{12,64}$"
+      - name: short_digits_only
+        description: Nothing but 4 to 6 digits, with at most one space or hyphen between them (482913, 482 913, 482-913). Seven digits and more do not count. Known and accepted, an ordinary number of that length counts too (2026, 10086, 3000).
+        regex: "^(?=(?:[ -]?[0-9]){4,6}$)[0-9]+[ -]?[0-9]+$"
+      - name: labelled_secret_zh
+        description: "A Chinese label (密码, 口令, 验证码), a word that gives a value (是, 为, a colon of either width, =) and four or more visible ASCII characters. Known and accepted, a sentence that only talks about one counts too (如何设置密码: https://example.org/help)."
+        regex: "(?:密码|口令|验证码)\\s*(?:是|为|：|:|=)\\s*[\\x21-\\x7e]{4,}"
+      - name: verification_code_zh
+        description: 验证码 followed by four digits or more, as a text message writes it. The pattern reads the first 4 to 8 and does not look at what follows, so a longer number counts too.
+        regex: "验证码\\s*[0-9]{4,8}"
+  clip_key:
+    description: >
+      The fingerprint a client sends in place of a copied text (`SaveRequest.clip_key`): SHA-256 of
+      the UTF-8 bytes of the very string the client would send as `clip_text`, written as 64
+      lower-case hexadecimal characters. The string hashed and the string sent are the same, to
+      the character. Neither side trims it or changes it in any way before hashing: the core
+      computes the fingerprint again over the string it receives, as received. A client that
+      trims what it read from the clipboard hashes the trimmed string and sends the trimmed
+      string. The core's tests and the clients' tests read the samples below. Each sample line ends
+      with `# gitleaks:allow`: the values are public test vectors, and a secret scanner that reads a
+      copy of this file would otherwise take them for keys.
+    algorithm: sha256
+    input: utf-8
+    output: hex-lower
+    samples:
+      - { text: "明天上午十点开会", clip_key: "330a37c308419c1a156650f8e9ad4d49c78dcd94811105f98aac34a8fd16afea" } # gitleaks:allow
+      - { text: "好的👍", clip_key: "24fa063683105381cbc535c29559f18545a58e4a677d71b3394c26198ffe5e6e" } # gitleaks:allow
+      - { text: "第一行\n第二行", clip_key: "61f8655a9b219b9ce122c6c7cd59ad09feac38240699cfec8d0c9b1e81a748ab" } # gitleaks:allow
+      - { text: "  hello  ", clip_key: "344104d101f749841284439fff5c0bba31d272f7f7606b63bbb36694e71d02fe" } # gitleaks:allow
   save_messages:
     description: >
       The one sentence a saving client shows. The core returns the key and the text. When the
@@ -552,6 +585,76 @@ paths:
 
         The same answer is given for an `asset_id` whose bytes are stored but have stopped counting
         towards the quota (see `POST /v1/assets`), when the quota has no room to count them again.
+
+        **A link and a copied text in one run (`clip_key`).** A client that saves the page in front
+        of the user and also holds a copied text does not send the text. It sends the text's
+        fingerprint as `clip_key` (`x-shared-rules.clip_key`), with `kind: link` and no other kind.
+        With any other `kind`, or when it is not 64 lower-case hexadecimal characters, the answer
+        is 400 `bad_request` and nothing is written; the device's `last_save` is `refused`, with
+        the `kind` of the request and `reason` `invalid`.
+        The answer then carries `clip`: `already` when the core has seen this fingerprint and the
+        item it was remembered with is still living (the text is not sent), `wanted` when not (the
+        client sends it with `POST /v1/items/{id}/attachments`, where `{id}` is the `item_id` of
+        this answer). When a fingerprint is remembered is said at that operation. `wanted` does not
+        say that no item holds the words: a text item saved before fingerprints were kept, or the
+        same words with other spacing, is answered `wanted` first, and `already` when the text is
+        then sent. `status`,
+        `item_id`, `message_key` and `message` are those of the link, as without `clip_key`. A text
+        that was not copied anew therefore leaves the device once at most. When the copied text is
+        the only thing of the run it is saved as today, `kind: text` or `kind: link`, without
+        `clip_key`. Neither `clip_key` nor the text is written to a log or into the sentence of an
+        error.
+
+        A `text` whose words are those of the `clip_text` of a living item (differences in spacing
+        do not count) is answered `duplicate`, with the `item_id` of the item that carries it.
+
+        **A second press on the same thing (`attach_to`).** The answer carries `attach_to`, the id
+        of an item, when all of these hold: it is `duplicate`; the run has nothing new to save
+        (`clip` is absent or `already`); the item is a link or a text; it is the item the last final
+        answer to this device named (`Device.last_save.item_id`); and that answer is not older than
+        `attach_window_minutes`, by the core's clock. Every final answer becomes the device's last
+        one, so a press more than ten minutes after the last carries no `attach_to` and the press
+        right after it does. `attach_to` is the core's sign to the client that this press repeats
+        the last one and a picture of the screen may be added; its value is the `item_id` of the
+        same answer. A client that gets it may take a picture of the screen, upload it
+        (`POST /v1/assets`, `PUT`, `complete`) and add it with `POST /v1/items/{id}/attachments`.
+        A client that does not know these fields leaves them out and ignores them; its answers are
+        what they were.
+
+        After a picture was refused by `POST /v1/items/{id}/attachments` (400), `last_save` still
+        names the item, so the next press within the window is answered `duplicate` with
+        `attach_to` again. After a refusal at an upload step (`POST /v1/assets`, `complete`) or at
+        `POST /v1/items`, `last_save` names no item (the core does not know there which item the
+        picture was for): the next press is answered `duplicate` without `attach_to`, and the one
+        right after it carries `attach_to`, as after more than ten minutes. An item that already
+        has `item_attachments_max` pictures is given `attach_to` like any other: the client takes
+        the picture, is answered `full`, and saves it as an item of its own.
+
+        `attachment_ids` saves a link or a text together with pictures already uploaded. Such a
+        save is judged in three steps, in this order:
+
+        1. What is wrong with the request itself is answered first: `attachment_ids` with `image`
+           or `file`, one id twice, or more than `item_attachments_max` ids. 400, and the `reason`
+           is `invalid`, whether or not the link or the text is a duplicate. (The same place as a
+           `clip_key` sent with the wrong `kind`: the request alone shows it.)
+        2. Then whether the link or the text is a duplicate. If it is: 200 `duplicate`, and none
+           of the pictures is looked at, not whether it is there, not whether it is an image, not
+           whether there is room. Nothing is added, the pictures neither. `last_save` is
+           `duplicate` with `item_id`, and `attach_to` is given on its own condition, which the
+           pictures of the request do not change. A picture for an item already saved goes the way
+           of `POST /v1/items/{id}/attachments`: this answer has made the item the one `last_save`
+           names, so its gate is open.
+        3. Only when a new item is to be stored are the pictures looked at, one by one in the
+           order of the request, each for what is wrong with the file itself, in this order: no
+           such file (`file_gone`), bytes not arrived yet (`file_pending`), not an image
+           (`wrong_type`). The first picture at fault gives the `reason` and the sentence; those
+           after it are not looked at. Only when none of them is at fault is the room asked about,
+           once for all of them together (`no_room`).
+
+        A save refused at step 3 is answered 400 `bad_request` and nothing is written: the link or
+        the text is not saved either. The device's `last_save` is then `refused` with the `kind`
+        of the request (`link` or `text`: what was refused is this save, not a picture) and the
+        `reason` `POST /v1/items/{id}/attachments` gives for the same fault.
       x-tier: save
       parameters:
         - { $ref: "#/components/parameters/IdempotencyKey" }
@@ -665,6 +768,106 @@ paths:
       x-tier: manage
       responses:
         "204": { description: Deleted }
+
+  /v1/items/{id}/attachments:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [save]
+      operationId: addItemAttachment
+      summary: Add one picture, or the copied text, to the item this device has just saved.
+      description: |
+        The body holds exactly one of `asset_id` (a picture) and `clip_text` (the copied text whose
+        fingerprint the save answered `wanted`). Both, or neither: 400, and the device's `last_save`
+        is not written.
+
+        **Which item.** A device of any tier may add only to the item the last final answer to this
+        device named (`Device.last_save.item_id`: the `item_id` of the answer it has just got; when
+        that answer carried `attach_to`, the same id), and only within `attach_window_minutes` of
+        that answer. Any other id (of another user, unknown, past the window, not the last one), an
+        item that is no longer living, a picture for an item that is not a link or a text, a text
+        for an item that is not a link: 403 `forbidden`, the same sentence for all, which does not
+        tell whether the item exists. That is the only gate. The core does not check whether the
+        answer carried `attach_to`: a picture may be added to an item just answered 201 `saved`.
+        That a client takes a picture of the screen only when it got `attach_to` is the client's
+        rule, not the core's. The gate is judged first: the picture or the text is looked at only
+        once the request has passed it. One 400 comes before the gate: a body that holds both
+        `asset_id` and `clip_text`, or neither. The gate has to know whether a picture or a text
+        was sent, and this 400 reads the body alone, so it tells nothing about the item; it does
+        not write `last_save`. Every other 400 of this operation comes after the gate.
+
+        A 400 or a 403 of this operation is not kept under the `Idempotency-Key`: the same key sent
+        again is handled as a new request. Only an answer that succeeded (200, 201) is replayed.
+
+        **A picture.** `asset_id` is a file of this user, stored, of one of the four image types.
+        No such file, bytes not arrived yet, no room in the storage quota: 400, with the sentences
+        `POST /v1/items` answers for the same three; not an image: 400. When more than one of
+        these holds, the answer is the first in this order: no such file, bytes not arrived yet,
+        not an image, no room. After such a 400 the
+        device's `last_save` is `refused` and still carries the `item_id` of this item, with this
+        answer's time: the same item can be added to again within `attach_window_minutes` of the
+        refusal, and the next press on the same thing is answered `duplicate` with `attach_to`.
+        An item that already has
+        `item_attachments_max` pictures: 200 with `status: full`. That is not an error: nothing is
+        added, the device's `last_save` is not written, and the same `asset_id` can be used as it
+        is to save an item of its own (`POST /v1/items`, `kind: image`). Added: 201 `added`, with
+        `asset_id` and the item's `attachment_ids`.
+        The same picture added again under a new key: 200 `already`, nothing written. `already`
+        comes before `full`: a picture the item already has is answered `already` even when the
+        item has `item_attachments_max` pictures. `full` comes after what is wrong with the file
+        itself and before the room: nothing would be added, so no room is not the reason. A picture
+        counts towards the storage quota while its item is living, once however many refer to it.
+        After 201 the device's `last_save` is `attached` and its time is this answer's, so the next
+        press may add another.
+
+        **The copied text.** `clip_text` is the string whose fingerprint was sent; the core computes
+        the fingerprint again over what it receives. Empty after trimming, or longer than
+        `clip_text_max_chars`: 400. If a living item of this user already holds the same words, as
+        its text or as its `clip_text` (differences in spacing do not count): 200 `already`, nothing
+        stored. Otherwise it is stored, 201 `added`: into this item's `clip_text` when the item was
+        saved less than `attach_window_minutes` ago and has no `clip_text` yet; if not, as a text
+        item of its own, saved as `POST /v1/items` saves a text, and the answer carries its id as
+        `clip_item_id`. Adding the text is the second half of the same run: it never changes
+        `last_save`, whether it succeeds or not.
+
+        The core remembers a fingerprint with the item that holds its text: when the text is added
+        here (stored, or found already there), and when `POST /v1/items` answers `saved` or
+        `duplicate` for a `text` (over the `text` of the request, as received). A fingerprint is
+        "seen" only while that item is living; it goes when the item is deleted. A request that
+        fails leaves nothing behind: the next save of the same link with the same `clip_key` is
+        answered `duplicate` and `wanted` again.
+      x-tier: save
+      parameters:
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  required: [asset_id]
+                  additionalProperties: false
+                  properties:
+                    asset_id: { type: string }
+                - type: object
+                  required: [clip_text]
+                  additionalProperties: false
+                  properties:
+                    clip_text: { type: string, maxLength: 200000 }
+      responses:
+        "200":
+          description: Already there (`already`), or the item has all the pictures it can take (`full`). Nothing was written.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AttachmentResult" }
+        "201":
+          description: Added
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AttachmentResult" }
+        "400": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
 
   /v1/items/{id}/pin:
     parameters:
@@ -1990,6 +2193,12 @@ components:
           description: |
             The last final answer the core gave this device on the way of a save; `null` when there was none
             yet. Only the latest is kept. Absent for an assistant.
+        last_failed:
+          oneOf: [{ $ref: "#/components/schemas/LastFailed" }, { type: "null" }]
+          description: |
+            The last save of this device that was refused; `null` when there was none yet. A later save
+            that went through does not clear it; only a later refusal replaces it. Absent for an assistant.
+            A device reads its own in `GET /v1/devices/me`, as it reads its `last_save`.
 
     LastSave:
       type: object
@@ -2004,16 +2213,32 @@ components:
         - `POST /v1/items` 400 → `refused`, with `reason` `no_room` (an image or a file the storage has no room
           for), `bad_address` (the address is not one that can be read, or does not start with http:// or
           https://), `file_gone` (no row for `asset_id`), `file_pending` (its bytes have not arrived), and
-          `invalid` for any other 400 of a request whose `kind` could be read;
-        - `POST /v1/assets` 413 → `refused` `too_large`; 200 with `status: over_quota` → `refused` `no_room`;
-        - `POST /v1/assets/{id}/complete` 413 → `refused` `too_large`; 415 → `refused` `wrong_type`.
+          `invalid` for any other 400 of a request whose `kind` could be read. A fault in one of its
+          `attachment_ids` is written with the `reason` `POST /v1/items/{id}/attachments` gives the same
+          fault (`no_room`, `file_gone`, `file_pending`, `wrong_type` for a file that is not an image).
+          At this operation `kind` is always the `kind` of the request;
+        - `POST /v1/assets` 413 → `refused` `too_large`; 415 → `refused` `unsupported` (the content type asked
+          for is one the core does not take: asking again gets the same answer); 200 with
+          `status: over_quota` → `refused` `no_room`;
+        - `POST /v1/assets/{id}/complete` 413 → `refused` `too_large`; 415 → `refused` `wrong_type`;
+        - `POST /v1/items/{id}/attachments` with exactly `asset_id` in its body: 201 → `attached`, with the
+          `item_id` of the item the picture was added to and `kind` `image`; 400 → `refused`, `kind` `image`,
+          with the `item_id` of the item the picture was sent for, and `reason` `no_room`, `file_gone`,
+          `file_pending` or `wrong_type` (not an image), and `invalid` for any other. A request that gets
+          this 400 has passed the gate of that operation, so the `item_id` lets no one add to an item they
+          could not add to before.
+        A save with `clip_key` is written as the save of its link (`saved` or `duplicate`, `kind` `link`).
         At the two asset operations `kind` is `image` for a content type `image/*` and `file` for any other;
         the core cannot tell there whether the file is for an item or for a note.
 
         Not written: 401, 409, 429 and 5xx; a request that never got an answer; a repeat under an
         Idempotency-Key that already has its answer (`at` stays the time of the first answer); a 400 whose
-        `kind` could not be read; `PUT` to the upload address (it carries no device credential); the 409 of
-        `complete` for a file over quota (`POST /v1/assets` wrote it before).
+        `kind` could not be read; the 400 of a `POST /v1/items` sent without an Idempotency-Key (it is
+        answered before the body is read, so it is not written even when the body carries a readable
+        `kind`); `PUT` to the upload address (it carries no device credential); the 409 of
+        `complete` for a file over quota (`POST /v1/assets` wrote it before); `POST /v1/items/{id}/attachments`
+        with `clip_text`, whatever its answer; its 200 (`already`, `full`) and 403 with `asset_id`; its 400
+        for a body that holds both `asset_id` and `clip_text`, or neither.
 
         A client that meets a `result`, a `kind` or a `reason` it does not know treats it as "there was a
         save, its outcome is unknown" and does not fail: values will be added to these three.
@@ -2021,13 +2246,26 @@ components:
         What each `reason` means for the person, by shortcut revision, is in `contract/last-save.md`.
       properties:
         at: { type: string, format: date-time, description: When the core answered. }
-        result: { type: string, enum: [saved, duplicate, refused] }
+        result: { type: string, enum: [saved, duplicate, refused, attached] }
         kind: { $ref: "#/components/schemas/ItemKind" }
-        item_id: { type: string, description: "Present for `saved` and `duplicate`. The item may have been deleted or have expired since." }
+        item_id: { type: string, description: "Present for `saved`, `duplicate` and `attached`, and for `refused` when the answer was the 400 of `POST /v1/items/{id}/attachments` for a picture: the item the picture was sent for. Absent for every other `refused`. The item may have been deleted or have expired since." }
         reason:
           type: string
-          enum: [no_room, too_large, bad_address, file_gone, file_pending, wrong_type, invalid]
+          enum: [no_room, too_large, bad_address, file_gone, file_pending, wrong_type, unsupported, invalid]
           description: Present for `refused`.
+
+    LastFailed:
+      type: object
+      required: [at, kind, reason]
+      description: |
+        The last refused save of a device: the `at`, `kind` and `reason` that `LastSave` held when its
+        `result` was `refused`. Written at every answer that writes `last_save` as `refused`, with the same
+        three values, and at no other. It has no `item_id`, whichever answer wrote it. A client that meets a `kind` or a `reason` it does not know treats it
+        as "a save was refused, the reason is unknown" and does not fail.
+      properties:
+        at: { type: string, format: date-time, description: When the core answered. }
+        kind: { $ref: "#/components/schemas/ItemKind" }
+        reason: { type: string, enum: [no_room, too_large, bad_address, file_gone, file_pending, wrong_type, unsupported, invalid] }
 
     DeviceGrant:
       type: object
@@ -2061,6 +2299,8 @@ components:
         text: { type: string, maxLength: 200000, description: "Required for `text`. For `link`, text the client already has (a selection, or the page body)." }
         asset_id: { type: string, description: Required for `image` and `file`. }
         entry: { type: string, maxLength: 40, description: "Which entry point was used, for counts only. Example: `toolbar`, `context-menu`, `share`." }
+        clip_key: { type: string, pattern: "^[0-9a-f]{64}$", description: "Only with `link`. The fingerprint of a copied text the client also holds (`x-shared-rules.clip_key`). The text itself is not in this request." }
+        attachment_ids: { type: array, maxItems: 9, uniqueItems: true, items: { type: string }, description: "Only with `link` and `text`. Ids of stored pictures to save with the item, in this order." }
 
     SaveResult:
       type: object
@@ -2071,6 +2311,22 @@ components:
         message_key: { type: string, description: A key of `x-shared-rules.save_messages`. }
         message: { type: string }
         image_stored: { type: boolean, description: "Present for an `image` or a `file`, and then `true`. `false` was the answer of a save whose bytes did not fit the storage quota; such a save is now refused and `false` is no longer returned." }
+        clip: { type: string, enum: [wanted, already], description: "Present when the request carried `clip_key`. `already`: the core has seen this fingerprint and the item it was remembered with is still living, do not send the text. `wanted`: it has not, send the text." }
+        attach_to: { type: string, description: "Present when a picture may now be added to the item just saved again: the id of that item, for `POST /v1/items/{id}/attachments`." }
+
+    AttachmentResult:
+      type: object
+      required: [item_id, status]
+      description: |
+        The answer of `POST /v1/items/{id}/attachments`. It is not the answer of a save: its `status` is
+        `added`, `already` or `full` and never `saved` or `duplicate`, and it has no `message_key`.
+        `full` is given only when a picture was sent.
+      properties:
+        item_id: { type: string, description: The item of the path. }
+        status: { type: string, enum: [added, already, full], description: "`full`: the item already has `item_attachments_max` pictures and this one was not added." }
+        asset_id: { type: string, description: Present when a picture was sent. }
+        attachment_ids: { type: array, items: { type: string }, description: "Present when a picture was sent: the pictures of the item after this request (with `full`, unchanged), in the order of `Item.attachment_ids`." }
+        clip_item_id: { type: string, description: "Present when the copied text was stored as a text item of its own: that item's id." }
 
     Analysis:
       type: object
@@ -2120,6 +2376,7 @@ components:
         signal: { type: [string, "null"], enum: [not_interested, seen, null] }
         in_queue: { type: boolean }
         analysis: { oneOf: [{ $ref: "#/components/schemas/Analysis" }, { type: "null" }] }
+        attachment_ids: { type: array, items: { type: string }, description: "The pictures of the item: those saved with it (`SaveRequest.attachment_ids`, in the order of the request) and then those added after it was saved (`POST /v1/items/{id}/attachments`), the first added first; `[]` when there is none. Each is downloaded with `GET /v1/assets/{id}`. Not the item's own file (`asset_id`)." }
 
     ItemDetail:
       allOf:
@@ -2129,6 +2386,7 @@ components:
             body: { type: [string, "null"], description: "The author's own words: the caption, the text of the page. Never what was recognized from a video." }
             recognized_text: { type: [string, "null"], description: "What was recognized from the sound of the item's video, at most 30000 characters. Not the author's, and it may contain mistakes: show it apart from `body`, with `shared_rules.video.recognized_text_note`. Part of the item: gone with it, and in the export." }
             asset_id: { type: [string, "null"] }
+            clip_text: { type: [string, "null"], description: "A text that was copied when the link was saved, sent along by the client. Not the page's: show it apart from `body`. Part of the item: gone with it, and in the export." }
             tags: { type: array, description: "No `expiry:` tag is listed while the item is pinned.", items: { type: string, description: "`kind:value`" } }
             expiry_days: { type: [integer, "null"] }
             expires_at: { type: [string, "null"], format: date-time, description: When the item will be deleted. Null when pinned. }
@@ -2422,7 +2680,7 @@ components:
           items: { $ref: "#/components/schemas/Note" }
         items:
           type: array
-          description: "The items that still exist, oldest first."
+          description: "The items that still exist, oldest first. Each carries its `clip_text` and its `attachment_ids`; the pictures are among `files`. No fingerprint of a copied text is exported."
           items:
             allOf:
               - $ref: "#/components/schemas/ItemDetail"
@@ -2520,6 +2778,16 @@ components:
             content_unavailable: { type: boolean }
             asset_type: { type: [string, "null"], description: The content type of the item's file. }
             asset_url: { type: [string, "null"], description: A short-lived download address for an image or file. }
+            clip_text: { type: [string, "null"], description: "A text the user had copied when saving the link. Not the page's words." }
+            attachments:
+              type: array
+              description: "The pictures of the item, those saved with it and then those the user added after saving it, in the order of `Item.attachment_ids`. Empty when there is none."
+              items:
+                type: object
+                required: [asset_type, asset_url]
+                properties:
+                  asset_type: { type: string }
+                  asset_url: { type: string, description: A short-lived download address. }
             saved_at: { type: string, format: date-time }
         analysis: { oneOf: [{ $ref: "#/components/schemas/Analysis" }, { type: "null" }] }
         deep_read: { oneOf: [{ $ref: "#/components/schemas/DeepReadReport" }, { type: "null" }] }
