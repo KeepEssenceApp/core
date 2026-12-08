@@ -492,8 +492,12 @@ const DIGEST_ASKS = 2;
 export async function digestForUser(env: Env, user: UserRow): Promise<boolean> {
   const actor = await builtinActor(env, user.id, "worker");
   if (!actor || user.role_digest !== actor.assistantId) return false;
+  // 0 stops the built-in digest. Above 0 nothing is counted (core#122): a day has one row in `digests`, so one digest
+  // at most, and digestDue() gives a day only while it has none. The count that was kept here went by the day of
+  // writing: a digest written after midnight used up the next day's one, that day's digest then waited for midnight
+  // and used up the day after's, and so on for good.
+  if ((await setting(env, "digest_per_user_per_day")) === 0) return false;
   if (!(await digestDue(env, user))) return false;
-  if ((await capLeft(env, user, "digest", await setting(env, "digest_per_user_per_day"))) === 0) return false;
   const claim = await claimWork(env, actor, "digest", 1);
   if (!claim.claim_id) return false;
   await seen(env, actor);

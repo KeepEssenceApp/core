@@ -622,7 +622,6 @@ export async function submitResults(
           ),
         );
       }
-      if (actor.builtIn) statements.push(capStatement(env, user, "digest"));
       accept(r.day);
     }
   } else {

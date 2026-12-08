@@ -9,6 +9,7 @@ import { DIGEST_HOUR, digestParts, type DigestRow } from "../services/digests";
 import { idempotent } from "../services/guard";
 import { displayTitle, liveItem, namesOf, signature } from "../services/items";
 import { createNote, findNotes, leaveQueueStatements, noteMarkdown, noteSummary, noteView, type NoteRow } from "../services/notes";
+import { setting } from "../services/settings";
 import { recordDeepDive, usageCounted } from "../services/work";
 import type { Env } from "../env";
 
@@ -314,6 +315,9 @@ export const getStatus: Handler = async (cx) => {
     if (local.hour < DIGEST_HOUR) reason = "not_yet_time";
     else if (!user.role_digest) reason = "no_assistant";
     else if ((analysed.results[0]?.n ?? 0) === 0) reason = "nothing_analysed";
+    // The built-in assistant has the digest and is turned off for it (`digest_per_user_per_day` is 0): nobody is
+    // going to write one, and the page must not say one is on its way (core#122).
+    else if (assistants.some((a) => a.id === user.role_digest && a.built_in === "worker") && (await setting(cx.env, "digest_per_user_per_day")) === 0) reason = "no_assistant";
     else reason = "waiting_for_assistant";
   }
   const oldest: number | null = waiting.results[0]?.oldest ?? null;

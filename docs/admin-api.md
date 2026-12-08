@@ -206,6 +206,9 @@ runtime setting stored, every number is what the environment and the code give.
 | `analysis_per_user_per_day` | `ANALYSIS_PER_USER_PER_DAY` | 200 | 0 – 10000 |
 | `digest_per_user_per_day` | `DIGEST_PER_USER_PER_DAY` | 1 | 0 – 10 |
 
+`digest_per_user_per_day` is read as off (0) or on (any other number): a day has one digest at most whatever
+the number, and nothing is counted against it.
+
 - `GET /admin/assistants/settings` →
 
 ```json
