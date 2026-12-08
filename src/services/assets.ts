@@ -127,7 +127,7 @@ export function refStatement(env: Env, userId: string, assetId: string, delta: 1
  *
  * The third list is the pictures of the items the user still has (r7.7): a picture counts while its item is living,
  * once however many refer to it. The pictures come from `item_attachments_user` alone, and whether the item of each
- * is living from `items_live_id` alone (migration 0105), one look-up for each picture: the item's row is not opened.
+ * is living from `items_live_id` alone (migration 0104), one look-up for each picture: the item's row is not opened.
  */
 const COUNTS = `(a.refs = 0
   OR a.id IN (SELECT asset_id FROM items WHERE user_id = ?1 AND archived_at IS NULL AND asset_id IS NOT NULL)

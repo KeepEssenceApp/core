@@ -83,11 +83,16 @@ const PICTURE_TYPES: readonly string[] = (CONTRACT.enums.AssetType as readonly s
  * request touched nothing of it, so the sentence says it is still there and what to do next (the words are given,
  * not written here: core#126, the comment that replaces 7510251757; it has no "try again", which Today's line for
  * an unsupported file says changes nothing). `saved` is a save that carries pictures (`attachment_ids`): the
- * whole save is refused and no item exists, so it must not say one is still there.
+ * whole save is refused and no item exists, so it must not say one is still there; it says that the same save goes
+ * through with only images left (given too: core#126, comment 7510448123, which replaces 7510346268). No "it": only
+ * the first file at fault is looked at, and "keep only images" takes them all out at once. No "nothing was saved":
+ * whoever shows this says so in front of it ("Not saved: "). An entry where the person cannot take a file out is to
+ * get the short one of the same comment, 「带的文件里有不是图片的。」 / "One of the attached files isn’t an image.";
+ * no entry sends pictures with a save yet, so there is no such branch.
  */
 const NOT_A_PICTURE = {
   added: { zh: "这张不是图片，没加进去。原来那条还在，可以换一张图片来加。", en: "That isn’t an image, so it wasn’t added. Your saved item is still there — you can add an image instead." },
-  saved: { zh: "这不是图片，加不进这一条。", en: "This isn’t an image, so it can’t be added to the item." },
+  saved: { zh: "带的文件里有不是图片的。只留图片，就能存进去。", en: "One of the attached files isn’t an image. Keep only images and it will save." },
 };
 const notAPicture = (sent: keyof typeof NOT_A_PICTURE) => because("wrong_type", err("bad_request", NOT_A_PICTURE[sent].zh, NOT_A_PICTURE[sent].en));
 
@@ -178,11 +183,17 @@ async function fits(env: Env, userId: string, files: AssetRow[]): Promise<boolea
 
 /**
  * Statements: one picture of an item, and its reference to the file. The row takes its owner from the file's row and
- * its item from the item's row as they are when the batch runs: a file that is gone or an item that is no longer
- * living gives NULL, the column refuses it, and the batch as a whole writes nothing (as for an item's own file, above).
+ * its item from the item's row as they are when the batch runs: a file that is gone, or an item that is no longer
+ * living or already has all the pictures it can take, gives NULL, the column refuses it, and the batch as a whole writes nothing (as for an item's own file, above).
  */
 function pictureStatements(env: Env, userId: string, itemId: string, assetId: string, t: number, itemIsNew = false): D1PreparedStatement[] {
-  const item = itemIsNew ? "?" : "(SELECT id FROM items WHERE id = ? AND user_id = ? AND archived_at IS NULL)";
+  // An item saved before takes the picture only while it has fewer than it can take. That is counted here, in the
+  // statement that writes, not read beforehand: two requests at the same moment each see the other's row or do not
+  // write. An item being saved now has its pictures counted in the request.
+  const item = itemIsNew
+    ? "?"
+    : `(SELECT id FROM items WHERE id = ? AND user_id = ? AND archived_at IS NULL
+          AND (SELECT COUNT(*) FROM item_attachments WHERE item_id = items.id) < ${LIMITS.item_attachments_max})`;
   return [
     env.DB.prepare(
       `INSERT INTO item_attachments (item_id, user_id, asset_id, created_at)
@@ -435,8 +446,14 @@ async function addPicture(cx: Cx, item: ItemRow, assetId: string, answer: Answer
     // The same picture sent twice at the same moment: the second one finds it there.
     if (String(e).includes("UNIQUE")) return ok(result("already", await picturesOf(env, user.id, item.id)));
     if (String(e).includes(NO_PICTURE_FILE)) throw refused("gone");
-    // The item went between the gate and this batch: what the gate says for an item that is not living.
-    if (String(e).includes(NO_PICTURE_ITEM)) throw err("forbidden");
+    if (String(e).includes(NO_PICTURE_ITEM)) {
+      // The statement found no item to write to. Either others filled it between the read above and this batch
+      // (read again: `already` before `full`, as above), or it went: what the gate says for an item not living.
+      const has = await picturesOf(env, user.id, item.id);
+      if (has.includes(assetId)) return ok(result("already", has));
+      if (has.length >= LIMITS.item_attachments_max) return ok(result("full", has));
+      throw err("forbidden");
+    }
     throw e;
   }
   await noteLastSave(cx, { result: "attached", kind: "image", itemId: item.id });

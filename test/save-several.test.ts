@@ -484,6 +484,26 @@ describe("a picture for the item just saved (POST /v1/items/{id}/attachments)", 
     expect(await row(env, ann.deviceId)).toEqual(was);
   });
 
+  it("one place left and two different pictures sent at the same moment: one is `added`, the other `full`, and the item has exactly nine", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const eight = [];
+    for (let i = 1; i <= 8; i++) eight.push(await stored(env, ann.token, PNG([i])));
+    const first = await save(env, ann.token, { kind: "link", url: A, attachment_ids: eight });
+    const [one, other] = [await stored(env, ann.token, PNG([9, 1])), await stored(env, ann.token, PNG([9, 2]))];
+    advance(1000);
+    const answers = await Promise.all([one, other].map((id) => attach(env, ann.token, first.json.item_id, { asset_id: id })));
+    expect(answers.map((r) => `${r.status} ${r.json.status}`).sort()).toEqual(["200 full", "201 added"]);
+    const pictures = (await item(env, ann.token, first.json.item_id)).attachment_ids;
+    expect(pictures).toHaveLength(9);
+    // Both answers list what the item holds; the file that was not added is held by nothing.
+    for (const r of answers) expect(r.json.attachment_ids).toEqual(pictures);
+    const added = answers.find((r) => r.json.status === "added")!.json.asset_id;
+    expect(pictures).toEqual([...eight, added]);
+    expect(await db(env, "SELECT id, refs FROM assets WHERE id IN (?, ?) ORDER BY refs", one, other)).toEqual([{ id: added === one ? other : one, refs: 0 }, { id: added, refs: 1 }]);
+    expect(await lastSave(env, ann.token)).toMatchObject({ result: "attached", item_id: first.json.item_id });
+  });
+
   it("the file itself comes before the room: a file that is not an image is `wrong_type` however full the storage; an item that is full is `full` before the room is asked about", async () => {
     const env = makeEnv();
     const ann = await signIn(env);
@@ -563,7 +583,12 @@ describe("pictures saved with a link or a text (attachment_ids)", () => {
       expect(device.last_save, JSON.stringify(body)).toEqual({ at: iso(t), result: "refused", kind, reason });
       expect(device.last_failed).toEqual({ at: iso(t), kind, reason });
       // Here no item exists, so the sentence is not the one of the add-a-picture operation ("your saved item is still there").
-      if (reason === "wrong_type") expect(r.json.error.message).toBe("This isn’t an image, so it can’t be added to the item.");
+      // The words are given too (core#126, comment 7510448123, in place of 7510346268): what makes it save, with no "it" and no "nothing was saved".
+      if (reason === "wrong_type") {
+        expect(r.json.error.message).toBe("One of the attached files isn’t an image. Keep only images and it will save.");
+        const zh = await call(env, "POST", "/v1/items", { token: ann.token, body, idem: idem(), headers: { "accept-language": "zh-CN" } });
+        expect(zh.json.error.message).toBe("带的文件里有不是图片的。只留图片，就能存进去。");
+      }
     }
     // No room for a picture whose bytes stopped counting.
     const kept = makeEnv({ DELETE_COPIES_ON_USER_DELETE: "false" });
@@ -576,6 +601,12 @@ describe("pictures saved with a link or a text (attachment_ids)", () => {
     expect(await db(env, "SELECT id FROM items WHERE archived_at IS NULL")).toEqual([]);
     expect(await db(env, "SELECT * FROM item_attachments")).toEqual([]);
     expect(await db(env, "SELECT refs FROM assets WHERE id = ?", good)).toEqual([{ refs: 0 }]);
+    // What the sentence promises: the request that was refused for the file that is not an image (`good` and the
+    // PDF), sent again without that file, is saved, with the picture that was in order.
+    await fillStorage(env, ann.userId, 0);
+    const without = await save(env, ann.token, { kind: "link", url: A, attachment_ids: [good] });
+    expect(without.status).toBe(201);
+    expect((await item(env, ann.token, without.json.item_id)).attachment_ids).toEqual([good]);
   });
 
   it("a duplicate looks at none of the pictures: 200 `duplicate` with `item_id`, `attach_to` as without them; what is wrong with the request itself is 400 all the same", async () => {

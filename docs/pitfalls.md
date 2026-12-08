@@ -347,13 +347,13 @@
 验证方式：本机自动测试（`test/last-save.test.ts` 12 条，Workers 和 Node 两边都跑）。没有在线上验过；网页还没有读这个字段。
 
 **一趟存几样、补截屏、`last_failed`（r7.7，契约 spec#44）：上面那一条里有三处被这一条改了**
-现在怎么做：迁移 `0105`。`items.clip_text`／`clip_text_key`（随链接存的那段字，和它按文字判重用的键）；`item_attachments`（条目的图，`seq` 是次序，每行占文件一个 `refs`）；`clip_keys`（见过的指纹，跟着带那段字的条目）；`devices.last_failed_*` 三列。代码都在 `src/handlers/items.ts`：`save()` 认 `clip_key`、`attachment_ids`，重复时算 `attach_to`；新接口 `addItemAttachment`。
+现在怎么做：迁移 `0104`。`items.clip_text`／`clip_text_key`（随链接存的那段字，和它按文字判重用的键）；`item_attachments`（条目的图，`seq` 是次序，每行占文件一个 `refs`）；`clip_keys`（见过的指纹，跟着带那段字的条目）；`devices.last_failed_*` 三列。代码都在 `src/handlers/items.ts`：`save()` 认 `clip_key`、`attachment_ids`，重复时算 `attach_to`；新接口 `addItemAttachment`。
 - 上一条被改的三处：`POST /v1/assets` 的 415 现在记，短词 `unsupported`；`last_save_result` 多一个 `attached`；`refused` 在「补图接口答 400」这一种里带 `item_id`（别的 `refused` 仍不带）。`last_failed` 和 `refused` 的 `last_save` 是同一句 `UPDATE` 写的，不会只写一半。
 - 补图、补字的门只有一句：这台设备的 `last_save_item_id` 就是路径里的 id、`last_save_at` 在 10 分钟内、那一条在世、种类对。门在 `idempotent()` 里面判：同一把 key 的成功答复先重放，过了时限也照样重放。往 `last_save` 里加新的写入点时要想到它同时在开这道门。
 - 往 `item_attachments`、`clip_keys` 写行时，行的 `user_id`／`item_id` 是从文件行、条目行现取的子查询：文件或条目在读和写之间没了，值是 NULL，整批不写（和条目自己的文件同一个办法）。照字符串认的三句报错在文件顶上。
 - 删条目的那一批（`purgeItemStatements`）顺带摘掉图的 `refs`、删图的行和指纹；调它的两处（用户删除、每小时清归档）都要在删之前用 `filesOfItem` 把文件 id 读出来，删完逐个问 `deleteIfUnreferenced`。再加调用处时照做，否则图会多算一天额度（`refs = 0` 的文件算额度）。
 - 额度那一句（`COUNTS`）多了第三张清单。它写成 `CROSS JOIN`：普通 `JOIN` 时 SQLite 会从 `items` 一头走，把这个人在世的条目逐行打开。新索引 `items_live_id` 以 `id` 开头而不是 `user_id`：以 `user_id` 开头时，别处没写 `ORDER BY` 的条目清单会改走它、次序跟着变（`test/qa-128.test.ts` 两条因此红过）。那几处清单本身没有次序这件事没有动。
-- 没有处理的：两个请求同时往一条上补图，可能补到 10 张（没有在写的那一批里再数一次）；补字进了条目之后不会重新分拣或解读；`clip_text` 不在搜索里。
+- 没有处理的：补字进了条目之后不会重新分拣或解读；`clip_text` 不在搜索里。
 验证方式：本机自动测试（`test/save-several.test.ts` 23 条、`test/last-save.test.ts` 多 2 条）。没有在线上验过；手机上算的指纹和核心算的对不对得上没有量过（契约的四条样例核心算出来是对的）。
 
 **抓网页防不住「域名解析到内网」**
