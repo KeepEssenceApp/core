@@ -61,6 +61,7 @@ ANALYSIS_BUDGET_MS = "40000"      # every model request for one item's analysis,
 ANALYSIS_USERS_PER_RUN = "1"
 ANALYSIS_PER_USER_PER_DAY = "200"
 DIGEST_PER_USER_PER_DAY = "1"
+ASK_PER_USER_PER_DAY = "0"        # questions about items per account per day; 0 is off (the code's default is 50)
 BODY_MAX_CHARS = "100000"         # stored page text
 SAVE_RATE_PER_MINUTE = "120"      # per device
 PUBLIC_RATE_PER_10_MIN = "30"     # per IP hash, per public endpoint

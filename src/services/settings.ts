@@ -16,7 +16,7 @@
 // environment gives without them is src/services/model.ts (modelFor), and a save is tried against the gateway first
 // (src/handlers/admin.ts).
 import { now, SECOND } from "../clock";
-import { num, type Env } from "../env";
+import { LIMITS, num, type Env } from "../env";
 
 export interface SettingDef {
   /**
@@ -44,6 +44,9 @@ export const SETTINGS = {
   // 0 stops the built-in digest; any other number lets it write, and a day never has more than one digest (its row
   // in `digests`), so nothing is counted against this (core#122).
   digest_per_user_per_day: { env: "DIGEST_PER_USER_PER_DAY", fallback: 1, min: 0, max: 10 },
+  // Questions about items one account may ask a day (the conversation kept with an item, src/ask.ts). 0 is the
+  // switch: the conversation is off, `can_chat` is false and a question is answered 409.
+  ask_per_user_per_day: { env: "ASK_PER_USER_PER_DAY", fallback: LIMITS.ask_per_user_per_day, min: 0, max: 10_000 },
   // The lanes of the jobs table (services/job-runner.ts): jobs of a lane run at a time by one process, and jobs of
   // one account held at a time in the lane. `ingest`: pages read directly, the default triage.
   jobs_ingest_limit: { fallback: 16, min: 1, max: 64 },

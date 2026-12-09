@@ -194,7 +194,7 @@ The settings, keys included, are stored in D1 (`core_state`, key `fetch.settings
 
 ### The built-in assistants' numbers, models and efforts
 
-Five numbers of the built-in assistants can be changed while the server runs (and the model and effort of each kind of job: further down). Each is read in this
+Six numbers of the built-in assistants can be changed while the server runs (and the model and effort of each kind of job: further down). Each is read in this
 order: the runtime setting, then the environment variable, then the default in the code. With no
 runtime setting stored, every number is what the environment and the code give.
 
@@ -205,9 +205,15 @@ runtime setting stored, every number is what the environment and the code give.
 | `analysis_budget_ms` | `ANALYSIS_BUDGET_MS` | 40000 | 8000 – 120000 |
 | `analysis_per_user_per_day` | `ANALYSIS_PER_USER_PER_DAY` | 200 | 0 – 10000 |
 | `digest_per_user_per_day` | `DIGEST_PER_USER_PER_DAY` | 1 | 0 – 10 |
+| `ask_per_user_per_day` | `ASK_PER_USER_PER_DAY` | 50 | 0 – 10000 |
 
 `digest_per_user_per_day` is read as off (0) or on (any other number): a day has one digest at most whatever
 the number, and nothing is counted against it.
+
+`ask_per_user_per_day` is the questions one account may ask a day in the conversations about its items
+(`/v1/items/{id}/thread`); each question is one request to the model. 0 turns the conversation off: an
+item says `can_chat` false, a question is answered 409, and what was said before stays readable. The
+process that takes the PUT applies it at once; another process on the same database within 30 seconds.
 
 - `GET /admin/assistants/settings` →
 
@@ -232,7 +238,7 @@ the number, and nothing is counted against it.
   request is stored or recorded; send it again.
 
 The names: `triage_batch`, `analysis_batch`, `analysis_budget_ms`, `analysis_per_user_per_day`,
-`digest_per_user_per_day` (each has an environment variable of the same name in capitals), and the
+`digest_per_user_per_day`, `ask_per_user_per_day` (each has an environment variable of the same name in capitals), and the
 numbers of the lanes of the jobs table, which have no environment variable (their `source` is
 `runtime` or `default`): `jobs_ingest_limit` (16) and `jobs_ingest_per_user` (4), `jobs_reader_limit`
 (2, at most 6) and `jobs_reader_per_user` (1), `jobs_deliver_limit` (8). A `…_limit` is how many jobs

@@ -8,7 +8,7 @@ import { ADMIN, builtinModel, call, db, LLM, makeEnv, saveText, signIn } from ".
 
 const PATH = "/admin/assistants/settings";
 // The test environment sets some of these variables (wrangler.test.toml); "nothing set" takes them all away.
-const NONE = { TRIAGE_BATCH: undefined, ANALYSIS_BATCH: undefined, ANALYSIS_BUDGET_MS: undefined, ANALYSIS_PER_USER_PER_DAY: undefined, DIGEST_PER_USER_PER_DAY: undefined };
+const NONE = { TRIAGE_BATCH: undefined, ANALYSIS_BATCH: undefined, ANALYSIS_BUDGET_MS: undefined, ANALYSIS_PER_USER_PER_DAY: undefined, DIGEST_PER_USER_PER_DAY: undefined, ASK_PER_USER_PER_DAY: undefined };
 const admin = (env: any, method: string, body?: unknown) => call(env, method, PATH, { token: ADMIN, ...(body === undefined ? {} : { body }) });
 const values = async (env: any) => Object.fromEntries(await Promise.all(SETTING_NAMES.map(async (n) => [n, await setting(env, n)])));
 /** The numbers of the lanes of the jobs table: no environment variable gives them, so they are these in both tests below. */
@@ -28,7 +28,7 @@ async function withTexts(extra: Record<string, unknown>, n = 9) {
 describe("assistant settings: where a number comes from", () => {
   it("nothing set: every number is the default in the code, and one minute analyses two items as before", async () => {
     const env = await withTexts(NONE);
-    expect(await values(env)).toEqual({ triage_batch: 5, analysis_batch: 2, analysis_budget_ms: 40_000, analysis_per_user_per_day: 200, digest_per_user_per_day: 1, ...LANES });
+    expect(await values(env)).toEqual({ triage_batch: 5, analysis_batch: 2, analysis_budget_ms: 40_000, analysis_per_user_per_day: 200, digest_per_user_per_day: 1, ask_per_user_per_day: 50, ...LANES });
     const view = (await admin(env, "GET")).json;
     expect(Object.keys(view.settings)).toEqual([...SETTING_NAMES, ...TEXT_SETTING_NAMES]);
     for (const name of SETTING_NAMES) {
@@ -42,7 +42,7 @@ describe("assistant settings: where a number comes from", () => {
 
   it("the environment variable applies when no runtime setting does, as it is read today (any finite number)", async () => {
     const env = await withTexts({ ...NONE, TRIAGE_BATCH: "10", ANALYSIS_BATCH: "3", ANALYSIS_BUDGET_MS: "700", ANALYSIS_PER_USER_PER_DAY: "x", DIGEST_PER_USER_PER_DAY: " " });
-    expect(await values(env)).toEqual({ triage_batch: 10, analysis_batch: 3, analysis_budget_ms: 700, analysis_per_user_per_day: 200, digest_per_user_per_day: 1, ...LANES });
+    expect(await values(env)).toEqual({ triage_batch: 10, analysis_batch: 3, analysis_budget_ms: 700, analysis_per_user_per_day: 200, digest_per_user_per_day: 1, ask_per_user_per_day: 50, ...LANES });
     const view = (await admin(env, "GET")).json.settings;
     expect(view.analysis_batch).toMatchObject({ value: 3, source: "env", without_runtime: 3, default: 2 });
     expect(view.analysis_budget_ms).toMatchObject({ value: 700, source: "env" });

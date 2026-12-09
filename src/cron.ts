@@ -11,6 +11,7 @@ import { keepHandledLines } from "./services/digests";
 import { loadFetchSettings } from "./services/fetchers";
 import { fetchItemContent, filesOfItem, WAITING_STATES } from "./services/items";
 import { leaveQueueStatements } from "./services/notes";
+import { failOverdueTurns } from "./services/thread";
 import { sendDueNotifications } from "./services/notify";
 import { cancelArchivedJob, pollVideo, POLLS_PER_RUN, type WaitingItem } from "./services/video";
 import { applyTriageDefaults } from "./services/work";
@@ -148,6 +149,8 @@ export async function runMinute(env: Env): Promise<void> {
   await runBuiltIns(env, origin);
   await step("notify", () => sendDueNotifications(env));
   await step("feedback", () => forwardPending(env));
+  // A question nobody is answering any more (its process was stopped) does not stay "waiting".
+  await step("thread", () => failOverdueTurns(env).run());
   await step("record", () => recordRun(env, CRON_KEYS.minute));
 }
 
@@ -162,6 +165,10 @@ export async function expireItems(env: Env): Promise<number> {
     env.DB.prepare(`UPDATE items SET archived_at = ?1, claim_id = NULL, claim_expires_at = NULL, queue_holds = 0 WHERE ${expiring()}`).bind(t),
     env.DB.prepare("DELETE FROM deep_read_queue WHERE item_id IN (SELECT id FROM items WHERE archived_at IS NOT NULL)"),
     env.DB.prepare("DELETE FROM deep_dive_requests WHERE item_id IN (SELECT id FROM items WHERE archived_at IS NOT NULL)"),
+    // A conversation about an item is part of the item: it goes when the item's term ends. Also the turns of an
+    // item that is gone altogether: a process of the version before this table (the other one of an upgrade)
+    // removes an item without them.
+    env.DB.prepare("DELETE FROM item_thread_turns WHERE item_id NOT IN (SELECT id FROM items WHERE archived_at IS NULL)"),
   ]);
   return res[1].meta.changes ?? 0;
 }

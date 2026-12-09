@@ -9,7 +9,9 @@ info:
     - Every path is under `/v1` except the authorization server (`/oauth/*`, `/.well-known/*`),
       the assistant endpoint (`/mcp`) and the public calendar image (`/c/*`).
     - Lists use a cursor: pass `cursor` from the previous page; `limit` defaults to 20, maximum 100.
-    - No call waits for a model.
+    - No call waits for a model, except a question of a conversation about an item
+      (`sendItemThreadQuestion`, and `updateItemThreadTurn` with `retry`): there the user has asked
+      and waits for the answer.
     - Saving and submitting require an `Idempotency-Key` header. The same key within 7 days
       returns the first response.
     - Errors are `{ "error": { "code", "message" } }`. `code` is one of `x-error-codes`.
@@ -90,6 +92,11 @@ x-limits:
   attach_window_minutes: 10
   item_attachments_max: 9
   feedback_per_user_per_day: 20
+  # Questions about items one account may ask a day. The operator may set another number while the
+  # server runs; 0 turns the conversation off (`can_chat` is false, a question is answered 409).
+  ask_per_user_per_day: 50
+  ask_question_max_chars: 2000
+  thread_history_max_turns: 10
   connect_credentials_per_user_per_day: 10
 
 # One copy of the rules every client shares (served by GET /v1/meta).
@@ -913,6 +920,136 @@ paths:
       x-tier: read
       responses:
         "204": { description: Cleared }
+
+  /v1/items/{id}/thread:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [read]
+      operationId: getItemThread
+      summary: Read the conversation the user has had about one item with the worker assistant the core runs.
+      description: >-
+        A conversation belongs to one account and one item: there is one at a time, it is kept with the item
+        (gone when the item is deleted or expires, when the account is deleted, or when the user starts a new
+        one), and it is read the same from any of the account's devices. What is kept is what the user asked
+        and what the assistant answered, with who answered and when: not what the model was given, and not a
+        question that was stopped or got no answer (the last such question stays only until the next one is
+        asked, so that it can be asked again). A conversation is not a note: it is in no daily digest, no
+        calendar, no lookup and no export, and no assistant can fetch it.
+      x-tier: read
+      responses:
+        "200":
+          description: The conversation, oldest turn first, and whether a question can be asked now.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ItemThread" }
+        "404": { $ref: "#/components/responses/Error" }
+    post:
+      tags: [read]
+      operationId: sendItemThreadQuestion
+      summary: Ask the next question of the conversation, and wait for its answer.
+      description: >-
+        The question is recorded first, then answered by the worker assistant, with the model and the effort
+        the analysis uses. It is given the item as it was saved (its text, at most the first 60000 characters,
+        and told when the rest was left out; what was recognized from its video; its analysis; its deep-read
+        report when there is one), what this same user wrote or kept (their rules, their preference note when
+        there is one, their notes that bear on the item or the question), and the last
+        `thread_history_max_turns` answered turns of this conversation. Nothing of another user is ever read,
+        no address is opened and nothing is fetched again. An item with an analysis and no text of its own
+        can be asked about all the same: the assistant is told that the original cannot be read
+        (`original_available` is false) and has to say so.
+
+
+        The request is held until the answer is there or the wait is over, and returns the conversation as it
+        then is. The answer is recorded in the conversation as well: a client that left before the answer
+        came reads it with `getItemThread` (a turn stays `pending` while it is awaited, and becomes `failed`
+        when no answer came in time; no turn stays `pending` past its time, whatever happened to the server
+        that was answering it).
+
+
+        `turn_id` is made by the client and names the question: sending the same `turn_id` with the same
+        question again records nothing new and asks nobody again. `after` is the id of the last turn the
+        client has seen (null when it has seen none): when the conversation has moved on since, the answer
+        is 409 and nothing is recorded. One question at a time: while a turn is `pending` the next is 409.
+        409 as well when no question can be asked now (`unavailable` of the conversation says why).
+        Questions count against `ask_per_user_per_day` (429 with `Retry-After` when the day's count is used
+        up or the questions of one device come too fast; nothing is recorded then); one the model did not
+        answer does not count.
+      x-tier: read
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [turn_id, after, question]
+              properties:
+                turn_id: { $ref: "#/components/schemas/ThreadTurnId" }
+                after: { type: [string, "null"], maxLength: 64 }
+                question: { type: string, minLength: 1, maxLength: 2000 }
+      responses:
+        "200":
+          description: The conversation, with the question and what came of it.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ItemThread" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [read]
+      operationId: clearItemThread
+      summary: Start a new conversation - the one the user had about this item is deleted.
+      description: >-
+        Deleted for good, with a question that is still being answered (its answer is not recorded when it
+        comes). Notes the user kept from it stay, and so do the conversations about other items, the day's
+        count of questions and the usage numbers. Only the user does this.
+      x-tier: read
+      responses:
+        "200":
+          description: The conversation, now without turns.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ItemThread" }
+        "404": { $ref: "#/components/responses/Error" }
+
+  /v1/items/{id}/thread/{turn_id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: turn_id, in: path, required: true, schema: { $ref: "#/components/schemas/ThreadTurnId" } }
+    post:
+      tags: [read]
+      operationId: updateItemThreadTurn
+      summary: Ask a failed or stopped last question again, stop waiting for an answer, or keep an answer as a note.
+      description: >-
+        `retry` asks the last question of the conversation again when it failed or was stopped, and waits as
+        `sendItemThreadQuestion` does (with the same 409 and 429). `stop` ends the wait for a `pending` turn:
+        an answer that comes later is not recorded. `keep` stores an answered turn as a note of the item,
+        signed by the assistant that answered, once (D12: only on the user's word); it does not need a
+        question to be possible now. `attempt` is the attempt the client saw: an action for an attempt that
+        is no longer the current one changes nothing.
+      x-tier: read
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [action, attempt]
+              properties:
+                action: { type: string, enum: [retry, stop, keep] }
+                attempt: { type: integer, minimum: 1 }
+      responses:
+        "200":
+          description: The conversation as it is now.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ItemThread" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
 
   /v1/digests:
     get:
@@ -2401,6 +2538,71 @@ components:
             expires_at: { type: [string, "null"], format: date-time, description: When the item will be deleted. Null when pinned. }
             retention_set_by: { type: string, enum: [user, triage, default], description: "Who decided how long the item is kept: the user, the sorting step, or nobody yet." }
             assistant_set_by: { type: string, enum: [user, triage, default], description: "Who decided which assistant analyses the item." }
+            can_chat: { type: boolean, description: "Whether the conversation about an item is on in this core (`getItemThread`): false when the operator has set the questions a day to 0, and a question is then answered 409. Whether a question can be asked about this very item now is `unavailable` of its conversation. Absent on an older core: treat as false." }
+
+    ThreadTurnId:
+      type: string
+      minLength: 16
+      maxLength: 64
+      pattern: '^[A-Za-z0-9_-]+$'
+
+    ThreadAnswer:
+      type: object
+      required: [answer, assistant, read, left_today]
+      properties:
+        answer: { type: string, description: "Plain text with Markdown marks, at most 8000 characters." }
+        assistant: { $ref: "#/components/schemas/Signature" }
+        read:
+          type: object
+          description: >-
+            What the assistant was given for this answer besides the item's own text, so that a client can
+            say it. Everything in it belongs to the user who asked.
+          required: [analysis, deep_read, rules, preference, notes]
+          properties:
+            analysis: { type: boolean, description: The item's analysis. }
+            deep_read: { type: boolean, description: The item's deep-read report. }
+            rules: { type: boolean, description: The user's rules. }
+            preference: { type: boolean, description: The user's preference note. }
+            notes:
+              type: array
+              description: The user's notes that were given, at most 8.
+              items:
+                type: object
+                required: [id, title]
+                properties:
+                  id: { type: string }
+                  title: { type: string }
+        left_today: { type: integer, minimum: 0, description: "How many more questions this account could ask that day after this one." }
+
+    ItemThread:
+      type: object
+      required: [title, site, url, unavailable, original_available, turns]
+      properties:
+        title: { type: string }
+        site: { type: [string, "null"] }
+        url: { type: [string, "null"] }
+        unavailable:
+          type: [string, "null"]
+          enum: [off, analysis, assistant, null]
+          description: "Why no question can be asked now: `off` - the operator has set the questions a day to 0 (`can_chat` is false); `analysis` - the item has neither a usable analysis nor anything to read; `assistant` - the core has no model to ask, or the account's worker assistant is gone. Null: a question can be asked. The turns that are there are returned either way."
+        original_available: { type: boolean, description: "Whether the item's own text (or its file) can be read alongside the analysis. False: an answer rests on the analysis alone, and says so." }
+        turns:
+          type: array
+          description: Oldest first.
+          items:
+            type: object
+            required: [id, question, attempt, status, answer, failure, note_id]
+            properties:
+              id: { $ref: "#/components/schemas/ThreadTurnId" }
+              question: { type: string }
+              attempt: { type: integer, minimum: 1 }
+              status: { type: string, enum: [pending, answered, failed, stopped] }
+              answer:
+                oneOf:
+                  - { $ref: "#/components/schemas/ThreadAnswer" }
+                  - { type: "null" }
+              failure: { type: [string, "null"], description: "One sentence in the user's language on why there is no answer, for a `failed` turn." }
+              note_id: { type: [string, "null"], description: The note this answer was kept as. }
 
     Digest:
       type: object
