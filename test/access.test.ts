@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { CONTRACT } from "../src/generated/contract";
 import { call, connectAssistant, connectDevice, idem, makeEnv, saveText, signIn, tool } from "./helpers";
+import { withoutIds } from "./ids";
 
 function fill(path: string): string {
   return path.replace("{day}", "2026-11-24").replace(/\{\w+\}/g, "x1");
@@ -74,9 +75,11 @@ describe("K4 tiers and isolation", () => {
       expect(`${method} ${path} ${r.status}`).toBe(`${method} ${path} 404`);
     }
     for (const path of ["/v1/items?state=today", "/v1/items/search?q=tea", "/v1/notes", "/v1/notes?q=Tea", "/v1/deep-read-queue", "/v1/devices", "/v1/digests", "/v1/stats"]) {
+      // Ann's own reply, read the same way, holds the word wherever her item or her note is listed.
+      if (!/devices|digests|stats/.test(path)) expect(withoutIds((await call(env, "GET", path, { token: ann.token })).text)).toContain("Tea");
       const r = await call(env, "GET", path, { token: bob.token });
       expect(r.status).toBe(200);
-      expect(r.text).not.toContain("Tea");
+      expect(withoutIds(r.text)).not.toContain("Tea"); // the ids are random, and now and then spell it
       expect(r.text).not.toContain(itemId);
       expect(r.text).not.toContain(annReader.deviceId);
     }
