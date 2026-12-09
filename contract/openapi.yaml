@@ -2375,6 +2375,15 @@ components:
         pinned: { type: boolean }
         signal: { type: [string, "null"], enum: [not_interested, seen, null] }
         in_queue: { type: boolean }
+        working:
+          type: boolean
+          description: >
+            An assistant holds this item now (a claim that has not expired), for sorting or for analysis. False once
+            the analysis is in, when the claim was released or has run out, and for an item nobody has taken. Which
+            assistant holds it, and until when, is not said. Optional: a core older than the field does not send it,
+            and a reader takes its absence as false. Not to be guessed from `stage` (`triaged` is sorted and waiting,
+            whether or not anyone is reading) or from the assistants' `working` in `GET /v1/status` (that is about an
+            assistant, which holds a few items at a time, not about an item).
         analysis: { oneOf: [{ $ref: "#/components/schemas/Analysis" }, { type: "null" }] }
         attachment_ids: { type: array, items: { type: string }, description: "The pictures of the item: those saved with it (`SaveRequest.attachment_ids`, in the order of the request) and then those added after it was saved (`POST /v1/items/{id}/attachments`), the first added first; `[]` when there is none. Each is downloaded with `GET /v1/assets/{id}`. Not the item's own file (`asset_id`)." }
 

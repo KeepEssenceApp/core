@@ -76,7 +76,7 @@ export const WAITING_STATES = "('pending', 'video_wait')";
 export const ITEM_SELECT = `
   i.id, i.user_id, i.kind, i.url, i.title, i.site, i.opening, i.asset_id, i.source, i.content_unavailable,
   i.fetch_state, i.video_state, i.pinned, i.expiry_days, i.expires_at, i.hard_expires_at, i.queue_holds, i.dispatch_to,
-  i.triaged_at, i.analysed_at, i.digest_day, i.signal, i.created_at,
+  i.triaged_at, i.analysed_at, i.digest_day, i.signal, i.created_at, i.claim_id, i.claim_expires_at,
   a.unavailable AS a_unavailable, a.summary AS a_summary, a.key_fact AS a_key_fact, a.points AS a_points,
   a.verdict AS a_verdict, a.related_hint AS a_related_hint, a.assistant_id AS a_assistant_id, a.created_at AS a_created_at,
   q.item_id AS q_item_id,
@@ -148,6 +148,15 @@ export function analysisView(row: ItemJoined, names: Names, lang: Lang) {
   };
 }
 
+/**
+ * Whether a row is held under a claim at this moment: it names one, and that one has not run out. The one judgement
+ * for an item (`Item.working`) and for an entry of the deep-read queue (`deep_read: "reading"`). A claim that ran out
+ * stays written on the row until the next sweep, so the name alone does not say it.
+ */
+export function claimHeld(row: { claim_id: string | null; claim_expires_at: number | null }, t = now()): boolean {
+  return !!row.claim_id && (row.claim_expires_at ?? 0) > t;
+}
+
 export function itemView(row: ItemJoined, names: Names, lang: Lang, tz?: string) {
   return {
     id: row.id,
@@ -164,6 +173,8 @@ export function itemView(row: ItemJoined, names: Names, lang: Lang, tz?: string)
     pinned: row.pinned === 1,
     signal: row.signal,
     in_queue: row.q_item_id !== null,
+    // An assistant holds the item now, for sorting or for analysis (core#129). Never once the analysis is in.
+    working: !row.analysed_at && claimHeld(row),
     analysis: analysisView(row, names, lang),
     // The pictures saved with the item and those added after it (r7.7), not the item's own file.
     attachment_ids: parseJson<string[]>(row.attachment_ids, []),
