@@ -7,7 +7,7 @@ import { decodeCursor, encodeCursor, iso, parseJson } from "../util";
 import { listAssistants } from "../services/accounts";
 import { DIGEST_HOUR, digestParts, type DigestRow } from "../services/digests";
 import { idempotent } from "../services/guard";
-import { displayTitle, liveItem, namesOf, signature } from "../services/items";
+import { claimHeld, displayTitle, liveItem, namesOf, signature } from "../services/items";
 import { createNote, findNotes, leaveQueueStatements, noteMarkdown, noteSummary, noteView, type NoteRow } from "../services/notes";
 import { setting } from "../services/settings";
 import { recordDeepDive, usageCounted } from "../services/work";
@@ -147,7 +147,7 @@ const QUEUE_SQL = `SELECT q.*, i.title, i.kind, i.content_unavailable FROM deep_
 function queueView(q: QueueJoined, user: UserRow, names: Map<string, string>) {
   // Only what the core can see: waiting, being read, ready. `none` when nobody is set to read.
   const state =
-    q.status === "ready" ? "ready" : !user.role_deep_read ? "none" : q.claim_id && (q.claim_expires_at ?? 0) > now() ? "reading" : "waiting";
+    q.status === "ready" ? "ready" : !user.role_deep_read ? "none" : claimHeld(q) ? "reading" : "waiting";
   const report = q.status === "ready" ? parseJson<any>(q.report, null) : null;
   return {
     item_id: q.item_id,
