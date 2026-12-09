@@ -342,7 +342,7 @@ npm run typecheck   # 类型检查
 
 都是环境变量。用 Docker Compose 部署时写在 `deploy/app.env` 里，改完跑一次 `deploy/upgrade.sh`（不带参数）让应用重读；`restart` 不会重读 env 文件。
 
-其中五项（`TRIAGE_BATCH`、`ANALYSIS_BATCH`、`ANALYSIS_BUDGET_MS`、`ANALYSIS_PER_USER_PER_DAY`、`DIGEST_PER_USER_PER_DAY`）还能在服务运行时经管理接口改（[docs/admin-api.md](docs/admin-api.md) 的 “The built-in assistants' numbers”）。**运行时存过的值赢过 `app.env` 里的那一行**：存过之后再改 `app.env` 不生效，要经管理接口改，或者先把运行时的那一项清掉（`PUT /admin/assistants/settings` 里给它 `null`）。
+其中六项（`TRIAGE_BATCH`、`ANALYSIS_BATCH`、`ANALYSIS_BUDGET_MS`、`ANALYSIS_PER_USER_PER_DAY`、`DIGEST_PER_USER_PER_DAY`、`ASK_PER_USER_PER_DAY`）还能在服务运行时经管理接口改（[docs/admin-api.md](docs/admin-api.md) 的 “The built-in assistants' numbers”）。**运行时存过的值赢过 `app.env` 里的那一行**：存过之后再改 `app.env` 不生效，要经管理接口改，或者先把运行时的那一项清掉（`PUT /admin/assistants/settings` 里给它 `null`）。
 
 | 名字 | 样例 `app.env` 里的值 | 是什么 |
 |---|---|---|
@@ -350,6 +350,8 @@ npm run typecheck   # 类型检查
 | `ANALYSIS_BATCH`、`ANALYSIS_USERS_PER_RUN` | 3、1 | 工作助手每分钟每个用户解读几条、一次照顾几个用户 |
 | `ANALYSIS_BUDGET_MS` | 40000 | 解读一条用到的所有模型请求合在一起最多多久（第一次最多 25 秒，再问一次拿剩下的；请求最多 3 个） |
 | `ANALYSIS_PER_USER_PER_DAY`、`DIGEST_PER_USER_PER_DAY` | 200、1 | 工作助手每个用户每天的上限。摘要这一项只分 0（内置助手不写摘要）和非 0：一天本来就只有一份 |
+| `ASK_PER_USER_PER_DAY` | 0 | 条目上的对话（用户在条目页上问内置助手，`/v1/items/{id}/thread`）：每个账户每天几问，每问调一次模型。**0 是关**：条目详情的 `can_chat` 是假，提问回 409。这一行不写的话是代码里的缺省 50（开着）。开的时候不用重启：`PUT /admin/assistants/settings` 给 `{"ask_per_user_per_day": 50}` |
+| `ASK_RATE_PER_MINUTE`、`ASK_TIMEOUT_MS`、`ASK_CONTENT_CHARS` | 样例里没有；缺省 10、45000、60000 | 每台设备每分钟几问；一问最多等模型多久（毫秒）；一问最多给模型看这一条原文的多少字 |
 | `BODY_MAX_CHARS` | 100000 | 抓来的网页正文最多存多少字 |
 | `SAVE_RATE_PER_MINUTE` | 120 | 每台设备每分钟最多存入几次 |
 | `PUBLIC_RATE_PER_10_MIN` | 30 | 不用登录的接口，每个来源地址每 10 分钟最多几次 |

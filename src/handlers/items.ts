@@ -33,6 +33,7 @@ import {
   type ItemJoined,
 } from "../services/items";
 import { likePattern } from "../services/work";
+import { questionsADay } from "../ask";
 
 /** What SQLite says, on D1 and on Node alike, when an item is written without an owner. */
 const NO_OWNER = "NOT NULL constraint failed: items.user_id";
@@ -625,6 +626,9 @@ async function detail(cx: Cx, id: string) {
       .map((t) => `${t.kind}:${t.kind === "assistant" ? (n.get(t.value) ?? t.value) : t.value}`),
     expiry_days: item.pinned ? null : item.expiry_days,
     expires_at: iso(endsAt(item)),
+    // Whether the conversation about an item is on (handlers/thread.ts): the questions a day are not 0. Whether a
+    // question can be asked about this very item now is `unavailable` of its conversation.
+    can_chat: (await questionsADay(cx.env)) > 0,
   };
 }
 
@@ -739,6 +743,8 @@ export function purgeItemStatements(env: Env, userId: string, itemId: string, op
     env.DB.prepare(`DELETE FROM item_tags WHERE user_id = ? AND item_id = ?${active()}`).bind(userId, itemId),
     env.DB.prepare(`DELETE FROM deep_read_queue WHERE user_id = ? AND item_id = ?${active()}`).bind(userId, itemId),
     env.DB.prepare(`DELETE FROM deep_dive_requests WHERE user_id = ? AND item_id = ?${active()}`).bind(userId, itemId),
+    // The conversation about the item is part of it. An answer still awaited finds no turn, and no item, to be stored with.
+    env.DB.prepare(`DELETE FROM item_thread_turns WHERE user_id = ? AND item_id = ?${active()}`).bind(userId, itemId),
     env.DB.prepare(`DELETE FROM submissions WHERE user_id = ? AND ref = ? AND kind <> 'digest'${active()}`).bind(userId, itemId),
     env.DB.prepare(`UPDATE assets SET refs = MAX(0, refs - 1) WHERE user_id = ? AND id = (SELECT asset_id FROM items WHERE user_id = ? AND id = ?)${active()}`).bind(
       userId,
@@ -776,6 +782,7 @@ export const deleteItem: Handler = async (cx) => {
       cx.env.DB.prepare("UPDATE items SET archived_at = ?, queue_holds = 0, claim_id = NULL, claim_expires_at = NULL WHERE id = ? AND user_id = ?").bind(now(), item.id, cx.user!.id),
       cx.env.DB.prepare("DELETE FROM deep_read_queue WHERE user_id = ? AND item_id = ?").bind(cx.user!.id, item.id),
       cx.env.DB.prepare("DELETE FROM deep_dive_requests WHERE user_id = ? AND item_id = ?").bind(cx.user!.id, item.id),
+      cx.env.DB.prepare("DELETE FROM item_thread_turns WHERE user_id = ? AND item_id = ?").bind(cx.user!.id, item.id),
     ]);
   }
   return NO_CONTENT;

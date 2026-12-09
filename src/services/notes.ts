@@ -78,9 +78,11 @@ export interface NewNote {
  * Stores a note. If it came out of an item, the note remembers the item's title, address and
  * digest day (so it stands on its own after the item is gone), and the item leaves the queue.
  * `withNote` adds one statement to the batch that stores the note: the answer of the request's
- * Idempotency-Key, so that the note and the answer are stored together (core#39).
+ * Idempotency-Key, so that the note and the answer are stored together (core#39). `id` names the note
+ * instead of a new id: an answer of a conversation kept as a note has an id that follows from its turn, so
+ * that keeping it twice is one note (the second insert fails and writes nothing; handlers/thread.ts).
  */
-export async function createNote(env: Env, user: UserRow, input: NewNote, withNote?: (note: NoteRow) => D1PreparedStatement): Promise<NoteRow> {
+export async function createNote(env: Env, user: UserRow, input: NewNote, withNote?: (note: NoteRow) => D1PreparedStatement, id?: string): Promise<NoteRow> {
   const t = now();
   const item = input.itemId ? await liveItem(env, user.id, input.itemId) : null;
   if (input.itemId && !item) throw err("not_found");
@@ -101,7 +103,7 @@ export async function createNote(env: Env, user: UserRow, input: NewNote, withNo
     if (!hasRoom(await storageOf(env, user.id, assetIds))) throw noRoom();
   }
   const note: NoteRow = {
-    id: newId("note"),
+    id: id ?? newId("note"),
     user_id: user.id,
     title: input.title.trim(),
     body: input.body,

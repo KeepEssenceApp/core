@@ -29,6 +29,17 @@ export interface Env {
   ANALYSIS_USERS_PER_RUN?: string;
   ANALYSIS_PER_USER_PER_DAY?: string;
   DIGEST_PER_USER_PER_DAY?: string;
+  /**
+   * Questions about items one account may ask the built-in assistant a day (default: the contract's
+   * ask_per_user_per_day). 0 turns the conversation off. Also a runtime setting (services/settings.ts).
+   */
+  ASK_PER_USER_PER_DAY?: string;
+  /** Questions one device may ask in a minute (default 10). */
+  ASK_RATE_PER_MINUTE?: string;
+  /** How long the answer to one question may take, in milliseconds (default 45000). */
+  ASK_TIMEOUT_MS?: string;
+  /** How much of an item's text the built-in assistant is shown for a question, in characters (default 60000). */
+  ASK_CONTENT_CHARS?: string;
   BODY_MAX_CHARS?: string;
   SAVE_RATE_PER_MINUTE?: string;
   PUBLIC_RATE_PER_10_MIN?: string;
@@ -94,6 +105,9 @@ export const LIMITS = CONTRACT.limits as {
   attach_window_minutes: number;
   item_attachments_max: number;
   feedback_per_user_per_day: number;
+  ask_per_user_per_day: number;
+  ask_question_max_chars: number;
+  thread_history_max_turns: number;
   connect_credentials_per_user_per_day: number;
 };
 

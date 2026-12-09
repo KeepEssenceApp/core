@@ -40,6 +40,9 @@ export const CONTRACT: Contract = {
     "attach_window_minutes": 10,
     "item_attachments_max": 9,
     "feedback_per_user_per_day": 20,
+    "ask_per_user_per_day": 50,
+    "ask_question_max_chars": 2000,
+    "thread_history_max_turns": 10,
     "connect_credentials_per_user_per_day": 10
   },
   "sharedRules": {
@@ -1194,6 +1197,158 @@ export const CONTRACT: Contract = {
       "bodyType": null,
       "bodyRequired": false,
       "body": null
+    },
+    {
+      "operationId": "getItemThread",
+      "method": "GET",
+      "path": "/v1/items/{id}/thread",
+      "auth": "device",
+      "tier": "read",
+      "tool": null,
+      "readOnly": false,
+      "idempotent": false,
+      "params": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "bodyType": null,
+      "bodyRequired": false,
+      "body": null
+    },
+    {
+      "operationId": "sendItemThreadQuestion",
+      "method": "POST",
+      "path": "/v1/items/{id}/thread",
+      "auth": "device",
+      "tier": "read",
+      "tool": null,
+      "readOnly": false,
+      "idempotent": false,
+      "params": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "bodyType": "application/json",
+      "bodyRequired": true,
+      "body": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "turn_id",
+          "after",
+          "question"
+        ],
+        "properties": {
+          "turn_id": {
+            "type": "string",
+            "minLength": 16,
+            "maxLength": 64,
+            "pattern": "^[A-Za-z0-9_-]+$"
+          },
+          "after": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 64
+          },
+          "question": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000
+          }
+        }
+      }
+    },
+    {
+      "operationId": "clearItemThread",
+      "method": "DELETE",
+      "path": "/v1/items/{id}/thread",
+      "auth": "device",
+      "tier": "read",
+      "tool": null,
+      "readOnly": false,
+      "idempotent": false,
+      "params": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "bodyType": null,
+      "bodyRequired": false,
+      "body": null
+    },
+    {
+      "operationId": "updateItemThreadTurn",
+      "method": "POST",
+      "path": "/v1/items/{id}/thread/{turn_id}",
+      "auth": "device",
+      "tier": "read",
+      "tool": null,
+      "readOnly": false,
+      "idempotent": false,
+      "params": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "turn_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "minLength": 16,
+            "maxLength": 64,
+            "pattern": "^[A-Za-z0-9_-]+$"
+          }
+        }
+      ],
+      "bodyType": "application/json",
+      "bodyRequired": true,
+      "body": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "action",
+          "attempt"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "retry",
+              "stop",
+              "keep"
+            ]
+          },
+          "attempt": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      }
     },
     {
       "operationId": "listDigests",

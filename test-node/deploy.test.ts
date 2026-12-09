@@ -82,7 +82,7 @@ describe("deploy/app.env.example", () => {
 
   it("sets every [vars] line of wrangler.toml, with the value V1 has: on Node nothing else supplies them", () => {
     const v1 = varsOfV1();
-    expect(Object.keys(v1)).toHaveLength(20);
+    expect(Object.keys(v1)).toHaveLength(21);
     const set = Object.fromEntries(linesOf(example).filter((l) => l.active && l.value !== "").map((l) => [l.name, l.value]));
     // ARCHIVE_RETENTION_DAYS is empty in wrangler.toml and empty here.
     const v1Set = Object.fromEntries(Object.entries(v1).filter(([, value]) => value !== ""));
