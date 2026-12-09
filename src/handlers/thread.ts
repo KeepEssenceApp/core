@@ -134,7 +134,11 @@ async function generate(cx: Cx, turn: ThreadTurn) {
   }
 }
 
-/** The request waits for the answer; the runtime is told as well, so that the work goes on when the client leaves. */
+/**
+ * The request waits for the answer; the runtime is told as well, so that the work goes on when the client leaves.
+ * The wait can be long, and the item may be gone at its end (deleted, or its term ended): what was read of it before
+ * the wait is not answered with. The caller reads the item again, and an item that is not there is 404.
+ */
 async function answer(cx: Cx, turn: ThreadTurn | null) {
   if (!turn) return;
   const work = generate(cx, turn).catch((e) => console.error(`thread turn ${turn.id} was not finished: ${String(e)}`));
@@ -180,7 +184,7 @@ export const sendItemThreadQuestion: Handler = async (cx) => {
   // asked again, and goes now that the user asked the next one.
   if (turn) await sql(cx, `DELETE FROM item_thread_turns WHERE ${OWNER} AND status IN ('failed', 'stopped') AND seq < ?3`, turn.seq).run();
   await answer(cx, turn);
-  return view(cx, item);
+  return view(cx, await ownedItem(cx));
 };
 
 export const clearItemThread: Handler = async (cx) => {
@@ -191,7 +195,7 @@ export const clearItemThread: Handler = async (cx) => {
 };
 
 export const updateItemThreadTurn: Handler = async (cx) => {
-  const item = await ownedItem(cx);
+  let item = await ownedItem(cx);
   const id = cx.path.turn_id;
   const { action, attempt } = cx.body as { action: "retry" | "stop" | "keep"; attempt: number };
   await expire(cx);
@@ -211,6 +215,7 @@ export const updateItemThreadTurn: Handler = async (cx) => {
       id, attempt, now() + waitMs(cx) + LEASE_MARGIN,
     ).first<ThreadTurn>();
     await answer(cx, turn);
+    item = await ownedItem(cx);
   } else if (action === "keep" && row.answer && !row.note_id) {
     const { answer: text, assistant: signed } = JSON.parse(row.answer) as AskResult;
     const question = row.question.replace(/\s*\n\s*/g, " ");

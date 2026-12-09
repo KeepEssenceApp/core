@@ -197,7 +197,7 @@ describe("a question being answered while the application is replaced (two proce
     // At the deadline it is "no answer", in the row as well as in what is read.
     await sleep(Math.max(0, at + 16_500 - Date.now()));
     const late = await thread(next.base, auth, id);
-    expect(late.turns).toEqual([{ id: T1, question: "Why two minutes?", attempt: 1, status: "failed", answer: null, failure: "No answer came this time. You can ask again.", note_id: null }]);
+    expect(late.turns).toEqual([{ id: T1, question: "Why two minutes?", attempt: 1, status: "failed", answer: null, failure: "No answer came this time.", note_id: null }]);
     expect(rows()).toEqual([{ id: T1, status: "failed", attempt: 1 }]);
     // Asked again on the new one: answered.
     const retried = await post(next.base, `/v1/items/${id}/thread/${T1}`, auth, { action: "retry", attempt: 1 });
