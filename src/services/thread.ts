@@ -6,8 +6,11 @@
 import { now } from "../clock";
 import type { Env } from "../env";
 
-/** What a turn says when no answer came by its deadline. */
-export const NO_REPLY = { zh: "这次没答上来，可以再问一次。", en: "No answer came this time. You can ask again." };
+/**
+ * What a turn says when it got no answer: none came by its deadline, or the model gave none. The one place this
+ * sentence is written; the page shows it as it is and has its own button for asking again.
+ */
+export const NO_REPLY = { zh: "这次没答上来。", en: "No answer came this time." };
 
 /**
  * A turn whose answer did not come by its deadline is `failed`, and can be asked again: the model took too long,

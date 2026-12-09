@@ -247,8 +247,10 @@ describe("project#8 a conversation about an item, kept with the item", () => {
     const { ann, id } = await annWithItem(env);
     const failed = await send(env, ann.token, id, { turn_id: tid(1), after: null, question: "q" });
     expect(failed.status).toBe(200);
-    expect(failed.json.turns).toEqual([{ id: tid(1), question: "q", attempt: 1, status: "failed", answer: null, failure: "No answer came this time. You can ask again.", note_id: null }]);
+    expect(failed.json.turns).toEqual([{ id: tid(1), question: "q", attempt: 1, status: "failed", answer: null, failure: "No answer came this time.", note_id: null }]);
     expect(await db(env, "SELECT n FROM daily_caps WHERE kind = 'ask'")).toEqual([]);
+    // The sentence says what happened and no more (the page has its own button for asking again), in both languages.
+    expect((await call(env, "GET", `/v1/items/${id}/thread`, { token: ann.token, headers: { "accept-language": "zh" } })).json.turns[0].failure).toBe("这次没答上来。");
     // A failed turn is not part of what the next answer is given, and only the last turn can be asked again.
     down = false;
     const retried = await act(env, ann.token, id, tid(1), "retry", 1);
@@ -309,7 +311,7 @@ describe("project#8 a conversation about an item, kept with the item", () => {
     advance(1000);
     await runMinute(env);
     expect((await turnRows(env)).map((r) => r.status)).toEqual(["failed", "failed"]);
-    expect((await thread(env, ann.token, id)).json.turns[0]).toMatchObject({ status: "failed", failure: "No answer came this time. You can ask again.", answer: null });
+    expect((await thread(env, ann.token, id)).json.turns[0]).toMatchObject({ status: "failed", failure: "No answer came this time.", answer: null });
     expect((await act(env, ann.token, other, tid(2), "retry", 1)).json.turns[0]).toMatchObject({ status: "answered", attempt: 2 });
   });
 
@@ -323,7 +325,7 @@ describe("project#8 a conversation about an item, kept with the item", () => {
     expect((await thread(env, ann.token, id)).json.turns[0].status).toBe("pending");
     advance(2 * MINUTE);
     const late = await thread(env, ann.token, id);
-    expect(late.json.turns[0]).toMatchObject({ status: "failed", failure: "No answer came this time. You can ask again.", answer: null });
+    expect(late.json.turns[0]).toMatchObject({ status: "failed", failure: "No answer came this time.", answer: null });
     expect((await act(env, ann.token, id, tid(1), "retry", 1)).json.turns[0]).toMatchObject({ status: "answered", attempt: 2 });
   });
 
@@ -654,9 +656,11 @@ describe("project#8 what happens to an answer that is awaited", () => {
     const r = await send(env, ann.token, id, { turn_id: tid(1), after: null, question: "q" });
     // The model was asked once, and answered.
     expect(asks(calls)).toHaveLength(1);
-    // The item is gone, and so is its conversation: no row took the answer.
-    expect(r.status).toBe(200);
-    expect(r.json.turns).toEqual([]);
+    // The item is gone, and so is its conversation: no row took the answer, and the question is answered as any
+    // request about an item that is not there, not with what was read of the item before the wait.
+    expect(r.status).toBe(404);
+    expect(r.json.error.code).toBe("not_found");
+    expect(r.text).not.toContain("Brewing green tea");
     expect(await turnRows(env)).toEqual([]);
     expect((await thread(env, ann.token, id)).status).toBe(404);
     // Not in any table at all: every table is read whole.
@@ -684,9 +688,44 @@ describe("project#8 what happens to an answer that is awaited", () => {
       };
       env = makeEnv({ ...LLM, DELETE_COPIES_ON_USER_DELETE: "false", OUTBOUND: outbound });
       ({ ann, id } = await annWithItem(env, `${how}@example.com`));
-      await send(env, ann.token, id, { turn_id: tid(1), after: null, question: "q" });
+      expect((await send(env, ann.token, id, { turn_id: tid(1), after: null, question: "q" })).status).toBe(404);
       expect(await db(env, "SELECT archived_at IS NOT NULL AS archived FROM items WHERE id = ?", id)).toEqual([{ archived: 1 }]);
       expect(await db(env, "SELECT * FROM item_thread_turns WHERE item_id = ?", id)).toEqual([]);
+    }
+  });
+
+  it("the item is gone while a question asked again is awaited (deleted, deleted with its copy kept, its term ended): 404, and the answer is not stored", async () => {
+    for (const how of ["deleted", "kept", "expired"] as const) {
+      const calls: any[] = [];
+      const jobs = builtinModel(calls);
+      let env: any;
+      let ann: Session;
+      let id = "";
+      let again = false;
+      const outbound: Outbound = async (url, init) => {
+        if (!String(init?.body).includes(ASK_MARK)) return jobs(url, init);
+        calls.push({ url, request: JSON.parse(String(init?.body)) });
+        // The first time the model gives no answer. The second time, while it is "thinking", the item goes.
+        if (!again) return new Response("upstream", { status: 502 });
+        if (how === "expired") {
+          await db(env, "UPDATE items SET expires_at = 1, hard_expires_at = 1 WHERE id = ?", id);
+          expect(await expireItems(env)).toBe(1);
+        } else expect((await call(env, "DELETE", `/v1/items/${id}`, { token: ann.token })).status).toBe(204);
+        return reply("LATE-ANSWER-MARKER");
+      };
+      env = makeEnv({ ...LLM, ...(how === "deleted" ? {} : { DELETE_COPIES_ON_USER_DELETE: "false" }), OUTBOUND: outbound });
+      ({ ann, id } = await annWithItem(env, `again-${how}@example.com`));
+      const failed = await send(env, ann.token, id, { turn_id: tid(1), after: null, question: "q" });
+      expect(failed.status).toBe(200);
+      expect(failed.json.turns.map((t: any) => t.status)).toEqual(["failed"]);
+      again = true;
+      const r = await act(env, ann.token, id, tid(1), "retry", 1);
+      expect(asks(calls)).toHaveLength(2);
+      expect(r.status).toBe(404);
+      expect(r.json.error.code).toBe("not_found");
+      expect(r.text).not.toContain("Brewing green tea");
+      expect(await db(env, "SELECT * FROM item_thread_turns WHERE item_id = ?", id)).toEqual([]);
+      expect((await thread(env, ann.token, id)).status).toBe(404);
     }
   });
 

@@ -15,6 +15,7 @@ import { signedDownloadUrl } from "./services/assets";
 import { displayTitle, fileOfItem, liveItem } from "./services/items";
 import { askModel, modelConfigured, type ContentBlock } from "./services/model";
 import { setting } from "./services/settings";
+import { NO_REPLY } from "./services/thread";
 import { capLeft, capStatement } from "./services/work";
 import { addDays, localDay, localToUtc } from "./time";
 import type { ItemRow, UserRow } from "./types";
@@ -170,7 +171,6 @@ function languageOf(user: UserRow): string {
   return user.always_my_language === 1 ? LANG_NAME[user.lang] : `the language of the owner's latest question (if that cannot be told, ${LANG_NAME[user.lang]})`;
 }
 
-const NO_ANSWER = { zh: "这次没答上来，可以再问一次。", en: "No answer came this time. You can ask again." };
 /** An answer is kept up to this many characters (the contract's ThreadAnswer). */
 const ANSWER_MAX_CHARS = 8000;
 
@@ -300,7 +300,7 @@ export async function askAboutItem(env: Env, user: UserRow, itemId: string, ques
     // No answer to give. What it cost, if the model said, is on record; the question is not counted.
     console.warn(`thread question about ${item.id}: ${answer.failure ?? "no reply"}`);
     if (usage) await usage.run();
-    throw err("server_error", NO_ANSWER.zh, NO_ANSWER.en);
+    throw err("server_error", NO_REPLY.zh, NO_REPLY.en);
   }
   const result: AskResult = {
     answer: truncate(answer.reply.text.trim(), ANSWER_MAX_CHARS),
