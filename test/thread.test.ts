@@ -1,6 +1,7 @@
 // project#8: the conversation a user has about one item with the built-in assistant, kept with the item
 // (getItemThread, sendItemThreadQuestion, clearItemThread, updateItemThreadTurn). The model is a stand-in; every
 // text is made up. The five cases the ticket's gate names are marked "gate:" in their titles.
+import { env as testEnv } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { termsOf } from "../src/ask";
 import { advance, DAY, MINUTE } from "../src/clock";
@@ -426,6 +427,44 @@ describe("project#8 a conversation about an item, kept with the item", () => {
     const kept = (await act(env, ann.token, id, tid(1), "keep", 1)).json.turns[0].note_id;
     const ofItem = (await call(env, "GET", `/v1/notes?item_id=${id}`, { token: ann.token })).json.notes;
     expect(Object.fromEntries(ofItem.map((n: any) => [n.id, n.question]))).toEqual({ [kept]: "Which passage?", [handed.json.id]: null, [pastedZh]: null, [pasted]: null });
+  });
+
+  it("what migration 0106 fills in for a note kept before it is what keep stores now: the same notes, the same words", async () => {
+    const calls: any[] = [];
+    const env = makeEnv({ ...LLM, OUTBOUND: model(calls) });
+    const { ann, id } = await annWithItem(env);
+    await send(env, ann.token, id, { turn_id: tid(1), after: null, question: "  Which\n  passage is the two-minute\r\n\nadvice based on?  " });
+    await send(env, ann.token, id, { turn_id: tid(2), after: tid(1), question: "两分钟的说法\n凭的是哪一段？" });
+    const en = (await act(env, ann.token, id, tid(1), "keep", 1)).json.turns[0].note_id;
+    const zh = (await call(env, "POST", `/v1/items/${id}/thread/${tid(2)}`, { token: ann.token, body: { action: "keep", attempt: 1 }, headers: { "accept-language": "zh" } })).json.turns[1].note_id;
+    // Two that came another way with the same opening: pasted back, and handed back by an assistant.
+    const pasted = await note(env, ann, "Brewing green tea", "> 问：哪一段？\n\n第一段。", id);
+    const chat = await connectAssistant(env, ann, { name: "Talker", kind: "chat", scope: "deep_dive" });
+    const handed = (await call(env, "POST", "/v1/assistant/notes", { token: chat.access, body: { title: "What came out of it", body: "> Question: Which passage?\n\nCooler water.", item_id: id }, idem: idem() })).json.id;
+    const rows = () => db(env, "SELECT * FROM notes ORDER BY id");
+    const stored = await rows();
+    expect(Object.fromEntries(stored.map((n) => [n.id, n.question]))).toEqual({
+      [en]: "Which passage is the two-minute advice based on?",
+      [zh]: "两分钟的说法 凭的是哪一段？",
+      [pasted]: null,
+      [handed]: null,
+    });
+    // The id is how the migration knows a kept note: `note_` and 64 hex digits, and no other note is named so.
+    expect([en, zh].every((n) => /^note_[0-9a-f]{64}$/.test(n))).toBe(true);
+    expect([pasted, handed].some((n) => n.length === 69)).toBe(false);
+
+    // As before the migration: no note has a question. Then the statements of the file that fill it in.
+    // (The file comes as one text under Node and statement by statement under workerd: either way, what follows the first UPDATE.)
+    const file = ((testEnv as any).TEST_MIGRATIONS as { name: string; queries: string[] }[]).find((m) => m.name === "0106_note_question.sql")!.queries.join(";\n");
+    const filling = file.slice(file.search(/^UPDATE notes$/m)).split(";").map((q) => q.trim()).filter((q) => q.startsWith("UPDATE notes"));
+    expect(filling).toHaveLength(2);
+    await db(env, "UPDATE notes SET question = NULL");
+    for (const q of filling) await db(env, q);
+    expect(await rows()).toEqual(stored);
+    // Once more over what is there: nothing changes, and a value that is there stays.
+    await db(env, "UPDATE notes SET question = 'written since' WHERE id = ?", zh);
+    for (const q of filling) await db(env, q);
+    expect(await rows()).toEqual(stored.map((n) => (n.id === zh ? { ...n, question: "written since" } : n)));
   });
 
   it("starting a new conversation deletes this one and nothing else; the kept note stays", async () => {
