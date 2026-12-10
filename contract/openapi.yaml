@@ -1027,7 +1027,8 @@ paths:
         `sendItemThreadQuestion` does (with the same 409 and 429). `stop` ends the wait for a `pending` turn:
         an answer that comes later is not recorded. `keep` stores an answered turn as a note of the item,
         signed by the assistant that answered, once (D12: only on the user's word); it does not need a
-        question to be possible now. `attempt` is the attempt the client saw: an action for an attempt that
+        question to be possible now. The note records which question it was kept from (`question` of
+        `NoteSummary` and of `Note`), so a list can tell the notes kept from one item apart. `attempt` is the attempt the client saw: an action for an attempt that
         is no longer the current one changes nothing.
       x-tier: read
       requestBody:
@@ -2687,6 +2688,7 @@ components:
         excerpt: { type: string }
         created_at: { type: string, format: date-time }
         item_id: { type: [string, "null"], description: "The item the note came out of, the same as `origin.item_id` of the note. Always there; null when it came out of none." }
+        question: { type: [string, "null"], description: "The question this note was kept from, when it is an answer of a conversation about an item kept as a note (`updateItemThreadTurn` with `keep`): the question of that turn as the user asked it, with each line break and the blanks around it made one space, and nothing put before it. Null or absent for every other note (handed back by an assistant, pasted back by the user), and absent on an older core. The note's `body` is as it was and still opens with the question." }
 
     Note:
       type: object
@@ -2697,6 +2699,7 @@ components:
         body: { type: string }
         created_at: { type: string, format: date-time }
         assistant: { $ref: "#/components/schemas/Signature" }
+        question: { type: [string, "null"], description: "The question this note was kept from; the same as `question` of its `NoteSummary`. Null or absent when the note was not kept from a conversation about an item." }
         origin:
           type: [object, "null"]
           properties:

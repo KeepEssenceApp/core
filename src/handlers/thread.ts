@@ -221,11 +221,13 @@ export const updateItemThreadTurn: Handler = async (cx) => {
     const question = row.question.replace(/\s*\n\s*/g, " ");
     const label = cx.lang === "zh" ? "问：" : "Question: ";
     try {
+      // The note records the question on its own too (`question`), the very words of the body's first line without
+      // the label: a list tells the notes kept from one item apart by it, and no reader has to know how the body is written.
       // The note's id follows from the turn, so keeping the same answer twice (two taps, two devices) is one note:
       // the second finds the id taken, writes nothing, and the turn already names the note.
       await createNote(
         cx.env, cx.user!,
-        { title: truncate(displayTitle(item, cx.lang), 200), body: `> ${label}${question}\n\n${text}`, itemId: item.id, assistantId: signed.id, assistantName: signed.name, submittedBy: "user" },
+        { title: truncate(displayTitle(item, cx.lang), 200), body: `> ${label}${question}\n\n${text}`, question, itemId: item.id, assistantId: signed.id, assistantName: signed.name, submittedBy: "user" },
         (note) => sql(cx, `UPDATE item_thread_turns SET note_id = ?4 WHERE ${OWNER} AND id = ?3`, id, note.id),
         `note_${await sha256Hex(JSON.stringify([cx.user!.id, item.id, id]))}`,
       );

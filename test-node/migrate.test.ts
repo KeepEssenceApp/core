@@ -4,6 +4,8 @@
 // usage_records for what became of a request. 0102 and 0103 follow them by number: the two indexes of the storage count
 // (core#97), and the five columns of a device's last save (core#102). 0104 is r7.7: a copied text, the pictures of an
 // item, the fingerprints, and a device's last refused save. 0105 is the conversation about an item (project#8): one table.
+// 0106 is the question a note was kept from (project#8): one nullable column of `notes`, filled once for the notes kept
+// before it from the first line of their body; the body and every other column stay as they were.
 import { describe, expect, it } from "vitest";
 import { NodeD1Database } from "../src/node/d1";
 import { applyMigrations, readMigrations, type Migration } from "../src/node/migrate";
@@ -14,11 +16,105 @@ const tables = (db: NodeD1Database): string[] => db.execute<{ name: string }>("S
 const later = (n: string): Migration => ({ name: `${n}_later.sql`, queries: [`CREATE TABLE later_${n} (id TEXT PRIMARY KEY)`] });
 
 describe("migrations: what has not run is every file d1_migrations does not name", () => {
-  it("the repository's own files are 0001..0009, 0013 and 0100..0105, and a new database gets them in that order", () => {
-    expect(REAL.map((m) => m.name.slice(0, 4))).toEqual(["0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009", "0013", "0100", "0101", "0102", "0103", "0104", "0105"]);
+  it("the repository's own files are 0001..0009, 0013 and 0100..0106, and a new database gets them in that order", () => {
+    expect(REAL.map((m) => m.name.slice(0, 4))).toEqual(["0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009", "0013", "0100", "0101", "0102", "0103", "0104", "0105", "0106"]);
     const db = new NodeD1Database(":memory:");
     expect(applyMigrations(db, REAL)).toEqual(REAL.map((m) => m.name));
     expect(applyMigrations(db, REAL)).toEqual([]);
+    db.close();
+  });
+
+  it("0106 on a database that holds notes: the ones kept from a conversation get the question of their first line, once; every other note has none, and nothing else changed", () => {
+    const db = new NodeD1Database(":memory:");
+    const before = REAL.filter((m) => m.name < "0106");
+    expect(before).toHaveLength(REAL.length - 1);
+    applyMigrations(db, before);
+    const columns = () => db.execute<{ name: string; type: string; notnull: number; dflt_value: unknown }>("SELECT name, type, \"notnull\", dflt_value FROM pragma_table_info('notes') ORDER BY cid", []).results;
+    const old = columns();
+    expect(old.map((c) => c.name)).not.toContain("question");
+    // Notes as the version before wrote them. `keep` names its note `note_` and 64 hex digits (handlers/thread.ts);
+    // every other note has `note_` and 16 random characters (newId).
+    const kept = (n: number) => `note_${n.toString(16).padStart(2, "0").repeat(32)}`;
+    const insert = `INSERT INTO notes (id, user_id, title, body, item_id, item_title, item_url, digest_day, sources, asset_ids, assistant_id, assistant_name, submitted_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+    const note = (id: string, body: string, by: "user" | "assistant" = "user") => [id, "usr_a", "Brewing green tea", body, "itm_1", "Brewing green tea", null, "2026-12-09", "[]", "[]", "ast_w", "Built-in assistant", by, 1765300000000];
+    const rows: unknown[][] = [
+      // Kept from a conversation, one in each language. The answer may quote a question further down: only the first line counts.
+      note(kept(1), "> 问：哪一段讲水温？它说的“凉一点”是多少度\n\n第一段。\n\n> 问：这不是第一行\n\n也不算。"),
+      note(kept(2), '> Question: Which passage? It says: "cooler water"\n\nThe text says "cooler water".\n> Question: not the first line'),
+      // Pasted back by the user, and handed back by an assistant with a file: the body opens the same way, the id is not a kept one.
+      note("note_AbCdEfGhIjKl-_09", "> 问：哪一段？\n\n第一段。"),
+      ["note_QrStUvWxYz012345", "usr_a", "What came out of it", "> Question: Which passage?\n\nThe first.", "itm_1", "Brewing green tea", "https://example.com/tea", null, '[{"title":"A source","url":"https://example.com/s"}]', '["ast_file_1"]', "ast_c", "Talker", "assistant", 1765300001000],
+      // Kept ones whose first line is not what `keep` writes: another label, no empty line after it, no second line at
+      // all, nothing after the label.
+      note(kept(3), "问：哪一段？\n\n第一段。"),
+      note(kept(4), "> question: Which passage?\n\nThe first."),
+      note(kept(5), "> 问:哪一段？\n\n第一段。"),
+      note(kept(6), "> 问：哪一段？\n第一段。\n\n第二段。"),
+      note(kept(7), "> Question: Which passage?\r\n\r\nThe first."),
+      note(kept(8), "> Question: Which passage?"),
+      note(kept(9), "> 问：\n\n第一段。"),
+      note(kept(10), "> Question: \n\nThe first."),
+      // As long as a kept id, but not 64 hex digits; and a note that came out of no item.
+      note(`note_${"0123456789abcdeg".repeat(4)}`, "> 问：哪一段？\n\n第一段。"),
+      ["note_free000000000000", "usr_b", "A thought", "Nothing saved led to this.", null, null, null, null, "[]", "[]", null, "", "user", 1765300002000],
+    ];
+    for (const row of rows) db.execute(insert, row);
+    db.execute("INSERT INTO notes_fts (note_id, user_id, title, body) SELECT id, user_id, title, body FROM notes ORDER BY rowid", []);
+    const read = (what: string) => db.execute<Record<string, unknown>>(`SELECT ${what} FROM notes ORDER BY rowid`, []).results;
+    const was = read("rowid, *");
+    const index = () => db.execute("SELECT note_id, user_id, title, body FROM notes_fts ORDER BY rowid", []).results;
+    const indexWas = index();
+    const indexes = () => db.execute("SELECT name, sql FROM sqlite_schema WHERE tbl_name = 'notes' AND type = 'index' ORDER BY name", []).results;
+    const indexesWere = indexes();
+    // The two numbers to compare when the migration is rehearsed on a copy of a database (the statement the PR gives): rows only, no content.
+    const COUNT = `SELECT
+      (SELECT count(*) FROM notes
+        WHERE length(id) = 69 AND substr(id, 1, 5) = 'note_' AND substr(id, 6) NOT GLOB '*[^0-9a-f]*'
+          AND substr(body, instr(body, char(10)) + 1, 1) = char(10)
+          AND ((substr(body, 1, 4) = '> 问：' AND instr(body, char(10)) > 5)
+            OR (substr(body, 1, 12) = '> Question: ' AND instr(body, char(10)) > 13))) AS matching,
+      (SELECT count(*) FROM notes WHERE question IS NOT NULL) AS filled`;
+    const count = () => db.execute<{ matching: number; filled: number }>(COUNT, []).results[0];
+
+    expect(applyMigrations(db, REAL)).toEqual(["0106_note_question.sql"]);
+    // One column more, the last, nullable and without a default; the others are as they were.
+    expect(columns()).toEqual([...old, { name: "question", type: "TEXT", notnull: 0, dflt_value: null }]);
+    expect(indexes()).toEqual(indexesWere);
+    // The rows: the two kept ones have the words of their first line without the label, each other row has NULL, and
+    // every other value of every row is the same, the body included.
+    // (Read with a statement of its own: the adapter keeps the column names of a statement it has prepared, so the
+    // one from before the migration still gives the row without the new column, which is what a process of the
+    // version before sees while it runs beside this one.)
+    const questions: Record<string, string> = {
+      [kept(1)]: "哪一段讲水温？它说的“凉一点”是多少度",
+      [kept(2)]: 'Which passage? It says: "cooler water"',
+    };
+    expect(read("rowid, *")).toEqual(was);
+    const now = read("rowid AS rowid, *");
+    expect(now).toEqual(was.map((row) => ({ ...row, question: questions[row.id as string] ?? null })));
+    for (const row of now.filter((r) => r.question !== null)) {
+      const first = (row.body as string).split("\n")[0];
+      expect([`> 问：${row.question}`, `> Question: ${row.question}`]).toContain(first);
+    }
+    expect(index()).toEqual(indexWas);
+    expect(count()).toEqual({ matching: 2, filled: 2 });
+    // The statement of the version before (it names its columns, without `question`) still writes a note, a kept one
+    // too: that one has no question (nothing fills it in after the migration).
+    db.execute(insert, note(kept(11), "> 问：重叠的时候存的\n\n答。"));
+    expect(read("id, question").at(-1)).toEqual({ id: kept(11), question: null });
+    db.execute("DELETE FROM notes WHERE id = ?", [kept(11)]);
+    expect(applyMigrations(db, REAL)).toEqual([]);
+
+    // The filling run a second time, by itself: no error, and a value that is there is not replaced, whether the
+    // migration wrote it or `keep` did since (here: other words than the first line has).
+    db.execute("UPDATE notes SET question = ? WHERE id = ?", ["written since", kept(2)]);
+    const second = read("rowid AS rowid, *");
+    const sql = REAL.at(-1)!.queries.join("\n");
+    const filling = sql.slice(sql.indexOf("\nUPDATE notes"));
+    expect(filling.match(/^UPDATE notes$/gm)).toHaveLength(2);
+    expect(applyMigrations(db, [...REAL, { name: "0106_again.sql", queries: [filling] }])).toEqual(["0106_again.sql"]);
+    expect(read("rowid AS rowid, *")).toEqual(second);
+    expect(index()).toEqual(indexWas);
     db.close();
   });
 
@@ -26,10 +122,10 @@ describe("migrations: what has not run is every file d1_migrations does not name
     const db = new NodeD1Database(":memory:");
     applyMigrations(db, REAL);
     const merged = [...REAL, later("0012"), later("0010"), later("0011")].sort((a, b) => (a.name < b.name ? -1 : 1));
-    expect(merged.map((m) => m.name.slice(0, 4)).slice(-10)).toEqual(["0010", "0011", "0012", "0013", "0100", "0101", "0102", "0103", "0104", "0105"]);
+    expect(merged.map((m) => m.name.slice(0, 4)).slice(-11)).toEqual(["0010", "0011", "0012", "0013", "0100", "0101", "0102", "0103", "0104", "0105", "0106"]);
     expect(applyMigrations(db, merged)).toEqual(["0010_later.sql", "0011_later.sql", "0012_later.sql"]);
     expect(tables(db)).toEqual(["later_0010", "later_0011", "later_0012"]);
-    // 0013 and 0100..0105 have their one row still: they were not run again.
+    // 0013 and 0100..0106 have their one row still: they were not run again.
     expect(names(db)).toEqual([...REAL.map((m) => m.name), "0010_later.sql", "0011_later.sql", "0012_later.sql"]);
     expect(applyMigrations(db, merged)).toEqual([]);
     db.close();
