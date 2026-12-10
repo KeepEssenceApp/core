@@ -6,7 +6,7 @@ import { termsOf } from "../src/ask";
 import { advance, DAY, MINUTE } from "../src/clock";
 import { expireItems, runMinute } from "../src/cron";
 import { resetSettingsCache } from "../src/services/settings";
-import { ADMIN, builtinModel, call, connectDevice, db, fillEmptyTables, idem, LLM, makeEnv, modelStub, saveText, signIn, signInMine, tablesWithUserId, type Outbound, type Session } from "./helpers";
+import { ADMIN, builtinModel, call, connectAssistant, connectDevice, db, fillEmptyTables, idem, LLM, makeEnv, modelStub, saveText, signIn, signInMine, tablesWithUserId, type Outbound, type Session } from "./helpers";
 
 /** The answerer says this in its first sentence; the three built-in jobs do not. */
 const ASK_MARK = "in a reading app.";
@@ -345,6 +345,87 @@ describe("project#8 a conversation about an item, kept with the item", () => {
     await db(env, "UPDATE item_thread_turns SET status = 'failed', answer = NULL, note_id = NULL WHERE id = ?", tid(1));
     expect((await act(env, ann.token, id, tid(1), "keep", 1)).json.turns[0].note_id).toBeNull();
     expect(await db(env, "SELECT COUNT(*) AS n FROM notes")).toEqual([{ n: 1 }]);
+  });
+
+  it("a note kept from the conversation says which question it was kept from, in the list and on its own; two kept from one item say one each", async () => {
+    const calls: any[] = [];
+    const env = makeEnv({ ...LLM, OUTBOUND: model(calls) });
+    const { ann, id } = await annWithItem(env);
+    await send(env, ann.token, id, { turn_id: tid(1), after: null, question: "  Which\n  passage is the two-minute\r\n\nadvice based on?  " });
+    await send(env, ann.token, id, { turn_id: tid(2), after: tid(1), question: "And for tea bags?" });
+    const first = (await act(env, ann.token, id, tid(1), "keep", 1)).json.turns[0].note_id;
+    advance(1000);
+    const second = (await act(env, ann.token, id, tid(2), "keep", 1)).json.turns[1].note_id;
+    expect(first).not.toBe(second);
+
+    // The list of the item's notes, newest first: the same title twice (the item's), and a question each.
+    const list = (await call(env, "GET", `/v1/notes?item_id=${id}`, { token: ann.token })).json.notes;
+    expect(list.map((n: any) => [n.id, n.title, n.question])).toEqual([
+      [second, "Brewing green tea", "And for tea bags?"],
+      [first, "Brewing green tea", "Which passage is the two-minute advice based on?"],
+    ]);
+    // The list of all notes says the same, and so does quick find.
+    expect((await call(env, "GET", "/v1/notes", { token: ann.token })).json.notes.map((n: any) => n.question)).toEqual(list.map((n: any) => n.question));
+    expect((await call(env, "GET", "/v1/notes?q=bags", { token: ann.token })).json.notes.map((n: any) => [n.id, n.question])).toEqual([[second, "And for tea bags?"]]);
+    // Each note on its own.
+    const one = (await call(env, "GET", `/v1/notes/${first}`, { token: ann.token })).json;
+    const two = (await call(env, "GET", `/v1/notes/${second}`, { token: ann.token })).json;
+    expect([one.question, two.question]).toEqual(["Which passage is the two-minute advice based on?", "And for tea bags?"]);
+    // The body is as it was: it opens with the question behind its label, and `question` is that line without the label.
+    expect(one.body).toBe('> Question: Which passage is the two-minute advice based on?\n\nAnswer 1: the text says "cooler water".');
+    expect(one.body.split("\n")[0]).toBe("> Question: " + one.question);
+    expect(list[1].excerpt).toBe('> Question: Which passage is the two-minute advice based on? Answer 1: the text says "cooler water".');
+    // What is stored: the column, and nothing else of the row differs from a note kept before the column was there.
+    expect(await db(env, "SELECT id, question FROM notes ORDER BY created_at")).toEqual([
+      { id: first, question: "Which passage is the two-minute advice based on?" },
+      { id: second, question: "And for tea bags?" },
+    ]);
+    // Keeping the same answer again is still one note, with the same question.
+    expect((await act(env, ann.token, id, tid(1), "keep", 1)).json.turns[0].note_id).toBe(first);
+    expect(await db(env, "SELECT COUNT(*) AS n FROM notes")).toEqual([{ n: 2 }]);
+  });
+
+  it("a note kept in a Chinese page has the same question, whatever label its body opens with", async () => {
+    const calls: any[] = [];
+    const env = makeEnv({ ...LLM, OUTBOUND: model(calls) });
+    const { ann, id } = await annWithItem(env);
+    await send(env, ann.token, id, { turn_id: tid(1), after: null, question: "两分钟的说法\n凭的是哪一段？" });
+    const kept = await call(env, "POST", `/v1/items/${id}/thread/${tid(1)}`, { token: ann.token, body: { action: "keep", attempt: 1 }, headers: { "accept-language": "zh" } });
+    const noteId = kept.json.turns[0].note_id;
+    const one = (await call(env, "GET", `/v1/notes/${noteId}`, { token: ann.token })).json;
+    expect(one.body.split("\n")[0]).toBe("> 问：两分钟的说法 凭的是哪一段？");
+    expect(one.question).toBe("两分钟的说法 凭的是哪一段？");
+    expect((await call(env, "GET", `/v1/notes?item_id=${id}`, { token: ann.token })).json.notes[0].question).toBe("两分钟的说法 凭的是哪一段？");
+  });
+
+  it("a note that came another way has no question, even when its body opens the way a kept one does", async () => {
+    const calls: any[] = [];
+    const env = makeEnv({ ...LLM, OUTBOUND: model(calls) });
+    const { ann, id } = await annWithItem(env);
+    // Pasted back by the user, with a body written like a kept answer: the body is not read for it.
+    const pasted = await note(env, ann, "Brewing green tea", "> Question: Which passage?\n\nThe first one.", id);
+    const pastedZh = await note(env, ann, "Brewing green tea", "> 问：哪一段？\n\n第一段。", id);
+    const free = await note(env, ann, "A thought", "Nothing saved led to this.");
+    // Handed back by an assistant the user connected (what a deep dive ends with), of the item and of none.
+    const chat = await connectAssistant(env, ann, { name: "Talker", kind: "chat", scope: "deep_dive" });
+    const handed = await call(env, "POST", "/v1/assistant/notes", { token: chat.access, body: { title: "What came out of it", body: "> Question: Which passage?\n\nCooler water.", item_id: id }, idem: idem() });
+    expect(handed.status).toBe(201);
+    expect(handed.json.question).toBeNull();
+    // A question sent along with a note is not taken: only the core's own keep writes the column.
+    const sent = await call(env, "POST", "/v1/notes", { token: ann.token, body: { title: "Sent with a question", body: "b", question: "mine" }, idem: idem() });
+    const sentByAssistant = await call(env, "POST", "/v1/assistant/notes", { token: chat.access, body: { title: "Sent with a question too", body: "b", question: "mine" }, idem: idem() });
+    expect([sent.status, sent.json.question, sentByAssistant.status, sentByAssistant.json.question]).toEqual([201, null, 201, null]);
+
+    const all = (await call(env, "GET", "/v1/notes", { token: ann.token })).json.notes;
+    expect(all).toHaveLength(6);
+    for (const n of all) expect(n).toHaveProperty("question", null);
+    for (const nid of [pasted, pastedZh, free, handed.json.id, sent.json.id, sentByAssistant.json.id]) expect((await call(env, "GET", `/v1/notes/${nid}`, { token: ann.token })).json).toHaveProperty("question", null);
+    expect(await db(env, "SELECT COUNT(*) AS n FROM notes WHERE question IS NOT NULL")).toEqual([{ n: 0 }]);
+    // Beside them, one that is kept from the conversation has its question.
+    await send(env, ann.token, id, { turn_id: tid(1), after: null, question: "Which passage?" });
+    const kept = (await act(env, ann.token, id, tid(1), "keep", 1)).json.turns[0].note_id;
+    const ofItem = (await call(env, "GET", `/v1/notes?item_id=${id}`, { token: ann.token })).json.notes;
+    expect(Object.fromEntries(ofItem.map((n: any) => [n.id, n.question]))).toEqual({ [kept]: "Which passage?", [handed.json.id]: null, [pastedZh]: null, [pasted]: null });
   });
 
   it("starting a new conversation deletes this one and nothing else; the kept note stays", async () => {

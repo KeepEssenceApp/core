@@ -44,11 +44,12 @@ describe("K15 notes of one item (core#45)", () => {
     const two = await list(env, ann.token, { item_id: a });
     expect(two.notes.map((n) => n.id)).toEqual([a2, a1]);
     expect(two.cursor).toBeNull();
-    // Each summary says the item it came out of; null when it came out of none. Nothing else is added to it.
+    // Each summary says the item it came out of; null when it came out of none. Beside it only `question`, which is
+    // null for a note that was not kept from a conversation about an item (project#8).
     expect(two.notes.map((n) => n.item_id)).toEqual([a, a]);
     const all = await list(env, ann.token);
     expect(Object.fromEntries(all.notes.map((n) => [n.id, n.item_id]))).toEqual({ [free]: null, [b1]: b, [a2]: a, [a1]: a });
-    expect(Object.keys(all.notes[0]).sort()).toEqual(["created_at", "excerpt", "id", "item_id", "title"]);
+    expect(Object.keys(all.notes[0]).sort()).toEqual(["created_at", "excerpt", "id", "item_id", "question", "title"]);
     // The same link the note itself has always carried.
     expect((await call(env, "GET", `/v1/notes/${a2}`, { token: ann.token })).json.origin.item_id).toBe(a);
   });

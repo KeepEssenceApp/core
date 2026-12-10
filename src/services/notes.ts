@@ -23,6 +23,8 @@ export interface NoteRow {
   assistant_name: string;
   submitted_by: "assistant" | "user";
   created_at: number;
+  /** The question the note was kept from (an answer of a conversation about an item); null for every other note. */
+  question: string | null;
 }
 
 export function noteView(n: NoteRow) {
@@ -32,6 +34,7 @@ export function noteView(n: NoteRow) {
     body: n.body,
     created_at: iso(n.created_at),
     assistant: { id: n.assistant_id ?? "", name: n.assistant_name, ...(n.submitted_by === "user" ? { submitted_by_user: true } : {}) },
+    question: n.question ?? null,
     origin: n.item_title !== null || n.item_id ? { item_id: n.item_id, item_title: n.item_title ?? "", item_url: n.item_url, digest_day: n.digest_day } : null,
     sources: parseJson<{ title: string; url?: string | null }[]>(n.sources, []).map((s) => ({ title: s.title, url: s.url ?? null })),
     asset_ids: parseJson<string[]>(n.asset_ids, []),
@@ -72,6 +75,8 @@ export interface NewNote {
   assistantId: string | null;
   assistantName: string;
   submittedBy: "assistant" | "user";
+  /** Only for an answer of a conversation kept as a note: the question it answers, as the body's first line has it. */
+  question?: string;
 }
 
 /**
@@ -117,6 +122,7 @@ export async function createNote(env: Env, user: UserRow, input: NewNote, withNo
     assistant_name: input.assistantName,
     submitted_by: input.submittedBy,
     created_at: t,
+    question: input.question ?? null,
   };
   // The files were read above, and since then one of them may have been removed (the last item that held it was
   // deleted, or the hourly job took a file nothing referred to). The note must not be written naming a file that is
@@ -129,8 +135,8 @@ export async function createNote(env: Env, user: UserRow, input: NewNote, withNo
   const owner = withFiles ? `(SELECT user_id ${storedFiles} GROUP BY user_id HAVING COUNT(*) = ?)` : "?";
   const statements = [
     env.DB.prepare(
-      `INSERT INTO notes (id, user_id, title, body, item_id, item_title, item_url, digest_day, sources, asset_ids, assistant_id, assistant_name, submitted_by, created_at)
-       VALUES (?, ${owner}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO notes (id, user_id, title, body, item_id, item_title, item_url, digest_day, sources, asset_ids, assistant_id, assistant_name, submitted_by, created_at, question)
+       VALUES (?, ${owner}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).bind(
       note.id,
       ...(withFiles ? [user.id, ...assetIds, assetIds.length] : [user.id]),
@@ -146,6 +152,7 @@ export async function createNote(env: Env, user: UserRow, input: NewNote, withNo
       note.assistant_name,
       note.submitted_by,
       t,
+      note.question,
     ),
     countStatement(env, user, "notes"),
     ...assetIds.map((id) => refStatement(env, user.id, id, 1)),
@@ -221,5 +228,7 @@ export async function findNotes(env: Env, userId: string, q: string, limit: numb
 export function noteSummary(n: NoteRow) {
   // `item_id` is always there, null when the note came out of no item: a client can then tell the note of the
   // item it asked for from a list a core without the `item_id` filter would have given it.
-  return { id: n.id, title: n.title, excerpt: truncate(n.body.replace(/\s+/g, " ").trim(), 160), created_at: iso(n.created_at), item_id: n.item_id };
+  // `question` comes from its own column and is never taken out of the body: a note that was not kept from a
+  // conversation, or was kept before the column was there, has null.
+  return { id: n.id, title: n.title, excerpt: truncate(n.body.replace(/\s+/g, " ").trim(), 160), created_at: iso(n.created_at), item_id: n.item_id, question: n.question ?? null };
 }
