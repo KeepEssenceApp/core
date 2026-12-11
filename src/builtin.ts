@@ -379,6 +379,12 @@ async function analyseOne(env: Env, actor: AssistantActor, itemId: string, rules
 /** What the user reads when the built-in assistant gave up on an item. */
 const COULD_NOT_READ: Record<Lang, string> = { zh: "内容读不出来", en: "Content could not be read" };
 
+/**
+ * The request got no answer because the model's side was down: it answered 5xx or 429, did not answer in time,
+ * or could not be reached. In the model client's own words (services/model.ts). Anything else is an answer.
+ */
+export const modelDown = (failure: string): boolean => /(^| )(5\d\d|429)$|^no reply within|^request failed/.test(failure);
+
 /** One round of analyses for one user, within the daily cap. */
 export async function analyseForUser(env: Env, userId: string, origin: string): Promise<number> {
   const actor = await builtinActor(env, userId, "worker");
@@ -411,14 +417,18 @@ export async function analyseForUser(env: Env, userId: string, origin: string): 
       // A failure is counted per item. After the third, the item is handed in as unreadable, so
       // that the user sees the truth and the model is not asked about it every minute for ever.
       const itemId = claim.work[i].ref;
-      const attempts = await noteAnalysisFailure(env, actor, itemId);
-      // The model's side being down (5xx, 429, no answer) says nothing about the item: such
-      // failures get a far higher limit, so a short outage does not mark items unreadable.
-      const outage = /(^| )(5\d\d|429)$|^no reply within|^request failed/.test(outcome.failure);
-      const limit = outage ? ANALYSIS_MAX_ATTEMPTS * 20 : ANALYSIS_MAX_ATTEMPTS;
-      const last = attempts >= limit;
-      failedAt.set(i, { attempt: attempts, last });
-      console.warn(`analysis of ${itemId} failed (attempt ${attempts} of ${limit}): ${outcome.failure}${last ? "; handed in as unreadable" : ""}`);
+      // The model's side being down says nothing about the item (core#137): such a failure is counted
+      // apart, never hands the item in as unreadable and is always a `retry` in the usage. The item
+      // stays waiting for its analysis and is tried again, less often after the 60th (services/work.ts).
+      const outage = modelDown(outcome.failure);
+      const { attempt, ordinary } = await noteAnalysisFailure(env, actor, itemId, outage);
+      const last = !outage && ordinary >= ANALYSIS_MAX_ATTEMPTS;
+      failedAt.set(i, { attempt, last });
+      console.warn(
+        outage
+          ? `analysis of ${itemId} failed (attempt ${attempt}, the model's side is down: the item waits): ${outcome.failure}`
+          : `analysis of ${itemId} failed (attempt ${ordinary} of ${ANALYSIS_MAX_ATTEMPTS}): ${outcome.failure}${last ? "; handed in as unreadable" : ""}`,
+      );
       if (last) done.push({ result: { kind: "analysis", item_id: itemId, unavailable: true, summary: COULD_NOT_READ[rules.lang as Lang] ?? COULD_NOT_READ.en }, usage: null });
     }
     // Every reply the model sent back was paid for, an item's discarded second answer and an item that

@@ -120,7 +120,8 @@ async function runBuiltIns(env: Env, origin: string): Promise<void> {
   const analysis = await env.DB.prepare(
     `SELECT DISTINCT i.user_id FROM items i JOIN assistants a ON a.id = i.dispatch_to AND a.user_id = i.user_id
      WHERE a.built_in = 'worker' AND i.triaged_at IS NOT NULL AND i.analysed_at IS NULL AND i.archived_at IS NULL AND i.fetch_state NOT IN ${WAITING_STATES}
-     AND (i.claim_id IS NULL OR i.claim_expires_at <= ?) AND i.user_id ${NOT_SUSPENDED} ORDER BY i.created_at LIMIT ?`,
+     AND (i.claim_id IS NULL OR i.claim_expires_at <= ?1) AND (i.analysis_retry_at IS NULL OR i.analysis_retry_at <= ?1)
+     AND i.user_id ${NOT_SUSPENDED} ORDER BY i.created_at LIMIT ?2`,
   )
     .bind(now(), num(env.ANALYSIS_USERS_PER_RUN, 2))
     .all<{ user_id: string }>();

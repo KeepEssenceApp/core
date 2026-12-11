@@ -705,6 +705,8 @@ export const updateItem: Handler = async (cx) => {
       cx.env.DB.prepare(
         `UPDATE items SET dispatch_to = ?1,
            analysis_attempts = CASE WHEN dispatch_to IS NOT ?1 THEN 0 ELSE analysis_attempts END,
+           analysis_outage_attempts = CASE WHEN dispatch_to IS NOT ?1 THEN 0 ELSE analysis_outage_attempts END,
+           analysis_retry_at = CASE WHEN dispatch_to IS NOT ?1 THEN NULL ELSE analysis_retry_at END,
            claim_id = CASE WHEN triaged_at IS NOT NULL AND analysed_at IS NULL AND dispatch_to IS NOT ?1 THEN NULL ELSE claim_id END,
            claim_expires_at = CASE WHEN triaged_at IS NOT NULL AND analysed_at IS NULL AND dispatch_to IS NOT ?1 THEN NULL ELSE claim_expires_at END
          WHERE id = ?2 AND user_id = ?3`,

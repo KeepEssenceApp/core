@@ -101,8 +101,12 @@ export interface ItemRow {
   video_state: "reading" | "recognized" | "no_speech" | "too_long" | "unavailable" | null;
   recognized_text: string | null;
   video_done_at: number | null;
-  /** How often the built-in assistant failed to analyse it (QA #20). */
+  /** How often the built-in assistant failed to analyse it with the model answering (QA #20): at three it is given up. */
   analysis_attempts: number;
+  /** How often it failed because the model's side was down (core#137): no limit. */
+  analysis_outage_attempts: number;
+  /** Not handed out for analysis before this moment: the wait while the model's side is down. */
+  analysis_retry_at: number | null;
   pinned: number;
   expiry_days: number;
   expires_at: number;

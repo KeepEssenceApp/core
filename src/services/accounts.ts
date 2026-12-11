@@ -277,7 +277,7 @@ export async function revokeAssistant(env: Env, user: UserRow, assistant: Assist
     ).bind(assistant.id, fallback, user.id),
     // Items still waiting for this assistant go to whoever analyses by default now.
     env.DB.prepare(
-      `UPDATE items SET dispatch_to = (SELECT role_analysis FROM users WHERE id = ?1)
+      `UPDATE items SET dispatch_to = (SELECT role_analysis FROM users WHERE id = ?1), analysis_retry_at = NULL
        WHERE user_id = ?1 AND dispatch_to = ?2 AND analysed_at IS NULL AND archived_at IS NULL`,
     ).bind(user.id, assistant.id),
   ]);
