@@ -19,6 +19,8 @@ export const WORK_KINDS: WorkKind[] = ["triage", "analysis", "digest", "deep_rea
 const TRIAGE_WHERE = `triaged_at IS NULL AND archived_at IS NULL AND fetch_state NOT IN ${WAITING_STATES}`;
 const ANALYSIS_WHERE = `triaged_at IS NOT NULL AND analysed_at IS NULL AND archived_at IS NULL AND fetch_state NOT IN ${WAITING_STATES}`;
 const FREE = "(claim_id IS NULL OR claim_expires_at <= ?)";
+/** Not waiting for the model's side to come back (core#137): `analysis_retry_at` is when the item may be tried again. */
+const analysisDue = (at = "?") => `(analysis_retry_at IS NULL OR analysis_retry_at <= ${at})`;
 
 export function requireStep(actor: AssistantActor, ...anyOf: Step[]): void {
   if (!anyOf.some((s) => actor.steps.includes(s))) {
@@ -67,9 +69,9 @@ export async function listWork(env: Env, actor: AssistantActor) {
   }
   if (actor.steps.includes("analysis")) {
     const row = await env.DB.prepare(
-      `SELECT COUNT(*) AS n, MIN(expires_at) AS oldest FROM items WHERE user_id = ? AND dispatch_to = ? AND ${ANALYSIS_WHERE} AND ${FREE}`,
+      `SELECT COUNT(*) AS n, MIN(expires_at) AS oldest FROM items WHERE user_id = ? AND dispatch_to = ? AND ${ANALYSIS_WHERE} AND ${FREE} AND ${analysisDue()}`,
     )
-      .bind(user.id, actor.assistantId, t)
+      .bind(user.id, actor.assistantId, t, t)
       .first<{ n: number; oldest: number | null }>();
     if (row && row.n > 0) work.push({ kind: "analysis", count: row.n, oldest_due_at: iso(row.oldest) });
   }
@@ -135,7 +137,7 @@ export async function claimWork(env: Env, actor: AssistantActor, kind: WorkKind,
       }
       n = Math.min(n, left);
     }
-    const where = kind === "triage" ? `user_id = ?3 AND ${TRIAGE_WHERE}` : `user_id = ?3 AND dispatch_to = ?6 AND ${ANALYSIS_WHERE}`;
+    const where = kind === "triage" ? `user_id = ?3 AND ${TRIAGE_WHERE}` : `user_id = ?3 AND dispatch_to = ?6 AND ${ANALYSIS_WHERE} AND ${analysisDue("?4")}`;
     const sql = `UPDATE items SET claim_id = ?1, claim_expires_at = ?2
        WHERE id IN (SELECT id FROM items WHERE ${where} AND (claim_id IS NULL OR claim_expires_at <= ?4) ORDER BY created_at LIMIT ?5)
        RETURNING id, title, kind, content_unavailable`;
@@ -305,24 +307,42 @@ export async function digestCallsSpent(env: Env, userId: string, day: string): P
 /** A built-in assistant tries an item at most this often; then it says the content could not be read (QA #20). */
 export const ANALYSIS_MAX_ATTEMPTS = 3;
 
-/** One more failed attempt to analyse the item. Returns how many there are now. */
-export async function noteAnalysisFailure(env: Env, actor: AssistantActor, itemId: string): Promise<number> {
+/**
+ * A failure because the model's side was down says nothing about the item (core#137): it is counted apart and never
+ * gives the item up. The first this many are tried again the next minute, as every failure is.
+ */
+export const ANALYSIS_OUTAGE_QUICK_ATTEMPTS = 60;
+/** After those, the item waits this long between two attempts, for as long as the model's side stays down. */
+export const ANALYSIS_OUTAGE_WAIT_MS = 15 * MINUTE;
+
+/**
+ * One more failed attempt to analyse the item. `outage`: the model's side was down, so the failure goes to the
+ * count that has no limit and, from the 60th on, the item is not handed out again for 15 minutes. Any other failure
+ * goes to the count the item is given up at, and takes the wait away: the model answers again.
+ * Returns `attempt`, which failure of the item this was (both counts), and `ordinary`, the count with a limit.
+ */
+export async function noteAnalysisFailure(env: Env, actor: AssistantActor, itemId: string, outage = false): Promise<{ attempt: number; ordinary: number }> {
   requireStep(actor, "analysis");
-  const row = await env.DB.prepare(
-    "UPDATE items SET analysis_attempts = analysis_attempts + 1 WHERE id = ? AND user_id = ? AND dispatch_to = ? AND analysed_at IS NULL RETURNING analysis_attempts",
-  )
-    .bind(itemId, actor.userId, actor.assistantId)
-    .first<{ analysis_attempts: number }>();
-  return row?.analysis_attempts ?? 0;
+  const set = outage
+    ? "analysis_outage_attempts = analysis_outage_attempts + 1, analysis_retry_at = CASE WHEN analysis_outage_attempts + 1 >= ?4 THEN ?5 ELSE NULL END"
+    : "analysis_attempts = analysis_attempts + 1, analysis_retry_at = NULL";
+  const stmt = env.DB.prepare(
+    `UPDATE items SET ${set} WHERE id = ?1 AND user_id = ?2 AND dispatch_to = ?3 AND analysed_at IS NULL RETURNING analysis_attempts, analysis_outage_attempts`,
+  );
+  const row = await (outage
+    ? stmt.bind(itemId, actor.userId, actor.assistantId, ANALYSIS_OUTAGE_QUICK_ATTEMPTS, now() + ANALYSIS_OUTAGE_WAIT_MS)
+    : stmt.bind(itemId, actor.userId, actor.assistantId)
+  ).first<{ analysis_attempts: number; analysis_outage_attempts: number }>();
+  return { attempt: (row?.analysis_attempts ?? 0) + (row?.analysis_outage_attempts ?? 0), ordinary: row?.analysis_attempts ?? 0 };
 }
 
-/** How many failed attempts each of these items of the assistant has on record. An item that is not there (any more) is left out. */
+/** How many failed attempts each of these items of the assistant has on record, of both kinds. An item that is not there (any more) is left out. */
 export async function analysisAttempts(env: Env, actor: AssistantActor, itemIds: string[]): Promise<Map<string, number>> {
   if (itemIds.length === 0) return new Map();
-  const rows = await env.DB.prepare(`SELECT id, analysis_attempts FROM items WHERE user_id = ? AND id IN (${itemIds.map(() => "?").join(",")})`)
+  const rows = await env.DB.prepare(`SELECT id, analysis_attempts + analysis_outage_attempts AS n FROM items WHERE user_id = ? AND id IN (${itemIds.map(() => "?").join(",")})`)
     .bind(actor.userId, ...itemIds)
-    .all<{ id: string; analysis_attempts: number }>();
-  return new Map(rows.results.map((r) => [r.id, r.analysis_attempts]));
+    .all<{ id: string; n: number }>();
+  return new Map(rows.results.map((r) => [r.id, r.n]));
 }
 
 // ---------------------------------------------------------------- triage tags
