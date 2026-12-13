@@ -4,7 +4,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { connect, type AddressInfo } from "node:net";
+import { connect, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { build } from "esbuild";
@@ -295,8 +295,9 @@ const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest(
 /**
  * A caller on a connection of its own. It sends `request`, reads the head of the response and stops there; from
  * then on it reads only when it is told to, and never closes its side before the server has closed the other.
+ * With `atFirst`, it sends that many bytes of the request and keeps the rest back until `sendTheRest()`.
  */
-function caller(port: number, request: string) {
+function caller(port: number, request: string, atFirst = request.length) {
   const socket = connect(port, "127.0.0.1");
   const first: Buffer[] = [];
   const hash = createHash("sha256");
@@ -337,8 +338,10 @@ function caller(port: number, request: string) {
     if (all.length > at + 4) take(all.subarray(at + 4));
     gotHead(text);
   });
-  socket.write(request);
+  socket.write(request.slice(0, atFirst));
   return {
+    /** What it had kept back of its request goes out. */
+    sendTheRest: () => void socket.write(request.slice(atFirst)),
     /** The head of the response, in lower case, once it is here. */
     head: theHead,
     /** How much of the body has arrived. */
@@ -371,7 +374,10 @@ function caller(port: number, request: string) {
 // The stop keeps its own account of what is owed on each connection (src/node/server.ts, `endUnused`).
 describe("SIGTERM and a response that is not written out yet (core#159)", () => {
   const BIG = 64 * 1024 * 1024;
-  /** A directory for WEB_DIR that holds, beside its index.html, one file of 64 MB; and that file's SHA-256. */
+  /**
+   * A directory for WEB_DIR that holds, beside its index.html, one file of 64 MB, and that file's SHA-256; and
+   * one file of 1 000 000 bytes.
+   */
   const webWithBigFile = () => {
     const dir = join(top, "web");
     mkdirSync(dir);
@@ -379,6 +385,7 @@ describe("SIGTERM and a response that is not written out yet (core#159)", () => 
     const bytes = Buffer.alloc(BIG, "0123456789abcdef");
     bytes.write("the last sixteen", BIG - 16);
     writeFileSync(join(dir, "big.bin"), bytes);
+    writeFileSync(join(dir, "mb.bin"), Buffer.alloc(1_000_000, "0123456789abcdef"));
     return { dir, sha256: sha256(bytes) };
   };
   const stopping = async (s: Awaited<ReturnType<typeof start>>) => {
@@ -444,6 +451,71 @@ describe("SIGTERM and a response that is not written out yet (core#159)", () => 
     void c.readOn();
     await c.end;
     expect(c.body()).toBeLessThan(BIG);
+  }, 60_000);
+
+  // A response that begins after the stop began says `Connection: close`. After such a response Node closes the
+  // connection itself, the moment the response is finished, with the socket's `destroySoon()`: `end()`, and then
+  // `destroy()`. What the caller has not read yet is then left to the system, as after any `destroy()`: with the
+  // server in a container that stops, 168 252 bytes of 1 000 000 arrived. The stop puts its own in that method's
+  // place on every open connection (src/node/server.ts, `endHere`).
+  // What makes a response begin after the stop began: the first 20 bytes of its request, the signal, then the rest.
+  const answeredAfterTheSignal = async (s: Awaited<ReturnType<typeof start>>, path: string) => {
+    const c = caller(s.port, `GET ${path} HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n`, 20);
+    await sleep(300);
+    const signalled = Date.now();
+    await stopping(s);
+    await sleep(300);
+    c.sendTheRest();
+    // The head of the answer; nothing, when the connection is closed with no answer on it.
+    const head = await Promise.race([c.head, c.end.then(() => "")]);
+    expect(head).toMatch(/^http\/1\.1 200 /);
+    expect(head).toContain("\r\nconnection: close");
+    return { c, head, signalled };
+  };
+
+  it("the file of 64 MB as a response that begins after the signal, and says `Connection: close`: its caller stops reading at the head and reads on later, it arrives whole, and the process is there until the caller has read to the end", async () => {
+    const web = webWithBigFile();
+    const s = await start({ WEB_DIR: web.dir, STOP_REQUESTS_MS: "45000" });
+    let gone = false;
+    void s.exited.then(() => (gone = true));
+    const { c, head } = await answeredAfterTheSignal(s, "/big.bin");
+    expect(head).toContain(`\r\ncontent-length: ${BIG}`);
+    await sleep(1200);
+    expect({ gone, closed: c.closed() }).toEqual({ gone: false, closed: 0 });
+
+    // As in the first case: the caller stops again a little before the end. The response is finished, and its end
+    // is not read. Here Node's `destroySoon()` closed the connection for good, and the process was gone.
+    await c.readOn(BIG - 100_000);
+    await sleep(500);
+    expect({ gone, closed: c.closed(), whole: c.body() === BIG }).toEqual({ gone: false, closed: 0, whole: false });
+
+    void c.readOn();
+    await c.end;
+    const exit = await s.exited;
+    expect({ bytes: c.body(), sha256: c.sha256() }).toEqual({ bytes: BIG, sha256: web.sha256 });
+    expect(exit).toMatchObject({ status: 0, signal: null });
+    expect(s.out()).not.toContain("still being answered");
+    expect(s.out()).not.toContain("still open");
+  }, 90_000);
+
+  // The first: the response is not finished, and the cut says that a request was still being answered. The second:
+  // the response is finished, all of it handed to the system, and the cut says that a connection was still open.
+  // That one is the wait the stop has taken on in Node's place, and it has an end like the other.
+  it.each([
+    ["at the head of the 64 MB", "/big.bin", 0, "1 request(s) still being answered after 1500 ms: their connections are closed", "still open"],
+    ["100 000 bytes before the end of 1 000 000", "/mb.bin", 900_000, "1 connection(s) still open after 1500 ms with no request being answered on them: they are closed", "still being answered"],
+  ])("a response that begins after the signal, and a caller that stops reading for good %s: it is waited for until STOP_REQUESTS_MS and no longer, the line of the cut is printed, and the exit status is 0", async (_where, path, upTo, line, theOtherLine) => {
+    const web = webWithBigFile();
+    const s = await start({ WEB_DIR: web.dir, STOP_REQUESTS_MS: "1500" });
+    const { c, signalled } = await answeredAfterTheSignal(s, path);
+    if (upTo > 0) await c.readOn(upTo);
+    const exit = await s.exited;
+
+    expect(exit).toMatchObject({ status: 0, signal: null });
+    expect(exit.at - signalled).toBeGreaterThanOrEqual(1400);
+    expect(exit.at - signalled).toBeLessThan(WELL_BEFORE_THE_CUT);
+    expect(s.out()).toContain(line);
+    expect(s.out()).not.toContain(theOtherLine);
   }, 60_000);
 
   // A response that is written piece by piece (a stored file): `end()` comes after the last piece, with that piece
@@ -632,6 +704,52 @@ describe("what the stop takes from Node (core#159)", () => {
     } finally {
       socket.destroy();
       server.closeAllConnections();
+    }
+  });
+
+  it("after a response that says `Connection: close` Node closes the connection by calling the socket's own `destroySoon`, once, and in no other way", async () => {
+    let calls = 0;
+    let serverSide: Socket | undefined;
+    const server = createServer((_request, response) => {
+      response.setHeader("Connection", "close");
+      response.end("ok");
+    });
+    server.on("connection", (socket: Socket) => {
+      serverSide = socket;
+      // As much as what the stop puts in the method's place: the server's side is closed, the connection is not.
+      socket.destroySoon = () => {
+        calls++;
+        socket.end();
+      };
+    });
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    // A caller that does not close its side when the server closes the other.
+    const socket = connect({ port: (server.address() as AddressInfo).port, host: "127.0.0.1", allowHalfOpen: true });
+    let got = "";
+    let told = false;
+    let closed = false;
+    socket.on("error", () => {});
+    socket.on("data", (chunk) => (got += chunk.toString()));
+    socket.on("end", () => (told = true));
+    socket.on("close", () => (closed = true));
+    try {
+      socket.write("GET / HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n");
+      for (let waited = 0; !told && waited < 10_000; waited += 10) await sleep(10);
+      await sleep(300);
+      expect(got).toMatch(/^HTTP\/1\.1 200 /);
+      expect(got.toLowerCase()).toContain("\r\nconnection: close\r\n");
+      expect(got.endsWith("\r\n\r\nok")).toBe(true);
+      // The method put in its place was called, once; the caller has the response and its end; and the connection
+      // is still open on the server's side.
+      expect({ calls, told, closed, destroyed: serverSide?.destroyed }).toEqual({ calls: 1, told: true, closed: false, destroyed: false });
+      // It is gone when its caller closes the other side.
+      socket.end();
+      for (let waited = 0; !serverSide?.destroyed && waited < 10_000; waited += 10) await sleep(10);
+      expect({ calls, destroyed: serverSide?.destroyed }).toEqual({ calls: 1, destroyed: true });
+    } finally {
+      socket.destroy();
+      server.closeAllConnections();
+      server.close();
     }
   });
 });

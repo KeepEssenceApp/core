@@ -183,19 +183,24 @@ function owe(message: IncomingMessage, response: ServerResponse, connection: Con
   response.once("finish", over).once("close", over);
 }
 /**
- * Every connection on which nothing is owed is told that it ends here: our side of it is closed, and it is gone
- * when its caller, having read what was still on its way and then the end, closes its own side. Not `destroy()`:
- * what the caller has not read yet is then left to the system, and is lost when the process is in a container
- * that stops right after (measured, core#159; docs/pitfalls.md).
+ * A connection is told that it ends here: our side of it is closed, and it is gone when its caller, having read
+ * what was still on its way and then the end, closes its own side. Not `destroy()`: what the caller has not read
+ * yet is then left to the system, and is lost when the process is in a container that stops right after
+ * (measured, core#159; docs/pitfalls.md).
  */
+function endHere(socket: Socket, connection: Connection): void {
+  if (connection.ended) return;
+  connection.ended = true;
+  // Node closes a connection that is kept alive 6 s after its last response (5 s, and a second on top), with
+  // `destroy()`. From here on only its caller closes this one, or the cut at STOP_REQUESTS_MS.
+  socket.setTimeout(0);
+  socket.end();
+}
+/** Every connection on which nothing is owed is told that it ends here. */
 function endUnused(): void {
   for (const [socket, connection] of connections) {
-    if (connection.ended || connection.unfinished > 0 || socket.bytesRead > connection.read) continue;
-    connection.ended = true;
-    // Node closes a connection that is kept alive 6 s after its last response (5 s, and a second on top), with
-    // `destroy()`. From here on only its caller closes this one, or the cut at STOP_REQUESTS_MS.
-    socket.setTimeout(0);
-    socket.end();
+    if (connection.unfinished > 0 || socket.bytesRead > connection.read) continue;
+    endHere(socket, connection);
   }
 }
 
@@ -265,9 +270,11 @@ if (!server) {
 //   1. No new connection is accepted, and the connections nobody is using are told that they end here (`endUnused`).
 //      Nobody is using a connection when no response on it is unfinished and no request is arriving on it. A
 //      response is finished when its last byte is handed to the system, not when `end()` is called.
-//   2. A request that is being answered is answered. Its response says `Connection: close` and the connection is
-//      closed after it. Without that, a caller that keeps its connection and goes on sending on it (a reverse
-//      proxy, the tunnel) is never idle, and the process would wait for it until it is killed.
+//   2. A request that is being answered is answered. Its response says `Connection: close`, and its connection is
+//      told that it ends the moment the response is finished. Without that, a caller that keeps its connection
+//      and goes on sending on it (a reverse proxy, the tunnel) is never idle, and the process would wait for it
+//      until it is killed. Told, and not closed for good as Node does after such a response (`destroySoon()`):
+//      what the caller has not read of it yet would be left to the system.
 //   3. A connection that nobody is using any more (its response had begun before the stop, so it could not say
 //      `Connection: close`) is told that it ends, within 100 ms of its response being finished. A connection that
 //      was told is gone when its caller has read to the end and closed its side; a request sent on it after that
@@ -301,6 +308,13 @@ async function stop(signal: string): Promise<void> {
   for (const end of [...held]) end();
   const jobsStopped = jobs?.stop(stopJobsMs);
   if (server) {
+    // After a response that says `Connection: close` Node closes the connection itself, the moment the response
+    // is finished: it calls the socket's `destroySoon()`, which is `end()` and then `destroy()`. From here on
+    // every open connection has `endHere` in that method's place. Nothing in Node's documentation says that it
+    // goes through the method; a case of test-node/stop.test.ts fails when it no longer does. The HTTP adapter
+    // calls the same method, for a request whose body has not arrived half a second after it was answered: that
+    // connection is told that it ends as well, and is gone when its caller closes its side, or at the cut.
+    for (const [socket, connection] of connections) socket.destroySoon = () => endHere(socket, connection);
     const closed = new Promise<void>((done) => server.close(() => done()));
     // Node's `close()` has done this already, through the method that was put in its place. Done again here, so
     // that step 1 does not depend on Node calling it.
