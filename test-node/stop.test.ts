@@ -1,8 +1,10 @@
 // Stopping the server (SIGTERM) while requests keep coming in on connections that stay open: it exits by itself,
 // soon, with status 0, and what it answered 201 is in the database (the end of src/node/server.ts).
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
-import { connect } from "node:net";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { connect, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { build } from "esbuild";
@@ -17,7 +19,8 @@ const json = { "content-type": "application/json" };
 // 10 000 ms after the signal the requests still being answered are cut off (STOP_REQUESTS_MS, by default), and a
 // stop that waited for that is past this number (also in the last of the four, which counts from 500 ms after the
 // signal). It does not measure how fast a stop is: one that takes seconds on a slow disk (core#152: 5906 ms on a CI
-// machine) is still a stop that did not wait. What says that no request was cut off is the line the cut prints,
+// machine) is still a stop that did not wait. What says that nothing was cut off is that the cut printed neither
+// of its lines (one for the requests still being answered, one for the connections still open with none: core#159),
 // which each of the four looks for. The two cases of a held link use the same number against the hold, which they
 // set themselves (SAVE_HOLD_SECONDS = 15, whatever the default is): a hold that is sat out prints no line, so there
 // the number is all, and a process that sat the hold out exits 15 s after the save, 7 s past this number.
@@ -138,6 +141,7 @@ describe("SIGTERM while requests keep coming", () => {
     // Nothing here takes long to answer: far from the 10 s after which requests are cut off.
     expect(exit.at - signalled).toBeLessThan(WELL_BEFORE_THE_CUT);
     expect(s.out()).not.toContain("still being answered");
+    expect(s.out()).not.toContain("still open");
     // A request answered after the signal was answered in full, and told that its connection ends there.
     // A request answered after the signal was answered in full. (Whether it was told `Connection: close` depends on
     // whether its response had begun when the signal reached the server: the last case below pins that down.)
@@ -200,6 +204,7 @@ describe("SIGTERM while requests keep coming", () => {
     expect(exit).toMatchObject({ status: 0, signal: null });
     expect(exit.at - signalled).toBeLessThan(WELL_BEFORE_THE_CUT);
     expect(s.out()).not.toContain("still being answered");
+    expect(s.out()).not.toContain("still open");
     expect(s.items()).toBe(1);
   });
 
@@ -280,6 +285,472 @@ describe("SIGTERM while requests keep coming", () => {
     expect(closed - lastByte).toBeLessThan(1000);
     expect(exit).toMatchObject({ status: 0, signal: null });
     expect(s.out()).not.toContain("still being answered");
+    expect(s.out()).not.toContain("still open");
+  });
+});
+
+const sleep = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
+const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+
+/**
+ * A caller on a connection of its own. It sends `request`, reads the head of the response and stops there; from
+ * then on it reads only when it is told to, and never closes its side before the server has closed the other.
+ * With `atFirst`, it sends that many bytes of the request and keeps the rest back until `sendTheRest()`.
+ */
+function caller(port: number, request: string, atFirst = request.length) {
+  const socket = connect(port, "127.0.0.1");
+  const first: Buffer[] = [];
+  const hash = createHash("sha256");
+  let head: string | undefined;
+  let body = 0;
+  let upTo = Infinity; // of the body: it stops reading there
+  let reached = () => {};
+  let slow = 0; // > 0: after each 64 KB, nothing is read for that many ms
+  let sinceThePause = 0;
+  let closed = 0;
+  let gotHead = (_head: string) => {};
+  const theHead = new Promise<string>((done) => (gotHead = done));
+  const end = new Promise<void>((done) => socket.on("close", () => ((closed = Date.now()), done())));
+  const take = (chunk: Buffer) => {
+    hash.update(chunk);
+    body += chunk.length;
+    sinceThePause += chunk.length;
+    if (body >= upTo) {
+      upTo = Infinity;
+      socket.pause();
+      reached();
+    } else if (slow && sinceThePause >= 65536) {
+      sinceThePause = 0;
+      socket.pause();
+      setTimeout(() => socket.resume(), slow);
+    }
+  };
+  socket.on("error", () => {});
+  socket.on("data", (chunk: Buffer) => {
+    if (head !== undefined) return take(chunk);
+    first.push(chunk);
+    const all = Buffer.concat(first);
+    const at = all.indexOf("\r\n\r\n");
+    if (at < 0) return;
+    const text = all.subarray(0, at).toString().toLowerCase();
+    head = text;
+    socket.pause(); // the head is here: from now on nothing is read
+    if (all.length > at + 4) take(all.subarray(at + 4));
+    gotHead(text);
+  });
+  socket.write(request.slice(0, atFirst));
+  return {
+    /** What it had kept back of its request goes out. */
+    sendTheRest: () => void socket.write(request.slice(atFirst)),
+    /** The head of the response, in lower case, once it is here. */
+    head: theHead,
+    /** How much of the body has arrived. */
+    body: () => body,
+    /** When the server closed the connection (0: it has not). */
+    closed: () => closed,
+    /** Resolved when the connection is closed. */
+    end,
+    /** The SHA-256 of the body that arrived. Asked for once, at the end. */
+    sha256: () => hash.digest("hex"),
+    /** It reads on: to the end, or until that much of the body is here (the promise is then resolved). */
+    readOn(until = Infinity) {
+      upTo = until;
+      const there = new Promise<void>((done) => (reached = done));
+      socket.resume();
+      return there;
+    },
+    /** It reads on to the end, a little at a time: after each 64 KB nothing is read for `ms`. */
+    readSlowly(ms: number) {
+      slow = ms;
+      sinceThePause = 0;
+      socket.resume();
+    },
+  };
+}
+
+// core#159: a response is finished when its last byte has been handed to the system, and that can be long after
+// `end()` was called on it. Node's own `closeIdleConnections()` goes by `end()`: used in the stop, it closed the
+// connection of such a response, which arrived cut short while the process exited with status 0 and said nothing.
+// The stop keeps its own account of what is owed on each connection (src/node/server.ts, `endUnused`).
+describe("SIGTERM and a response that is not written out yet (core#159)", () => {
+  const BIG = 64 * 1024 * 1024;
+  /**
+   * A directory for WEB_DIR that holds, beside its index.html, one file of 64 MB, and that file's SHA-256; and
+   * one file of 1 000 000 bytes.
+   */
+  const webWithBigFile = () => {
+    const dir = join(top, "web");
+    mkdirSync(dir);
+    writeFileSync(join(dir, "index.html"), "<!doctype html><title>stop</title>");
+    const bytes = Buffer.alloc(BIG, "0123456789abcdef");
+    bytes.write("the last sixteen", BIG - 16);
+    writeFileSync(join(dir, "big.bin"), bytes);
+    writeFileSync(join(dir, "mb.bin"), Buffer.alloc(1_000_000, "0123456789abcdef"));
+    return { dir, sha256: sha256(bytes) };
+  };
+  const stopping = async (s: Awaited<ReturnType<typeof start>>) => {
+    s.server.kill("SIGTERM");
+    for (let waited = 0; !s.out().includes("SIGTERM: stopping") && waited < 10_000; waited += 10) await sleep(10);
+    expect(s.out()).toContain("SIGTERM: stopping");
+  };
+
+  // The whole of the file is given to Node in one piece (web.ts holds it in memory): `end()` is called at once,
+  // and all but the few MB the system takes for a caller that does not read waits in Node. Before: the process
+  // exited 6 to 7 ms after the signal, and some 2.7 MB of the 64 had arrived.
+  it("a file of 64 MB whose caller stops reading at the head, and reads on more than a second after the signal, arrives whole; the process is there until the caller has read to the end", async () => {
+    const web = webWithBigFile();
+    // The cut is far away: this case is about a caller that does read on.
+    const s = await start({ WEB_DIR: web.dir, STOP_REQUESTS_MS: "45000" });
+    let gone = false;
+    void s.exited.then(() => (gone = true));
+    const c = caller(s.port, "GET /big.bin HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n");
+    const head = await c.head;
+    expect(head).toMatch(/^http\/1\.1 200 /);
+    expect(head).toContain(`\r\ncontent-length: ${BIG}`);
+    expect(head).not.toContain("\r\nconnection: close");
+    await sleep(300); // the server has written all that the system takes
+
+    await stopping(s);
+    await sleep(1200);
+    // More than a second into the stop: it waits for this response.
+    expect({ gone, closed: c.closed() }).toEqual({ gone: false, closed: 0 });
+
+    // The caller reads on, and stops again a little before the end: the last byte of the response is handed to
+    // the system (the little that is left fits there), and the caller has not read it. The process is still
+    // there: closing the connection for good now would leave those bytes to the system, and they are lost when
+    // the process is in a container that stops (measured: docs/pitfalls.md).
+    await c.readOn(BIG - 100_000);
+    await sleep(500);
+    expect({ gone, closed: c.closed(), whole: c.body() === BIG }).toEqual({ gone: false, closed: 0, whole: false });
+
+    void c.readOn();
+    await c.end;
+    const exit = await s.exited;
+    expect({ bytes: c.body(), sha256: c.sha256() }).toEqual({ bytes: BIG, sha256: web.sha256 });
+    expect(exit).toMatchObject({ status: 0, signal: null });
+    expect(s.out()).not.toContain("still being answered");
+    expect(s.out()).not.toContain("still open");
+  }, 90_000);
+
+  it("the same file, and a caller that never reads on: it is waited for until STOP_REQUESTS_MS and no longer, the line of the cut is printed, and the exit status is 0", async () => {
+    const web = webWithBigFile();
+    const s = await start({ WEB_DIR: web.dir, STOP_REQUESTS_MS: "1500" });
+    const c = caller(s.port, "GET /big.bin HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n");
+    expect(await c.head).toMatch(/^http\/1\.1 200 /);
+    await sleep(300);
+    const signalled = Date.now();
+    s.server.kill("SIGTERM");
+    const exit = await s.exited;
+
+    expect(exit).toMatchObject({ status: 0, signal: null });
+    expect(exit.at - signalled).toBeGreaterThanOrEqual(1400);
+    expect(exit.at - signalled).toBeLessThan(WELL_BEFORE_THE_CUT);
+    expect(s.out()).toContain("1 request(s) still being answered after 1500 ms: their connections are closed");
+    expect(s.out()).not.toContain("still open");
+    // What had left the server before the cut is all there is.
+    void c.readOn();
+    await c.end;
+    expect(c.body()).toBeLessThan(BIG);
+  }, 60_000);
+
+  // A response that begins after the stop began says `Connection: close`. After such a response Node closes the
+  // connection itself, the moment the response is finished, with the socket's `destroySoon()`: `end()`, and then
+  // `destroy()`. What the caller has not read yet is then left to the system, as after any `destroy()`: with the
+  // server in a container that stops, 168 252 bytes of 1 000 000 arrived. The stop puts its own in that method's
+  // place on every open connection (src/node/server.ts, `endHere`).
+  // What makes a response begin after the stop began: the first 20 bytes of its request, the signal, then the rest.
+  const answeredAfterTheSignal = async (s: Awaited<ReturnType<typeof start>>, path: string) => {
+    const c = caller(s.port, `GET ${path} HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n`, 20);
+    await sleep(300);
+    const signalled = Date.now();
+    await stopping(s);
+    await sleep(300);
+    c.sendTheRest();
+    // The head of the answer; nothing, when the connection is closed with no answer on it.
+    const head = await Promise.race([c.head, c.end.then(() => "")]);
+    expect(head).toMatch(/^http\/1\.1 200 /);
+    expect(head).toContain("\r\nconnection: close");
+    return { c, head, signalled };
+  };
+
+  it("the file of 64 MB as a response that begins after the signal, and says `Connection: close`: its caller stops reading at the head and reads on later, it arrives whole, and the process is there until the caller has read to the end", async () => {
+    const web = webWithBigFile();
+    const s = await start({ WEB_DIR: web.dir, STOP_REQUESTS_MS: "45000" });
+    let gone = false;
+    void s.exited.then(() => (gone = true));
+    const { c, head } = await answeredAfterTheSignal(s, "/big.bin");
+    expect(head).toContain(`\r\ncontent-length: ${BIG}`);
+    await sleep(1200);
+    expect({ gone, closed: c.closed() }).toEqual({ gone: false, closed: 0 });
+
+    // As in the first case: the caller stops again a little before the end. The response is finished, and its end
+    // is not read. Here Node's `destroySoon()` closed the connection for good, and the process was gone.
+    await c.readOn(BIG - 100_000);
+    await sleep(500);
+    expect({ gone, closed: c.closed(), whole: c.body() === BIG }).toEqual({ gone: false, closed: 0, whole: false });
+
+    void c.readOn();
+    await c.end;
+    const exit = await s.exited;
+    expect({ bytes: c.body(), sha256: c.sha256() }).toEqual({ bytes: BIG, sha256: web.sha256 });
+    expect(exit).toMatchObject({ status: 0, signal: null });
+    expect(s.out()).not.toContain("still being answered");
+    expect(s.out()).not.toContain("still open");
+  }, 90_000);
+
+  // The first: the response is not finished, and the cut says that a request was still being answered. The second:
+  // the response is finished, all of it handed to the system, and the cut says that a connection was still open.
+  // That one is the wait the stop has taken on in Node's place, and it has an end like the other.
+  it.each([
+    ["at the head of the 64 MB", "/big.bin", 0, "1 request(s) still being answered after 1500 ms: their connections are closed", "still open"],
+    ["100 000 bytes before the end of 1 000 000", "/mb.bin", 900_000, "1 connection(s) still open after 1500 ms with no request being answered on them: they are closed", "still being answered"],
+  ])("a response that begins after the signal, and a caller that stops reading for good %s: it is waited for until STOP_REQUESTS_MS and no longer, the line of the cut is printed, and the exit status is 0", async (_where, path, upTo, line, theOtherLine) => {
+    const web = webWithBigFile();
+    const s = await start({ WEB_DIR: web.dir, STOP_REQUESTS_MS: "1500" });
+    const { c, signalled } = await answeredAfterTheSignal(s, path);
+    if (upTo > 0) await c.readOn(upTo);
+    const exit = await s.exited;
+
+    expect(exit).toMatchObject({ status: 0, signal: null });
+    expect(exit.at - signalled).toBeGreaterThanOrEqual(1400);
+    expect(exit.at - signalled).toBeLessThan(WELL_BEFORE_THE_CUT);
+    expect(s.out()).toContain(line);
+    expect(s.out()).not.toContain(theOtherLine);
+  }, 60_000);
+
+  // A response that is written piece by piece (a stored file): `end()` comes after the last piece, with that piece
+  // still waiting in Node when the caller reads slowly. Before, the step that ran every 100 ms closed its
+  // connection when it came by at that moment: 3 passes of 10 lost the last 2356 to 7220 bytes.
+  it("a stored file of 3 100 000 bytes that its caller reads slowly after the signal arrives whole", async () => {
+    const s = await start({ STOP_REQUESTS_MS: "60000" });
+    const bytes = Buffer.alloc(3_100_000, "stored file ");
+    bytes.write("%PDF-1.4\n");
+    const send = async (method: string, path: string, headers: Record<string, string>, body?: BodyInit) => {
+      const r = await fetch(path.startsWith("http") ? path : s.base + path, { method, headers, body });
+      const text = await r.text();
+      if (r.status >= 300) throw new Error(`${method} ${path}: ${r.status} ${text}`);
+      return text ? (JSON.parse(text) as Record<string, string>) : {};
+    };
+    const asked = await send("POST", "/v1/assets", { ...s.auth, ...json }, JSON.stringify({ sha256: sha256(bytes), bytes: bytes.length, content_type: "application/pdf" }));
+    await send("PUT", asked.upload_url!, { "content-type": "application/pdf" }, bytes);
+    await send("POST", `/v1/assets/${asked.asset_id}/complete`, s.auth);
+    const { download_url } = await send("GET", `/v1/assets/${asked.asset_id}`, s.auth);
+
+    const c = caller(s.port, `GET ${download_url!.replace(/^https?:\/\/[^/]+/, "")} HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n`);
+    const head = await c.head;
+    expect(head).toMatch(/^http\/1\.1 200 /);
+    expect(head).not.toContain("\r\nconnection: close");
+    await sleep(300);
+    await stopping(s);
+    await sleep(300);
+    c.readSlowly(100);
+    await c.end;
+    const exit = await s.exited;
+
+    expect({ bytes: c.body(), sha256: c.sha256() }).toEqual({ bytes: bytes.length, sha256: sha256(bytes) });
+    expect(exit).toMatchObject({ status: 0, signal: null });
+    expect(s.out()).not.toContain("still being answered");
+    expect(s.out()).not.toContain("still open");
+  }, 90_000);
+
+  /** A connection that has had one request answered on it, and is kept: nobody is using it. It does not close its side when the server closes the other. */
+  const keptConnection = async (s: Awaited<ReturnType<typeof start>>) => {
+    const socket = connect({ port: s.port, host: "127.0.0.1", allowHalfOpen: true });
+    let got = "";
+    let told = false;
+    socket.on("error", () => {});
+    socket.on("data", (chunk) => (got += chunk.toString()));
+    socket.on("end", () => (told = true));
+    socket.write("GET /v1/meta HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n");
+    const whole = () => {
+      const at = got.indexOf("\r\n\r\n");
+      const length = Number(/\r\ncontent-length: (\d+)/i.exec(got)?.[1] ?? NaN);
+      return at >= 0 && Buffer.byteLength(got) - at - 4 === length;
+    };
+    for (let waited = 0; !whole() && waited < 10_000; waited += 10) await sleep(10);
+    expect(got).toMatch(/^HTTP\/1\.1 200 /);
+    expect(whole()).toBe(true);
+    const answered = got.length;
+    return { socket, told: () => told, after: () => got.slice(answered) };
+  };
+
+  // What a caller sees of `end()`: the end of what the server sends, with its own side still open. One that
+  // sends a request at that moment (the proxy, on a connection it took for free) must not have it carried out
+  // with no way left to tell it so.
+  it("a request sent on a connection after it was told that it ends is not taken: nothing is saved, and the process does not wait for it", async () => {
+    const s = await start();
+    const kept = await keptConnection(s);
+    const signalled = Date.now();
+    s.server.kill("SIGTERM");
+    for (let waited = 0; !kept.told() && waited < 10_000; waited += 10) await sleep(10);
+    expect(kept.told()).toBe(true);
+    const body = JSON.stringify({ kind: "text", text: "sent after the end" });
+    kept.socket.write(
+      `POST /v1/items HTTP/1.1\r\nhost: 127.0.0.1\r\nauthorization: ${s.auth.authorization}\r\ncontent-type: application/json\r\n` +
+        `idempotency-key: after-the-end\r\ncontent-length: ${Buffer.byteLength(body)}\r\n\r\n${body}`,
+    );
+    const exit = await s.exited;
+    kept.socket.destroy();
+
+    expect(kept.after()).toBe("");
+    expect(s.items()).toBe(0);
+    expect(s.out()).not.toContain("still being answered");
+    expect(s.out()).not.toContain("still open");
+    expect(exit).toMatchObject({ status: 0, signal: null });
+    expect(exit.at - signalled).toBeLessThan(WELL_BEFORE_THE_CUT);
+  });
+
+  // 7.5 s, and not a shorter time: Node closes a connection that is kept alive 6 s after its last response (5 s,
+  // and a second on top), without a word. One that was told it ends is no longer Node's to close.
+  it("a caller that does not close its side of a connection that was told it ends is waited for until STOP_REQUESTS_MS, and a line says so", async () => {
+    const s = await start({ STOP_REQUESTS_MS: "7500" });
+    const kept = await keptConnection(s);
+    const signalled = Date.now();
+    s.server.kill("SIGTERM");
+    const exit = await s.exited;
+    kept.socket.destroy();
+
+    expect(kept.told()).toBe(true);
+    expect(s.out()).toContain("1 connection(s) still open after 7500 ms with no request being answered on them: they are closed");
+    expect(s.out()).not.toContain("still being answered");
+    expect(exit).toMatchObject({ status: 0, signal: null });
+    expect(exit.at - signalled).toBeGreaterThanOrEqual(7400);
+  });
+
+  // Nobody is using a connection only when no request is arriving on it either. Node's own check knew that from
+  // its parser; the stop's account knows it from the bytes that have come in on the connection.
+  it("a request whose head was still arriving when the signal came is answered, told `Connection: close`, and the process exits right after it", async () => {
+    const s = await start();
+    const socket = connect(s.port, "127.0.0.1");
+    let got = "";
+    socket.on("data", (chunk) => (got += chunk.toString()));
+    socket.on("error", () => {});
+    const closed = new Promise<void>((done) => socket.on("close", () => done()));
+    const body = JSON.stringify({ kind: "text", text: "its head arrived in two parts" });
+    const request =
+      `POST /v1/items HTTP/1.1\r\nhost: 127.0.0.1\r\nauthorization: ${s.auth.authorization}\r\ncontent-type: application/json\r\n` +
+      `idempotency-key: head-in-two-parts\r\ncontent-length: ${Buffer.byteLength(body)}\r\n\r\n${body}`;
+    socket.write(request.slice(0, 40));
+    await sleep(300);
+    const signalled = Date.now();
+    await stopping(s);
+    await sleep(500);
+    socket.write(request.slice(40));
+    await closed;
+    const exit = await s.exited;
+
+    expect(got).toMatch(/^HTTP\/1\.1 201 /);
+    expect(got.toLowerCase()).toContain("\r\nconnection: close\r\n");
+    expect(exit).toMatchObject({ status: 0, signal: null });
+    expect(exit.at - signalled).toBeLessThan(WELL_BEFORE_THE_CUT);
+    expect(s.out()).not.toContain("still being answered");
+    expect(s.out()).not.toContain("still open");
+    expect(s.items()).toBe(1);
+  });
+
+  // A refusal is finished before the body it refuses has arrived. What comes in after it is still that request:
+  // once it is all here, nobody is using the connection, and the stop does not take the rest of the body for a
+  // request that is arriving. (Taken for one, the connection is open until the cut, 4 s here, sooner than Node
+  // closes a connection that is kept alive; and the cut says so.)
+  it("a request that was refused before all of it had arrived leaves a connection nobody is using, once the rest is in", async () => {
+    const s = await start({ STOP_REQUESTS_MS: "4000" });
+    const socket = connect(s.port, "127.0.0.1");
+    let got = "";
+    socket.on("data", (chunk) => (got += chunk.toString()));
+    socket.on("error", () => {});
+    const closed = new Promise<void>((done) => socket.on("close", () => done()));
+    const body = JSON.stringify({ kind: "text", text: "refused".padEnd(300, ".") });
+    socket.write(
+      `POST /v1/items HTTP/1.1\r\nhost: 127.0.0.1\r\nauthorization: Bearer not-a-credential\r\ncontent-type: application/json\r\n` +
+        `idempotency-key: refused-early\r\ncontent-length: ${Buffer.byteLength(body)}\r\n\r\n${body.slice(0, 100)}`,
+    );
+    for (let waited = 0; !got.includes("\r\n\r\n") && waited < 10_000; waited += 10) await sleep(10);
+    expect(got).toMatch(/^HTTP\/1\.1 401 /);
+    expect(got.toLowerCase()).not.toContain("\r\nconnection: close");
+    socket.write(body.slice(100));
+    await sleep(200);
+
+    const signalled = Date.now();
+    s.server.kill("SIGTERM");
+    await closed;
+    const exit = await s.exited;
+    expect(s.out()).not.toContain("still being answered");
+    expect(s.out()).not.toContain("still open");
+    expect(exit).toMatchObject({ status: 0, signal: null });
+    expect(exit.at - signalled).toBeLessThan(WELL_BEFORE_THE_CUT);
+  });
+});
+
+// What the stop takes from Node without Node's documentation saying it. A Node that does it differently fails here,
+// by name, and not only in the cases above.
+describe("what the stop takes from Node (core#159)", () => {
+  it("`close()` of an HTTP server closes its idle connections by calling the server's own `closeIdleConnections`, and in no other way", async () => {
+    const server = createServer((_request, response) => response.end("ok"));
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    const socket = connect((server.address() as AddressInfo).port, "127.0.0.1");
+    let closed = false;
+    socket.on("error", () => {});
+    socket.on("close", () => (closed = true));
+    try {
+      const count = () => new Promise<number>((done) => server.getConnections((_error, n) => done(n)));
+      for (let waited = 0; (await count()) < 1 && waited < 10_000; waited += 10) await sleep(10);
+      expect(await count()).toBe(1);
+      let calls = 0;
+      server.closeIdleConnections = () => void calls++;
+      server.close();
+      await sleep(300);
+      // The method put in its place was called, once, and the connection nobody is using is still open.
+      expect({ calls, closed }).toEqual({ calls: 1, closed: false });
+    } finally {
+      socket.destroy();
+      server.closeAllConnections();
+    }
+  });
+
+  it("after a response that says `Connection: close` Node closes the connection by calling the socket's own `destroySoon`, once, and in no other way", async () => {
+    let calls = 0;
+    let serverSide: Socket | undefined;
+    const server = createServer((_request, response) => {
+      response.setHeader("Connection", "close");
+      response.end("ok");
+    });
+    server.on("connection", (socket: Socket) => {
+      serverSide = socket;
+      // As much as what the stop puts in the method's place: the server's side is closed, the connection is not.
+      socket.destroySoon = () => {
+        calls++;
+        socket.end();
+      };
+    });
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    // A caller that does not close its side when the server closes the other.
+    const socket = connect({ port: (server.address() as AddressInfo).port, host: "127.0.0.1", allowHalfOpen: true });
+    let got = "";
+    let told = false;
+    let closed = false;
+    socket.on("error", () => {});
+    socket.on("data", (chunk) => (got += chunk.toString()));
+    socket.on("end", () => (told = true));
+    socket.on("close", () => (closed = true));
+    try {
+      socket.write("GET / HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n");
+      for (let waited = 0; !told && waited < 10_000; waited += 10) await sleep(10);
+      await sleep(300);
+      expect(got).toMatch(/^HTTP\/1\.1 200 /);
+      expect(got.toLowerCase()).toContain("\r\nconnection: close\r\n");
+      expect(got.endsWith("\r\n\r\nok")).toBe(true);
+      // The method put in its place was called, once; the caller has the response and its end; and the connection
+      // is still open on the server's side.
+      expect({ calls, told, closed, destroyed: serverSide?.destroyed }).toEqual({ calls: 1, told: true, closed: false, destroyed: false });
+      // It is gone when its caller closes the other side.
+      socket.end();
+      for (let waited = 0; !serverSide?.destroyed && waited < 10_000; waited += 10) await sleep(10);
+      expect({ calls, destroyed: serverSide?.destroyed }).toEqual({ calls: 1, destroyed: true });
+    } finally {
+      socket.destroy();
+      server.closeAllConnections();
+      server.close();
+    }
   });
 });
 
@@ -316,6 +787,7 @@ describe("a link that was just saved, on the server itself (core#141)", () => {
     expect(exit).toMatchObject({ status: 0, signal: null });
     expect(exit.at - signalled).toBeLessThan(WELL_BEFORE_THE_CUT);
     expect(s.out()).not.toContain("still being answered");
+    expect(s.out()).not.toContain("still open");
     expect(s.out()).not.toContain("background work failed");
     // Left as it was saved, for the minute job of the next process.
     expect(row()).toEqual({ fetch_state: "pending", fetch_attempts: 0 });
@@ -347,6 +819,7 @@ describe("a link that was just saved, on the server itself (core#141)", () => {
     expect(exit).toMatchObject({ status: 0, signal: null });
     expect(exit.at - sent).toBeLessThan(WELL_BEFORE_THE_CUT);
     expect(s.out()).not.toContain("still being answered");
+    expect(s.out()).not.toContain("still open");
     expect(s.out()).not.toContain("background work failed");
     expect(row()).toEqual({ fetch_state: "pending", fetch_attempts: 0 });
   }, 30_000);
