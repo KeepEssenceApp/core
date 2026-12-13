@@ -17,8 +17,9 @@ const json = { "content-type": "application/json" };
 // stop that waited for that is past this number (also in the last of the four, which counts from 500 ms after the
 // signal). It does not measure how fast a stop is: one that takes seconds on a slow disk (core#152: 5906 ms on a CI
 // machine) is still a stop that did not wait. What says that no request was cut off is the line the cut prints,
-// which each of the four looks for. The two cases of a held link use the same number against the hold, which is
-// 10 s by default as well (SAVE_HOLD_SECONDS): a hold that is sat out prints no line, so there the number is all.
+// which each of the four looks for. The two cases of a held link use the same number against the hold, which they
+// set themselves (SAVE_HOLD_SECONDS = 15, whatever the default is): a hold that is sat out prints no line, so there
+// the number is all, and a process that sat the hold out exits 15 s after the save, 7 s past this number.
 const WELL_BEFORE_THE_CUT = 8000;
 
 let dist: string;
@@ -225,7 +226,9 @@ describe("a link that was just saved, on the server itself (core#141)", () => {
   };
 
   it("SIGTERM within the hold: the process does not sit the hold out, exits with status 0, and the page was not asked for", async () => {
-    const s = await start(); // the hold is the default: 10 s
+    // The hold is this case's own, 15 s: sat out, the exit is 15 s after the save, far past the limit below. (The
+    // time limit of the case is 30 s for that: a hold that is sat out fails at the `expect`, not as a timeout.)
+    const s = await start({ SAVE_HOLD_SECONDS: "15" });
     await saveLink(s);
     const signalled = Date.now();
     s.server.kill("SIGTERM");
@@ -236,11 +239,12 @@ describe("a link that was just saved, on the server itself (core#141)", () => {
     expect(s.out()).not.toContain("background work failed");
     // Left as it was saved, for the minute job of the next process.
     expect(row()).toEqual({ fetch_state: "pending", fetch_attempts: 0 });
-  });
+  }, 30_000);
 
   it("a link whose save was still arriving when the signal came is saved, and its hold is not sat out either", async () => {
     // The wait of this save begins after the stop did: nobody is left to end it, so it has to end as it begins.
-    const s = await start(); // the hold is the default: 10 s
+    // The hold is this case's own, 15 s, and the time limit of the case 30 s, as in the case above.
+    const s = await start({ SAVE_HOLD_SECONDS: "15" });
     const socket = connect(s.port, "127.0.0.1");
     let got = "";
     socket.on("data", (chunk) => (got += chunk.toString()));
@@ -265,7 +269,7 @@ describe("a link that was just saved, on the server itself (core#141)", () => {
     expect(s.out()).not.toContain("still being answered");
     expect(s.out()).not.toContain("background work failed");
     expect(row()).toEqual({ fetch_state: "pending", fetch_attempts: 0 });
-  });
+  }, 30_000);
 
   it("left alone, its page is asked for once the hold is over and not before", async () => {
     const s = await start({ SAVE_HOLD_SECONDS: "1" });
