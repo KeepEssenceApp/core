@@ -168,6 +168,16 @@ describe("core#142: an answer with `related` (a post that is only a title and to
     pages.set(POST_URL, POST_ANSWER);
     const id = await save(env, ann, POST_URL);
     await runMinute(env);
+    // The notification about it, put together from the events the core kept for this account, while there is one to
+    // send: once the item's detail is read (further down) the item counts as seen and there is no notification at
+    // all, and a sentence about what one carries would be about nothing. It is the heading line and the post's own
+    // title, and nothing else.
+    const [user] = await db(env, "SELECT * FROM users WHERE id = ?", ann.userId);
+    const [batch] = await db(env, "SELECT events FROM notify_batches WHERE user_id = ?", ann.userId);
+    expect(JSON.parse(batch.events)).toEqual([{ item_id: id, step: "analysis" }]);
+    const note = await composeNotification(env, user, JSON.parse(batch.events));
+    expect(note).toEqual({ title: "解读好了", body: POST_ANSWER.data.title, count: 1, item_id: id, kind: "analysis" });
+    for (const word of ["example-repo", "github.com", "自动查找", "auto_lookup", SAID, ENTRY.reason.slice(0, 12), ENTRY.summary.slice(0, 12)]) expect(JSON.stringify(note), word).not.toContain(word);
     for (const path of ["/v1/items?state=today", "/v1/items?state=pinned", "/v1/items/search?q=example-repo", `/v1/items/search?q=${encodeURIComponent("排版工具")}`]) {
       const r = await call(env, "GET", path, { token: ann.token });
       expect(r.status, path).toBe(200);
@@ -187,9 +197,6 @@ describe("core#142: an answer with `related` (a post that is only a title and to
     expect(JSON.stringify(digestCall.request)).not.toContain("example-repo");
     expect(JSON.stringify(digestCall.request)).not.toContain("自动查找");
     expect((await call(env, "GET", "/v1/digests/latest", { token: ann.token })).text).not.toContain("example-repo");
-    const [user] = await db(env, "SELECT * FROM users WHERE id = ?", ann.userId);
-    const note = await composeNotification(env, user, [{ item_id: id, step: "analysis" }]);
-    expect(note?.body ?? "").not.toContain("example-repo");
   });
 
   it("an assistant of the user's own is given the block for an analysis, with what it is and how a point begins; not for sorting, not for a conversation", async () => {
