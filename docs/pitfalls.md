@@ -223,7 +223,9 @@
 
 **`getContext` 的返回值里加可选字段，不能用展开。** 写成 `...(lookup ? { auto_lookup: lookup } : {})`，TypeScript 就不再把两处 `return` 的对象字面量并成一个类型，`ctx.item.body` 这样的地方十几处一起报错。写成 `auto_lookup: lookup ?? undefined`，转成 JSON 时这个字段不出现。
 
-验证载体：自动测试（`test/auto-lookup-142.test.ts`，`test-node/migrate.test.ts` 的 0108 一条）。夹具 `test/auto-lookup-fixture.ts` 是读取服务自己的代码（它的 main `d871dd4`）在它自己的夹具上跑出来的回答，没有向任何地方发请求。真实的读取服务、真实的模型、线上都没验：模型会不会照规矩写 `from_lookup`，要等开关打开后线上实测。
+**夹具不放真帖子：结构照真的，值编。** 这个仓库是公开的。补全是按文案去查的，所以一条帖子的文案拿到视频号里一查就是原帖和作者，也就看得出谁存过什么；互动数、查到的项目名一样能对上号。只把作者名换成占位名不够。常量名和注释里也不写是谁、哪天存的。读取服务去哪几家查没有公开写过，`searched` 里那一家用占位名。
+
+验证载体：自动测试（`test/auto-lookup-142.test.ts`，`test-node/migrate.test.ts` 的 0108 一条）。夹具 `test/auto-lookup-fixture.ts` 是一条只有标题和话题的视频号帖子的回答：结构照读取服务的回答（字段、顺序、它自己写的那几句话），值全是编的（文案、作者、时间、互动数、帖子地址、查到的项目和它的数字、`searched` 里的名字），没有向任何地方发请求。真实的读取服务、真实的模型、线上都没验：模型会不会照规矩写 `from_lookup`，要等开关打开后线上实测。
 
 ## Workers 运行时
 

@@ -2,8 +2,9 @@
 // apart, kept apart, handed to the analysis as a block of its own and given to a client as a field of its own.
 // It is never the item's text and never makes an item count as read.
 //
-// The reader service is a stand-in. Its answer for the post of the ticket is the one in auto-lookup-fixture.ts
-// (made by the service's own code over its own fixtures); every other answer, address and text here is made up.
+// The reader service is a stand-in. Its answer for a Channels post that is only a title and topics is the one in
+// auto-lookup-fixture.ts (the service's shape, every value made up); every other answer, address and text here is
+// made up as well.
 import { describe, expect, it } from "vitest";
 import { advance, DAY, HOUR } from "../src/clock";
 import { cleanArchive, expireItems, runMinute } from "../src/cron";
@@ -11,17 +12,17 @@ import type { Env } from "../src/env";
 import { fetchContent, longEnough, usable } from "../src/services/fetchers";
 import { isLookupPoint, LOOKUP_MAX_ITEMS, LOOKUP_SAID_CHARS, LOOKUP_URL_MAX_IN_POINT, lookupColumn, lookupForAnalysis, lookupNames, lookupPoints, lookupView, mentions, parseLookup, storedLookup } from "../src/services/lookup";
 import { composeNotification } from "../src/services/notify";
-import { CHENEY_ANSWER, CHENEY_ANSWER_OFF, CHENEY_URL } from "./auto-lookup-fixture";
+import { POST_ANSWER, POST_ANSWER_OFF, POST_URL } from "./auto-lookup-fixture";
 import { ADMIN, builtinModel, call, connectAssistant, db, idem, LLM, makeEnv, signIn, signInMine, tool, type Outbound, type Session } from "./helpers";
 
 const RUNNER = "https://runner.example.net";
-const REPO = "https://github.com/volcengine/OpenViking";
-const ENTRY = CHENEY_ANSWER.related.items[0];
+const REPO = "https://github.com/example-org/example-repo";
+const ENTRY = POST_ANSWER.related.items[0];
 const PREFIX_ZH = "自动查找（不是视频内容）：";
 const PREFIX_EN = "Found automatically (not from the video): ";
 /** What the stand-in for the model says of the item itself, and of the entry. */
-const OWN = { summary: "一条视频号帖子，说一个记忆系统不到一年拿到四万多星，没有写项目名称。", key_fact: "视频号帖子，作者示例作者", points: ["帖子只有标题和话题，没有写项目名称，视频没有读到。"], verdict: "good_to_know" };
-const SAID = "这条帖子讲的可能是一个给智能体用的开源上下文数据库，把记忆、知识和技能放在一处。";
+const OWN = { summary: "一条视频号帖子，说一个开源排版工具半年涨到两万多星，没有写项目名称。", key_fact: "视频号帖子，作者示例作者", points: ["帖子只有标题和话题，没有写项目名称，视频没有读到。"], verdict: "good_to_know" };
+const SAID = "这条帖子讲的可能是一个开源的排版工具，把纯文字排成可以直接印的版面。";
 
 type Answer = (input: any, n: number) => unknown;
 
@@ -61,18 +62,18 @@ const sameBut = (row: any) => {
   return rest;
 };
 const related = (items: unknown[], more: Record<string, unknown> = {}) => ({ state: "found", note: "n", items, searched: [], cached: false, ...more });
-const answerWith = (rel: unknown, content: string = CHENEY_ANSWER.data.content) => ({ ...CHENEY_ANSWER_OFF, data: { ...CHENEY_ANSWER.data, content }, ...(rel === undefined ? {} : { related: rel }) });
+const answerWith = (rel: unknown, content: string = POST_ANSWER.data.content) => ({ ...POST_ANSWER_OFF, data: { ...POST_ANSWER.data, content }, ...(rel === undefined ? {} : { related: rel }) });
 
 describe("core#142: with the lookup off, an item is what it was", () => {
   it("the service's answer without `related`: nothing is kept, nothing is named in the item, and the analysis is asked for in the words it was", async () => {
     const { env, pages, modelCalls, ann } = await world();
-    pages.set(CHENEY_URL, CHENEY_ANSWER_OFF);
-    const id = await save(env, ann, CHENEY_URL);
+    pages.set(POST_URL, POST_ANSWER_OFF);
+    const id = await save(env, ann, POST_URL);
     await runMinute(env);
     const row = await rowOf(env, id);
-    expect(row).toMatchObject({ fetch_state: "done", content_unavailable: 0, video_state: "unavailable", body: CHENEY_ANSWER.data.content, title: CHENEY_ANSWER.data.title, auto_lookup: null });
+    expect(row).toMatchObject({ fetch_state: "done", content_unavailable: 0, video_state: "unavailable", body: POST_ANSWER.data.content, title: POST_ANSWER.data.title, auto_lookup: null });
     const view = await detail(env, ann, id);
-    expect(view).toMatchObject({ stage: "analysed", body: CHENEY_ANSWER.data.content });
+    expect(view).toMatchObject({ stage: "analysed", body: POST_ANSWER.data.content });
     expect(view).not.toHaveProperty("auto_lookup");
     const asked = analysisCalls(modelCalls);
     expect(asked).toHaveLength(1);
@@ -87,9 +88,9 @@ describe("core#142: with the lookup off, an item is what it was", () => {
   it("the same post with and without `related`: the row differs in the one column, the item in the one field, the request in the one block", async () => {
     const { env, pages, modelCalls, ann } = await world();
     const bob = await signInMine(env, "bob@example.com", "zh");
-    const [off, on] = [`${CHENEY_URL}-off`, `${CHENEY_URL}-on`];
-    pages.set(off, CHENEY_ANSWER_OFF);
-    pages.set(on, CHENEY_ANSWER);
+    const [off, on] = [`${POST_URL}-off`, `${POST_URL}-on`];
+    pages.set(off, POST_ANSWER_OFF);
+    pages.set(on, POST_ANSWER);
     const without = await save(env, ann, off);
     const withIt = await save(env, bob, on);
     // Two accounts: the built-in assistants take them in turn, so both are done after the second minute at the latest.
@@ -117,39 +118,39 @@ describe("core#142: with the lookup off, an item is what it was", () => {
   });
 });
 
-describe("core#142: an answer with `related` (the post of the ticket)", () => {
+describe("core#142: an answer with `related` (a post that is only a title and topics)", () => {
   it("the body is the service's text and nothing of the lookup; the lookup is in its own column and its own field", async () => {
     const { env, pages, ann } = await world();
-    pages.set(CHENEY_URL, CHENEY_ANSWER);
-    const id = await save(env, ann, CHENEY_URL);
+    pages.set(POST_URL, POST_ANSWER);
+    const id = await save(env, ann, POST_URL);
     await runMinute(env);
     const row = await rowOf(env, id);
-    expect(row.body).toBe(CHENEY_ANSWER.data.content);
-    expect(row.opening).toBe(CHENEY_ANSWER.data.content);
+    expect(row.body).toBe(POST_ANSWER.data.content);
+    expect(row.opening).toBe(POST_ANSWER.data.content);
     for (const text of [row.body, row.opening, row.title, row.recognized_text ?? ""]) {
-      expect(text).not.toContain("OpenViking");
+      expect(text).not.toContain("example-repo");
       expect(text).not.toContain("github.com");
       expect(text).not.toContain("自动查找");
     }
-    expect(row).toMatchObject({ fetch_state: "done", content_unavailable: 0, video_state: "unavailable", title: CHENEY_ANSWER.data.title });
+    expect(row).toMatchObject({ fetch_state: "done", content_unavailable: 0, video_state: "unavailable", title: POST_ANSWER.data.title });
     // The column: the one entry the service marked as shown, with the fields the core reads. Not the service's note, state or the ways it looked.
     expect(JSON.parse(row.auto_lookup)).toEqual({ items: [{ kind: "repository", title: ENTRY.title, url: REPO, source: "github", reason: ENTRY.reason, confidence: 0.95, summary: ENTRY.summary }] });
     const view = await detail(env, ann, id);
-    expect(view.body).toBe(CHENEY_ANSWER.data.content);
+    expect(view.body).toBe(POST_ANSWER.data.content);
     expect(view.auto_lookup).toEqual(JSON.parse(row.auto_lookup));
   });
 
   it("the analysis is given the lookup as a block of its own, and what it takes from it is a point with the mark and the link", async () => {
     const { env, pages, modelCalls, ann } = await world((input) => (input.auto_lookup ? { ...OWN, from_lookup: [{ url: REPO, text: SAID }] } : OWN));
-    pages.set(CHENEY_URL, CHENEY_ANSWER);
-    const id = await save(env, ann, CHENEY_URL);
+    pages.set(POST_URL, POST_ANSWER);
+    const id = await save(env, ann, POST_URL);
     await runMinute(env);
     const asked = analysisCalls(modelCalls);
     expect(asked).toHaveLength(1);
     const input = inputOf(asked[0]);
     // The author's text is `content`, as for any item; the lookup is beside it, never in it.
-    expect(input.content).toBe(CHENEY_ANSWER.data.content);
-    expect(input.content).not.toContain("OpenViking");
+    expect(input.content).toBe(POST_ANSWER.data.content);
+    expect(input.content).not.toContain("example-repo");
     expect(input.auto_lookup).toEqual([{ kind: "repository", title: ENTRY.title, url: REPO, source: "github", reason: ENTRY.reason, confidence: 0.95, summary: ENTRY.summary }]);
     const system: string = asked[0].request.system;
     expect(system).toContain(`"auto_lookup" is not the item`);
@@ -159,23 +160,23 @@ describe("core#142: an answer with `related` (the post of the ticket)", () => {
     expect(view.analysis).toMatchObject({ unavailable: false, summary: OWN.summary, key_fact: OWN.key_fact, verdict: "good_to_know" });
     expect(view.analysis.points).toEqual([OWN.points[0], `${PREFIX_ZH}${SAID} ${REPO}`]);
     // Nothing the lookup gave is in the fields about the item.
-    for (const text of [view.analysis.summary, view.analysis.key_fact, view.analysis.points[0]]) expect(text).not.toContain("OpenViking");
+    for (const text of [view.analysis.summary, view.analysis.key_fact, view.analysis.points[0]]) expect(text).not.toContain("example-repo");
   });
 
   it("lists, the lookup by keyword, the daily digest and the notification do not carry it", async () => {
     const { env, pages, modelCalls, ann } = await world((input) => (input.auto_lookup ? { ...OWN, from_lookup: [{ url: REPO, text: SAID }] } : OWN));
-    pages.set(CHENEY_URL, CHENEY_ANSWER);
-    const id = await save(env, ann, CHENEY_URL);
+    pages.set(POST_URL, POST_ANSWER);
+    const id = await save(env, ann, POST_URL);
     await runMinute(env);
-    for (const path of ["/v1/items?state=today", "/v1/items?state=pinned", "/v1/items/search?q=OpenViking", `/v1/items/search?q=${encodeURIComponent("记忆系统")}`]) {
+    for (const path of ["/v1/items?state=today", "/v1/items?state=pinned", "/v1/items/search?q=example-repo", `/v1/items/search?q=${encodeURIComponent("排版工具")}`]) {
       const r = await call(env, "GET", path, { token: ann.token });
       expect(r.status, path).toBe(200);
       expect(r.text, path).not.toContain("auto_lookup");
       expect(r.text, path).not.toContain(ENTRY.reason.slice(0, 12));
     }
     // What the lookup found is not what the item says: a word only the lookup has finds nothing.
-    expect((await call(env, "GET", "/v1/items/search?q=OpenViking", { token: ann.token })).json.items).toEqual([]);
-    expect((await call(env, "GET", `/v1/items/search?q=${encodeURIComponent("记忆系统")}`, { token: ann.token })).json.items.map((i: any) => i.id)).toEqual([id]);
+    expect((await call(env, "GET", "/v1/items/search?q=example-repo", { token: ann.token })).json.items).toEqual([]);
+    expect((await call(env, "GET", `/v1/items/search?q=${encodeURIComponent("排版工具")}`, { token: ann.token })).json.items.map((i: any) => i.id)).toEqual([id]);
     advance(9 * HOUR);
     await runMinute(env);
     // The analysis has the point from the lookup; the daily digest is written from what the item says, without it.
@@ -183,24 +184,24 @@ describe("core#142: an answer with `related` (the post of the ticket)", () => {
     const digestCall = modelCalls.find((c) => !c.request.system.startsWith("You analyse") && !c.request.system.startsWith("You sort"));
     expect(digestCall).toBeDefined();
     expect(inputOf(digestCall).analyses).toMatchObject([{ item_id: id, summary: OWN.summary, points: OWN.points }]);
-    expect(JSON.stringify(digestCall.request)).not.toContain("OpenViking");
+    expect(JSON.stringify(digestCall.request)).not.toContain("example-repo");
     expect(JSON.stringify(digestCall.request)).not.toContain("自动查找");
-    expect((await call(env, "GET", "/v1/digests/latest", { token: ann.token })).text).not.toContain("OpenViking");
+    expect((await call(env, "GET", "/v1/digests/latest", { token: ann.token })).text).not.toContain("example-repo");
     const [user] = await db(env, "SELECT * FROM users WHERE id = ?", ann.userId);
     const note = await composeNotification(env, user, [{ item_id: id, step: "analysis" }]);
-    expect(note?.body ?? "").not.toContain("OpenViking");
+    expect(note?.body ?? "").not.toContain("example-repo");
   });
 
   it("an assistant of the user's own is given the block for an analysis, with what it is and how a point begins; not for sorting, not for a conversation", async () => {
     const { env, pages, ann } = await world();
     const helper = await connectAssistant(env, ann, { name: "Helper", steps: ["analysis"] });
     const chat = await connectAssistant(env, ann, { name: "Talker", kind: "chat", scope: "deep_dive" });
-    pages.set(CHENEY_URL, CHENEY_ANSWER);
-    const id = await save(env, ann, CHENEY_URL);
+    pages.set(POST_URL, POST_ANSWER);
+    const id = await save(env, ann, POST_URL);
     expect((await call(env, "PATCH", `/v1/items/${id}`, { token: ann.token, body: { dispatch_to: helper.assistantId } })).status).toBe(200);
     const ctx = await tool(env, helper.access, "get_context", { id, for: "analysis" });
     expect(ctx.isError).toBe(false);
-    expect(ctx.data.item.body).toBe(CHENEY_ANSWER.data.content);
+    expect(ctx.data.item.body).toBe(POST_ANSWER.data.content);
     expect(ctx.data.item.auto_lookup.items).toEqual([{ kind: "repository", title: ENTRY.title, url: REPO, source: "github", reason: ENTRY.reason, confidence: 0.95, summary: ENTRY.summary }]);
     expect(ctx.data.item.auto_lookup.point_prefix).toBe(PREFIX_ZH);
     expect(ctx.data.item.auto_lookup.note).toContain("自动查找，不是视频内容，也不是帖子正文：根据这条帖子上的文字、作者和话题在公开网页上自动找到的，可能找错。");
@@ -212,11 +213,11 @@ describe("core#142: an answer with `related` (the post of the ticket)", () => {
   it("the service's present way of answering with the section also at the end of `data.content` is not the one this is for: the text is kept as it came, never cut", async () => {
     const { env, pages, ann } = await world();
     const section = `\n——\n【可能相关的原文（自动查找，不是视频内容）】\n1. GitHub 项目：${ENTRY.title}\n   ${REPO}`;
-    pages.set(CHENEY_URL, answerWith(CHENEY_ANSWER.related, CHENEY_ANSWER.data.content + section));
-    const id = await save(env, ann, CHENEY_URL);
+    pages.set(POST_URL, answerWith(POST_ANSWER.related, POST_ANSWER.data.content + section));
+    const id = await save(env, ann, POST_URL);
     await runMinute(env);
     // The core does not look for the section in the text. Until the service answers the field alone, its switch stays off.
-    expect((await rowOf(env, id)).body).toBe(CHENEY_ANSWER.data.content + section);
+    expect((await rowOf(env, id)).body).toBe(POST_ANSWER.data.content + section);
   });
 });
 
@@ -267,30 +268,30 @@ describe("core#142: `related` absent, empty, or not understood: the item and its
     ["null", null],
     ["an empty object", {}],
     ["a list", [{ kind: "repository", title: "a/b", url: "https://github.com/a/b", shown: true }]],
-    ["a text", "volcengine/OpenViking"],
+    ["a text", "example-org/example-repo"],
     ["a number", 42],
     ["state none", { state: "none", note: "按文案、作者和话题自动查找，没有找到可能相关的原文。", items: [], searched: [{ route: "github", result: "ok (0)" }], cached: false }],
     ["state failed", { state: "failed", note: "自动查找没查成", items: [], searched: [], cached: false }],
-    ["items that is not a list", related("volcengine/OpenViking" as never)],
+    ["items that is not a list", related("example-org/example-repo" as never)],
     ["entries that are not objects", related([null, 1, "a", [], true])],
     ["an entry nobody marked as shown", related([{ ...ENTRY, shown: false }])],
     ["shown as a word, not as true", related([{ ...ENTRY, shown: "true" }, { ...ENTRY, shown: 1 }])],
     ["no mark at all, however sure", related([{ kind: "repository", title: "a/b", url: "https://github.com/a/b", confidence: 0.99 }])],
     ["an address that is no public page", related([{ ...ENTRY, url: "javascript:alert(1)" }, { ...ENTRY, url: "http://127.0.0.1/x" }, { ...ENTRY, url: "https://user:pw@github.com/a/b" }, { ...ENTRY, url: "github.com/a/b" }, { ...ENTRY, url: 7 }, { ...ENTRY, url: "" }])],
     ["an address and nothing said about it", related([{ url: "https://github.com/a/b", shown: true }, { url: "https://github.com/a/c", title: 5, summary: null, shown: true }])],
-    ["a structure of another kind altogether", { version: 2, checks: [{ claim: "43.3K Star", verdict: "true", sources: ["https://github.com/a/b"] }] }],
+    ["a structure of another kind altogether", { version: 2, checks: [{ claim: "2.1 万 Star", verdict: "true", sources: ["https://github.com/a/b"] }] }],
   ];
 
   it("each of them: no column, no field, the request without the block, and the same row as the answer without `related`", async () => {
     const { env, pages, modelCalls, ann } = await world();
-    pages.set(`${CHENEY_URL}-base`, CHENEY_ANSWER_OFF);
-    const base = await save(env, ann, `${CHENEY_URL}-base`);
+    pages.set(`${POST_URL}-base`, POST_ANSWER_OFF);
+    const base = await save(env, ann, `${POST_URL}-base`);
     await runMinute(env);
     const want = sameBut(await rowOf(env, base));
     for (const [n, [name, rel]] of CASES.entries()) {
       // One account each: an item of the same site saved before is "related" to the next, which is not what is compared here.
       const who = await signInMine(env, `user${n}@example.com`, "zh");
-      const addr = `${CHENEY_URL}-${n}`;
+      const addr = `${POST_URL}-${n}`;
       pages.set(addr, answerWith(rel));
       const id = await save(env, who, addr);
       await runMinute(env);
@@ -299,7 +300,7 @@ describe("core#142: `related` absent, empty, or not understood: the item and its
       expect(sameBut(row), name).toEqual(want);
       const view = await detail(env, who, id);
       expect(view, name).not.toHaveProperty("auto_lookup");
-      expect(view, name).toMatchObject({ stage: "analysed", content_unavailable: false, body: CHENEY_ANSWER.data.content });
+      expect(view, name).toMatchObject({ stage: "analysed", content_unavailable: false, body: POST_ANSWER.data.content });
       expect(view.analysis.points, name).toEqual(OWN.points);
     }
     const asked = analysisCalls(modelCalls);
@@ -313,8 +314,8 @@ describe("core#142: `related` absent, empty, or not understood: the item and its
 
   it("one entry that can be read among others that cannot is kept, alone", async () => {
     const { env, pages, ann } = await world();
-    pages.set(CHENEY_URL, answerWith(related([null, { ...ENTRY, url: "javascript:alert(1)" }, { ...ENTRY, shown: false, url: "https://github.com/a/low" }, ENTRY, "x"])));
-    const id = await save(env, ann, CHENEY_URL);
+    pages.set(POST_URL, answerWith(related([null, { ...ENTRY, url: "javascript:alert(1)" }, { ...ENTRY, shown: false, url: "https://github.com/a/low" }, ENTRY, "x"])));
+    const id = await save(env, ann, POST_URL);
     await runMinute(env);
     expect((await detail(env, ann, id)).auto_lookup.items.map((i: any) => i.url)).toEqual([REPO]);
   });
@@ -326,7 +327,7 @@ describe("core#142: how `related` is read", () => {
   it("the kind is the service's word, whatever it is, and fields the core does not know are passed over", () => {
     const got = parseLookup({
       state: "found",
-      items: [one({ kind: "claim_check", claim: "43.3K Star", verdict: "true", evidence: [{ url: "https://example.com/e" }] }), one({ url: "https://example.com/n", kind: "something-new_2" })],
+      items: [one({ kind: "claim_check", claim: "2.1 万 Star", verdict: "true", evidence: [{ url: "https://example.com/e" }] }), one({ url: "https://example.com/n", kind: "something-new_2" })],
       checks: [{ claim: "x" }],
       refined: "facts",
     });
@@ -377,11 +378,11 @@ describe("core#142: how `related` is read", () => {
 });
 
 describe("core#142: what the built-in assistant may do with the lookup", () => {
-  const entries = [{ kind: "repository", title: "volcengine/OpenViking", url: REPO, source: "github", reason: "r", confidence: 0.95, summary: "s" }];
+  const entries = [{ kind: "repository", title: "example-org/example-repo", url: REPO, source: "github", reason: "r", confidence: 0.95, summary: "s" }];
 
   it("a point is the mark, what is said, and the link; never longer than a point, and the link is never cut", () => {
     expect(lookupPoints([{ url: REPO, text: SAID }], entries, PREFIX_ZH, 300)).toEqual([`${PREFIX_ZH}${SAID} ${REPO}`]);
-    expect(lookupPoints([{ url: `${REPO}/`, text: "  It is a\ncontext database.  " }], entries, PREFIX_EN, 300)).toEqual([`${PREFIX_EN}It is a context database. ${REPO}`]);
+    expect(lookupPoints([{ url: `${REPO}/`, text: "  It is a\ntypesetting tool.  " }], entries, PREFIX_EN, 300)).toEqual([`${PREFIX_EN}It is a typesetting tool. ${REPO}`]);
     // The mark and the link are the core's to write: an answer that wrote them too does not get them twice.
     expect(lookupPoints([{ url: REPO, text: `${PREFIX_ZH}${SAID} ${REPO}` }], entries, PREFIX_ZH, 300)).toEqual([`${PREFIX_ZH}${SAID} ${REPO}`]);
     const long = `https://example.com/${"a".repeat(LOOKUP_URL_MAX_IN_POINT - 20)}`;
@@ -405,17 +406,17 @@ describe("core#142: what the built-in assistant may do with the lookup", () => {
   });
 
   it("the names only the lookup gave: its address, its title, the name of a repository; not what the item itself says", () => {
-    expect(lookupNames(entries, "神级AI记忆系统，不到一年狂揽43.3K+ Star").sort()).toEqual(["github.com/volcengine/openviking", "openviking", "volcengine/openviking"]);
+    expect(lookupNames(entries, POST_ANSWER.data.title).sort()).toEqual(["example-org/example-repo", "example-repo", "github.com/example-org/example-repo"]);
     // The post names the project itself: the name is the item's, and may be written about it.
-    expect(lookupNames(entries, "OpenViking 上手：三步装好")).toEqual(["github.com/volcengine/openviking", "volcengine/openviking"]);
+    expect(lookupNames(entries, "Example-Repo 上手：三步装好")).toEqual(["github.com/example-org/example-repo", "example-org/example-repo"]);
     expect(lookupNames([{ ...entries[0], title: "a/b", url: "https://x.io/a" }], "")).toEqual(["x.io/a"]);
-    expect(mentions("介绍 OpenViking 的帖子", ["openviking"])).toBe(true);
-    expect(mentions("见 github.com/volcengine/OpenViking", ["github.com/volcengine/openviking"])).toBe(true);
+    expect(mentions("介绍 Example-Repo 的帖子", ["example-repo"])).toBe(true);
+    expect(mentions("见 github.com/example-org/Example-Repo", ["github.com/example-org/example-repo"])).toBe(true);
     // A name in Latin letters counts as a whole word only.
     expect(mentions("a high score", ["core"])).toBe(false);
     expect(mentions("the core of it", ["core"])).toBe(true);
     expect(mentions("讲松木置物架的做法", ["松木置物架"])).toBe(true);
-    expect(mentions(undefined, ["openviking"])).toBe(false);
+    expect(mentions(undefined, ["example-repo"])).toBe(false);
     expect(isLookupPoint(`${PREFIX_ZH}一句话 ${REPO}`, entries, PREFIX_ZH)).toBe(true);
     expect(isLookupPoint(`一句话 ${REPO}`, entries, PREFIX_ZH)).toBe(false);
     expect(isLookupPoint(`${PREFIX_ZH}一句话`, entries, PREFIX_ZH)).toBe(false);
@@ -427,8 +428,8 @@ describe("core#142: what the built-in assistant may do with the lookup", () => {
     expect(lookupView(column)!.items.map((i) => i.url)).toEqual([long, REPO]);
     expect(lookupForAnalysis(column).map((i) => i.url)).toEqual([REPO]);
     const { env, pages, modelCalls, ann } = await world();
-    pages.set(CHENEY_URL, answerWith(related([{ ...ENTRY, url: long }])));
-    const id = await save(env, ann, CHENEY_URL);
+    pages.set(POST_URL, answerWith(related([{ ...ENTRY, url: long }])));
+    const id = await save(env, ann, POST_URL);
     await runMinute(env);
     expect((await detail(env, ann, id)).auto_lookup.items[0].url).toBe(long);
     const [asked] = analysisCalls(modelCalls);
@@ -437,10 +438,10 @@ describe("core#142: what the built-in assistant may do with the lookup", () => {
   });
 
   it("an answer that writes what was found as the item's own is asked for again without the lookup, and that answer is the one kept", async () => {
-    const leaking = { ...OWN, summary: "介绍火山引擎开源的智能体记忆系统 OpenViking，不到一年四万多星。", from_lookup: [{ url: REPO, text: SAID }] };
+    const leaking = { ...OWN, summary: "介绍开源排版工具 example-repo，半年涨到两万多星。", from_lookup: [{ url: REPO, text: SAID }] };
     const { env, pages, modelCalls, ann } = await world((input) => (input.auto_lookup ? leaking : OWN));
-    pages.set(CHENEY_URL, CHENEY_ANSWER);
-    const id = await save(env, ann, CHENEY_URL);
+    pages.set(POST_URL, POST_ANSWER);
+    const id = await save(env, ann, POST_URL);
     await runMinute(env);
     const asked = analysisCalls(modelCalls);
     expect(asked).toHaveLength(2);
@@ -454,7 +455,7 @@ describe("core#142: what the built-in assistant may do with the lookup", () => {
     const view = await detail(env, ann, id);
     expect(view.analysis.summary).toBe(OWN.summary);
     expect(view.analysis.points).toEqual(OWN.points);
-    expect(JSON.stringify(view.analysis)).not.toContain("OpenViking");
+    expect(JSON.stringify(view.analysis)).not.toContain("example-repo");
     // The item still has what was found, for whoever shows it apart.
     expect(view.auto_lookup.items[0].url).toBe(REPO);
   });
@@ -462,14 +463,14 @@ describe("core#142: what the built-in assistant may do with the lookup", () => {
   it("when no second answer comes: a point, a key fact or a hint written that way is left out, and the points from the lookup stay", async () => {
     const leaking = {
       ...OWN,
-      key_fact: "开源项目 OpenViking，四万多星",
-      points: [OWN.points[0], "这个项目是 volcengine/OpenViking，火山引擎开源。", `见 ${REPO}`],
-      related_hint: "和之前存的 OpenViking 文章有关。",
+      key_fact: "开源项目 example-repo，两万多星",
+      points: [OWN.points[0], "这个项目是 example-org/example-repo，半年前开源。", `见 ${REPO}`],
+      related_hint: "和之前存的 example-repo 文章有关。",
       from_lookup: [{ url: REPO, text: SAID }],
     };
     const { env, pages, modelCalls, ann } = await world((input, n) => (n === 1 ? leaking : "sorry, no JSON this time"));
-    pages.set(CHENEY_URL, CHENEY_ANSWER);
-    const id = await save(env, ann, CHENEY_URL);
+    pages.set(POST_URL, POST_ANSWER);
+    const id = await save(env, ann, POST_URL);
     await runMinute(env);
     expect(analysisCalls(modelCalls)).toHaveLength(2);
     const view = await detail(env, ann, id);
@@ -478,10 +479,10 @@ describe("core#142: what the built-in assistant may do with the lookup", () => {
   });
 
   it("when no second answer comes and it is the summary: the attempt fails, and the next one is made as for an item without a lookup", async () => {
-    const leaking = { ...OWN, summary: "介绍火山引擎开源的智能体记忆系统 OpenViking，不到一年四万多星。" };
+    const leaking = { ...OWN, summary: "介绍开源排版工具 example-repo，半年涨到两万多星。" };
     const { env, pages, modelCalls, ann } = await world((input, n) => (n === 1 ? leaking : n === 2 ? "sorry, no JSON this time" : OWN));
-    pages.set(CHENEY_URL, CHENEY_ANSWER);
-    const id = await save(env, ann, CHENEY_URL);
+    pages.set(POST_URL, POST_ANSWER);
+    const id = await save(env, ann, POST_URL);
     await runMinute(env);
     expect(await rowOf(env, id)).toMatchObject({ analysed_at: null, analysis_attempts: 1, analysis_outage_attempts: 0 });
     expect((await detail(env, ann, id)).analysis).toBeNull();
@@ -495,39 +496,73 @@ describe("core#142: what the built-in assistant may do with the lookup", () => {
     expect(view.analysis.points).toEqual(OWN.points);
   });
 
+  it("an answer asked for again for its points or its language, that then writes what was found as the item's own, does not take the place of a first that kept it apart", async () => {
+    // The second answer has neither flaw and can be handed in, so by the two flaws alone it is the better one.
+    const leaking = { ...OWN, summary: "介绍开源排版工具 example-repo，半年涨到两万多星。", from_lookup: [{ url: REPO, text: SAID }] };
+    const english = { summary: "A post about an open-source typesetting tool that reached 21K stars in half a year, with no project named.", key_fact: "Short-video post", points: ["The post is only a title and topics."], verdict: "good_to_know" };
+    const CASES: { name: string; first: Record<string, unknown>; told: string; points: string[] }[] = [
+      { name: "no key point", first: { ...OWN, points: [], from_lookup: [{ url: REPO, text: SAID }] }, told: "had no key point", points: [`${PREFIX_ZH}${SAID} ${REPO}`] },
+      { name: "not in the language the owner reads", first: english, told: "was not in", points: english.points },
+    ];
+    for (const [n, { name, first, told, points }] of CASES.entries()) {
+      // One account and one address each: the two share a database.
+      const { env, pages, modelCalls } = await world((_input, nth) => (nth === 1 ? first : leaking));
+      const who = await signInMine(env, `reader${n}@example.com`, "zh");
+      const addr = `${POST_URL}-${n}`;
+      pages.set(addr, POST_ANSWER);
+      const id = await save(env, who, addr);
+      await runMinute(env);
+      const asked = analysisCalls(modelCalls);
+      expect(asked, name).toHaveLength(2);
+      // The first answer kept the lookup apart, so the second request is the first with the correction: the lookup is still given.
+      const { correction, ...again } = inputOf(asked[1]);
+      expect(correction, name).toContain(told);
+      expect(again, name).toEqual(inputOf(asked[0]));
+      expect(again, name).toHaveProperty("auto_lookup");
+      expect(asked[1].request.system, name).toBe(asked[0].request.system);
+      // The first answer is the one kept, with its flaw: the item is analysed, the attempt did not fail, and no
+      // field about the item holds the name only the lookup gave.
+      expect(await rowOf(env, id), name).toMatchObject({ analysis_attempts: 0 });
+      const view = await detail(env, who, id);
+      expect(view.analysis, name).toMatchObject({ unavailable: false, summary: first.summary, key_fact: first.key_fact });
+      expect(view.analysis.points, name).toEqual(points);
+      expect(view.analysis.summary, name).not.toContain("example-repo");
+    }
+  });
+
   it("a point the answer itself wrote in the core's form is kept as it is, and its entry is not said twice; the points of the item make room", async () => {
-    const own = `${PREFIX_ZH}可能是一个开源的上下文数据库。 ${REPO}`;
+    const own = `${PREFIX_ZH}可能是一个开源的排版工具。 ${REPO}`;
     const { env, pages, ann } = await world(() => ({ ...OWN, points: ["第一点，说帖子本身。", "第二点，也说帖子本身。", own], from_lookup: [{ url: REPO, text: SAID }] }));
-    pages.set(CHENEY_URL, CHENEY_ANSWER);
-    const id = await save(env, ann, CHENEY_URL);
+    pages.set(POST_URL, POST_ANSWER);
+    const id = await save(env, ann, POST_URL);
     await runMinute(env);
     expect((await detail(env, ann, id)).analysis.points).toEqual(["第一点，说帖子本身。", "第二点，也说帖子本身。", own]);
 
     const second = await signInMine(env, "bob@example.com", "zh");
-    pages.set(`${CHENEY_URL}-2`, answerWith(related([ENTRY, { ...ENTRY, url: "https://github.com/a/other", title: "a/other" }])));
+    pages.set(`${POST_URL}-2`, answerWith(related([ENTRY, { ...ENTRY, url: "https://github.com/a/other", title: "a/other" }])));
     const world2 = await world(() => ({ ...OWN, points: ["第一点。", "第二点。", "第三点。"], from_lookup: [{ url: REPO, text: "甲。" }, { url: "https://github.com/a/other", text: "乙。" }] }));
-    world2.pages.set(`${CHENEY_URL}-2`, answerWith(related([ENTRY, { ...ENTRY, url: "https://github.com/a/other", title: "a/other" }])));
-    const id2 = await save(world2.env, second, `${CHENEY_URL}-2`);
+    world2.pages.set(`${POST_URL}-2`, answerWith(related([ENTRY, { ...ENTRY, url: "https://github.com/a/other", title: "a/other" }])));
+    const id2 = await save(world2.env, second, `${POST_URL}-2`);
     await runMinute(world2.env);
     expect((await detail(world2.env, second, id2)).analysis.points).toEqual(["第一点。", `${PREFIX_ZH}甲。 ${REPO}`, `${PREFIX_ZH}乙。 https://github.com/a/other`]);
   });
 
   it("an analysis written in English begins such a point in English", async () => {
-    const { env, pages } = await world(() => ({ summary: "A post about a memory system that got 43K stars in under a year, with no project named.", key_fact: "Short-video post", points: ["The post is only a title and topics."], verdict: "good_to_know", from_lookup: [{ url: REPO, text: "The post may be about an open-source context database for agents." }] }));
+    const { env, pages } = await world(() => ({ summary: "A post about an open-source typesetting tool that reached 21K stars in half a year, with no project named.", key_fact: "Short-video post", points: ["The post is only a title and topics."], verdict: "good_to_know", from_lookup: [{ url: REPO, text: "The post may be about an open-source typesetting tool for print." }] }));
     const eve = await signInMine(env, "eve@example.com", "en");
-    pages.set(CHENEY_URL, CHENEY_ANSWER);
-    const id = await save(env, eve, CHENEY_URL);
+    pages.set(POST_URL, POST_ANSWER);
+    const id = await save(env, eve, POST_URL);
     await runMinute(env);
     const view = (await call(env, "GET", `/v1/items/${id}`, { token: eve.token })).json;
-    expect(view.analysis.points).toEqual(["The post is only a title and topics.", `${PREFIX_EN}The post may be about an open-source context database for agents. ${REPO}`]);
+    expect(view.analysis.points).toEqual(["The post is only a title and topics.", `${PREFIX_EN}The post may be about an open-source typesetting tool for print. ${REPO}`]);
   });
 });
 
 describe("core#142: the lookup goes with the item", () => {
   it("in the export; gone when the item is deleted, when its term ends and its copy is removed, and with the account", async () => {
     const { env, pages, ann } = await world(undefined, { ARCHIVE_RETENTION_DAYS: "7" });
-    for (const n of [1, 2, 3]) pages.set(`${CHENEY_URL}-${n}`, CHENEY_ANSWER);
-    const [deleted, expiring, kept] = [await save(env, ann, `${CHENEY_URL}-1`), await save(env, ann, `${CHENEY_URL}-2`), await save(env, ann, `${CHENEY_URL}-3`)];
+    for (const n of [1, 2, 3]) pages.set(`${POST_URL}-${n}`, POST_ANSWER);
+    const [deleted, expiring, kept] = [await save(env, ann, `${POST_URL}-1`), await save(env, ann, `${POST_URL}-2`), await save(env, ann, `${POST_URL}-3`)];
     await runMinute(env);
     const exported = (await call(env, "GET", "/v1/export", { token: ann.token })).json;
     expect(exported.items).toHaveLength(3);
@@ -548,7 +583,7 @@ describe("core#142: the lookup goes with the item", () => {
     expect(await db(env, "SELECT id FROM items WHERE id = ?", expiring)).toEqual([]);
 
     // With the account.
-    expect((await db(env, "SELECT auto_lookup FROM items"))[0].auto_lookup).toContain("OpenViking");
+    expect((await db(env, "SELECT auto_lookup FROM items"))[0].auto_lookup).toContain("example-repo");
     expect((await call(env, "DELETE", "/v1/account", { token: ann.token, body: { confirm_email: ann.email } })).status).toBe(204);
     expect(await db(env, "SELECT id FROM items")).toEqual([]);
   });

@@ -1,25 +1,24 @@
-// The reader service's answer for Cheney's post of 2026-12-13 (core#142), with `related` beside `data`.
+// The reader service's answer for a Channels post that is only a title and topics (core#142), with `related`
+// beside `data`.
 //
-// How it was made: by the reader service's own code at its main d871dd4 (the merge of its #54), run once on this
-// machine over its own fixtures and written down as it came out: `channelsResult` on `channels-cheney-openviking.json`
-// and `lookupRelated` with GitHub's recorded answers (`github-search-memory-43k.json`, `github-readme-openviking.md`),
-// the two article lookups finding nothing. No request was made to anyone. The post itself is the one the service
-// rebuilt from the screenshot (its link is not known, and its time is a stand-in), so the address here is made up.
-// One thing is not as it came out: the author's name is a stand-in (`示例作者`, of the same length), here and wherever
-// the service repeats it, since this repository is public and the name is of no use to a test.
+// The shape is the service's: the fields, their order and the sentences the service itself writes (the note of
+// `related`, the lines under a caption, the way an entry's `reason` and `summary` are put together, the routes in
+// `searched`) are as it answers for such a post. Every value is made up: the caption, the author, the time, the
+// counts, the address of the post, the project the lookup "found" (`example-org/example-repo`), its numbers and its
+// text, and the name of the engine in `searched`. Nothing here was read from anywhere, and no request was made.
 //
 // `data.content` is the service's text for a Channels post as it is with the lookup off: the author's caption, then
 // the service's own lines (author, time, counts, why the video is not read). It does not hold the lookup's section:
 // this is the way of asking in which the service answers `related` only as a field, the one the core is built for.
-export const CHENEY_URL = "https://weixin.qq.com/sph/sphCheney01";
+export const POST_URL = "https://weixin.qq.com/sph/sphExample01";
 
-export const CHENEY_ANSWER = {
+export const POST_ANSWER = {
   "code": 200,
   "status": 20000,
   "data": {
-    "title": "神级AI记忆系统，不到一年狂揽43.3K+ Star",
-    "url": "https://weixin.qq.com/sph/sphCheney01",
-    "content": "神级AI记忆系统，不到一年狂揽43.3K+ Star#AI记忆系统#开源工具#github#Agent记忆\n\n作者：示例作者\n发布：2026-12-12 20:00（北京时间）\n点赞 41 · 转发 596 · 评论 7 · 收藏 109\n\n（微信视频号：视频本身读不到——文件要临时凭据并且加密；这里只有作者写的文案和公开数据，没有视频转写。）"
+    "title": "这个开源排版工具，半年涨到 2.1 万 Star",
+    "url": "https://weixin.qq.com/sph/sphExample01",
+    "content": "这个开源排版工具，半年涨到 2.1 万 Star#排版工具#开源项目#github#效率工具\n\n作者：示例作者\n发布：2026-12-01 12:00（北京时间）\n点赞 128 · 转发 64 · 评论 8 · 收藏 256\n\n（微信视频号：视频本身读不到——文件要临时凭据并且加密；这里只有作者写的文案和公开数据，没有视频转写。）"
   },
   "video": {
     "state": "unavailable",
@@ -31,23 +30,23 @@ export const CHENEY_ANSWER = {
     "items": [
       {
         "kind": "repository",
-        "title": "volcengine/OpenViking",
-        "url": "https://github.com/volcengine/OpenViking",
+        "title": "example-org/example-repo",
+        "url": "https://github.com/example-org/example-repo",
         "source": "github",
-        "reason": "文案说 43.3K Star，项目现在 43,589 star，很接近；项目名称、描述或话题里有 memory、agent；2026-01-05 创建，和文案「不到一年」一类的说法对得上；明显比第二个候选（DeusData/codebase-memory-mcp）更符合",
+        "reason": "文案说 2.1 万 Star，项目现在 21,340 star，很接近；项目名称、描述或话题里有 typesetting、layout；2026-06-01 创建，和文案「半年」一类的说法对得上；明显比第二个候选（example-org/another-repo）更符合",
         "confidence": 0.95,
-        "summary": "Self-evolving Context Database for AI Agents. Unify Agent Memory, Knowledge RAG and Skills.。README：The Context Database for AI Agents OpenViking is an open-source context database for AI agents — one filesystem for everything an agent knows: knowledge, memory, and skills. Most agent memory is a black box: text goes in, embeddings come out, and nobody can see what was actually stored. OpenViking organizes context as a virtual filesystem under `viking://` instead. Agents navigate it like files —…",
+        "summary": "A typesetting tool that lays plain text out as pages ready for print.。README：Example Repo is an open-source typesetting tool: write plain text, get pages laid out for print. Most tools ask for a template first; this one reads the structure of the text and chooses the layout itself. Headings, notes and tables keep their place when the page size changes. It is a stand-in written for a test and stands for no real project…",
         "shown": true
       }
     ],
     "searched": [
       {
         "route": "find_wechat_author",
-        "result": "not_found (duckduckgo: empty)"
+        "result": "not_found (example-engine: empty)"
       },
       {
         "route": "find_web_title",
-        "result": "not_found (duckduckgo: empty)"
+        "result": "not_found (example-engine: empty)"
       },
       {
         "route": "github",
@@ -63,4 +62,4 @@ export const CHENEY_ANSWER = {
 } as const;
 
 /** The same answer without the lookup: what the service says while the lookup is off for the core. */
-export const CHENEY_ANSWER_OFF = { code: CHENEY_ANSWER.code, status: CHENEY_ANSWER.status, data: CHENEY_ANSWER.data, video: CHENEY_ANSWER.video } as const;
+export const POST_ANSWER_OFF = { code: POST_ANSWER.code, status: POST_ANSWER.status, data: POST_ANSWER.data, video: POST_ANSWER.video } as const;
