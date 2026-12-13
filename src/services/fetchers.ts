@@ -8,6 +8,7 @@ import { now } from "../clock";
 import { num, outbound, type Env } from "../env";
 import { truncate } from "../util";
 import { fetchPage, isPublicUrl, type Page } from "./fetchpage";
+import { parseLookup, type Lookup } from "./lookup";
 import { onDomain, THIN_CHARS, XIAOHONGSHU } from "./pagerules";
 
 export type ProviderId = "direct" | "jina" | "firecrawl";
@@ -85,9 +86,14 @@ export type VideoInfo =
   | { state: "reading"; job: string; seconds: number | null }
   | { state: "too_long" | "unavailable"; seconds: number | null };
 
-/** A page as a way of reading brought it back; `video` only from the runner. */
+/**
+ * A page as a way of reading brought it back; `video` and `lookup` only from the runner. `lookup` is what the
+ * runner looked up about a post that says little (its `related`, core#142): it is not the page's text, and nothing
+ * that judges the page (`usable`, `longEnough`) looks at it.
+ */
 export interface ReadPage extends Page {
   video?: VideoInfo;
+  lookup?: Lookup;
 }
 
 /** Real content by length alone: what a reader service brings back, and the author's text of a video post. */
@@ -149,13 +155,16 @@ export async function runProvider(env: Env, id: ProviderId, s: FetchSettings, ur
       const res = await outbound(env, `${base}/${url}`, { signal, headers: { accept: "application/json", ...auth } });
       // res.ok holds for 202 too: a video is being read, and the body says which job.
       if (!res.ok) throw new Error(`status ${res.status}`);
-      const j = (await res.json()) as { data?: { title?: string; content?: string }; video?: unknown };
+      const j = (await res.json()) as { data?: { title?: string; content?: string }; video?: unknown; related?: unknown };
       const video = parseVideo(j.video);
       if (res.status === 202 && video?.state !== "reading") throw new Error("the answer named no video job");
       const text = (j.data?.content ?? "").trim();
       // A video post may come without any text of the author's.
       if (!text && !video) throw new Error("the answer held no text");
-      return { title: (j.data?.title ?? "").trim(), site: "", text: truncate(text, maxChars), ...(video ? { video } : {}) };
+      // What the runner looked up about the post stands beside `data`, and is read apart from it: the text above is
+      // `data.content` as it came, never cut or added to for it (core#142).
+      const lookup = parseLookup(j.related);
+      return { title: (j.data?.title ?? "").trim(), site: "", text: truncate(text, maxChars), ...(video ? { video } : {}), ...(lookup ? { lookup } : {}) };
     }
     const res = await outbound(env, `${base}/v1/scrape`, {
       method: "POST",
@@ -215,6 +224,8 @@ export interface Fetched {
    * about), or `too_long` / `unavailable` (the video will not be read).
    */
   video?: VideoInfo;
+  /** What the runner looked up about the post, when it found anything (core#142). Not part of `page`. */
+  lookup?: Lookup;
 }
 
 /**
@@ -243,10 +254,14 @@ export async function fetchContent(env: Env, url: string): Promise<Fetched> {
   let shell: ReadPage | null = null;
   // A video that will not be read belongs to the link, whichever way reads its text in the end.
   let unread: VideoInfo | undefined;
+  // So does what was looked up about the post: it is kept whether or not the page it came with counts as content,
+  // and it never makes a page count (core#142).
+  let found: Lookup | undefined;
   for (const id of orderFor(s, url)) {
     if (id !== "direct" && !s[id].enabled) continue;
     try {
-      const page = await runProvider(env, id, s, url);
+      const { lookup, ...page }: ReadPage = await runProvider(env, id, s, url);
+      found ??= lookup;
       if (page.video && page.video.state !== "reading") unread ??= page.video;
       if (usable(page)) {
         // A title the page itself gave (direct) is better than none from a reader.
@@ -256,7 +271,7 @@ export async function fetchContent(env: Env, url: string): Promise<Fetched> {
         const video = page.video?.state === "reading" ? page.video : unread;
         // Counted when it is known to be over; a video still being read is counted when it ends.
         if (video && video.state !== "reading") await countVideo(env, url, false);
-        return { page, thin: false, path: id, ...(video ? { video } : {}) };
+        return { page, thin: false, path: id, ...(video ? { video } : {}), ...(found ? { lookup: found } : {}) };
       }
       if (!shell && (page.title || page.text)) shell = page;
     } catch {
@@ -266,7 +281,8 @@ export async function fetchContent(env: Env, url: string): Promise<Fetched> {
   await count(env, url, "none");
   if (unread) await countVideo(env, url, false);
   const video = unread ? { video: unread } : {};
-  return shell ? { page: { ...shell, text: "" }, thin: true, path: "none", ...video } : { page: null, thin: false, path: "none", ...video };
+  const lookup = found ? { lookup: found } : {};
+  return shell ? { page: { ...shell, text: "" }, thin: true, path: "none", ...video, ...lookup } : { page: null, thin: false, path: "none", ...video, ...lookup };
 }
 
 // ---------------------------------------------------------------- the runner's jobs (#103)

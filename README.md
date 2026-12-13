@@ -33,7 +33,7 @@ The KeepEssence server: Node, SQLite and local files, deployed with Docker Compo
 | `scripts/gen-contract.mjs` | 从契约生成 `src/generated/contract.ts`：路由、参数和请求的校验规则、数字上限、共用规则、MCP 工具清单 |
 | `src/app.ts` | 路由。每条路由都来自生成的契约，一个 `operationId` 对一个处理函数 |
 | `src/handlers/` | 各接口的处理函数；`admin.ts` 是管理接口 |
-| `src/services/` | 账户、条目、抓网页、附件、认领与交回（`work.ts`）、每日摘要、通知、Web Push、模型 |
+| `src/services/` | 账户、条目、抓网页、读取服务顺带查到的相关原文（`lookup.ts`，单独存，不是正文）、附件、认领与交回（`work.ts`）、每日摘要、通知、Web Push、模型 |
 | `src/builtin.ts` | 两只内置助手。只调用 `services/work.ts` 里外部助手也在用的函数 |
 | `src/mcp.ts` | MCP 端点 |
 | `src/cron.ts` | 定时任务 |

@@ -12,6 +12,7 @@ import { signedDownloadUrl } from "./assets";
 import { coveredItems, coversOf, digestDay, digestDue, type DigestRow } from "./digests";
 import { mismatchReason, wrongTotal } from "./digestcheck";
 import { countStatement, displayTitle, fileOfItem, liveItem, maxExpiryDays, namesOf, OPENING_CHARS, sharedText, signature, WAITING_STATES } from "./items";
+import { isMarkedPoint, lookupForAnalysis } from "./lookup";
 import { notifyEventStatement } from "./notify";
 
 export const WORK_KINDS: WorkKind[] = ["triage", "analysis", "digest", "deep_read"];
@@ -802,6 +803,11 @@ export async function getContext(env: Env, actor: AssistantActor, itemId: string
     await env.DB.prepare("UPDATE deep_read_queue SET fetched_at = ?, last_activity_at = ? WHERE user_id = ? AND item_id = ?").bind(t, t, user.id, item.id).run();
   }
   const report = queue?.report ? parseJson<any>(queue.report, null) : null;
+  // What an automatic lookup found about the post (core#142), for the analysis only, and only the entries the
+  // reader service marked as shown. A block of its own that says what it is: not the item's content. Absent when
+  // there is nothing, so an item without it is handed out exactly as before.
+  const found = purpose === "analysis" ? lookupForAnalysis(item.auto_lookup) : [];
+  const lookup = found.length > 0 ? { note: sharedText("auto_lookup.assistant_note", user.lang), point_prefix: sharedText("auto_lookup.point_prefix", user.lang), items: found } : null;
   return {
     item: {
       id: item.id,
@@ -830,6 +836,8 @@ export async function getContext(env: Env, actor: AssistantActor, itemId: string
         ).results.map(async (p) => ({ asset_type: p.content_type, asset_url: await signedDownloadUrl(env, origin, user.id, p.asset_id) })),
       ),
       saved_at: iso(item.created_at),
+      // Not written out when there is none (`undefined` is left out of the JSON).
+      auto_lookup: lookup ?? undefined,
     },
     analysis: analysisOf(analysis, names, user.lang),
     deep_read: report ? { ...report, assistant: signature(names, queue.assistant_id) } : null,
@@ -845,6 +853,9 @@ export async function getDigestContext(env: Env, actor: AssistantActor, dayParam
   }
   const day = dayParam === "latest" ? digestDay(user).day : dayParam;
   const covered = await coveredItems(env, user, localToUtc(addDays(day, 1), 0, user.timezone));
+  // A point made from what an automatic lookup found (core#142) says so in its first words. It is not what the item
+  // says, so the digest is written without it: what was found automatically stays with the item's own analysis.
+  const marks = [sharedText("auto_lookup.point_prefix", "zh"), sharedText("auto_lookup.point_prefix", "en")];
   return {
     day,
     covers: coversOf(covered, user, day),
@@ -854,7 +865,7 @@ export async function getDigestContext(env: Env, actor: AssistantActor, dayParam
       site: c.site,
       url: c.url,
       summary: c.unavailable ? c.summary || sharedText("content_unavailable", user.lang) : c.summary,
-      ...(c.unavailable ? {} : { key_fact: c.key_fact ?? "", points: parseJson<string[]>(c.points, []), verdict: c.verdict }),
+      ...(c.unavailable ? {} : { key_fact: c.key_fact ?? "", points: parseJson<string[]>(c.points, []).filter((p) => !isMarkedPoint(p, marks)), verdict: c.verdict }),
       unavailable: c.unavailable === 1,
       signal: c.signal,
       in_queue: c.in_queue > 0,
