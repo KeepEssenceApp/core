@@ -12,6 +12,15 @@ import { NodeD1Database } from "../src/node/d1";
 const ADMIN = "stop-test-admin-secret";
 const json = { "content-type": "application/json" };
 
+// In ms, for the four cases that say "the stop did not wait for the cut". It is only a backstop, far from the cut:
+// 10 000 ms after the signal the requests still being answered are cut off (STOP_REQUESTS_MS, by default), and a
+// stop that waited for that is past this number (also in the last of the four, which counts from 500 ms after the
+// signal). It does not measure how fast a stop is: one that takes seconds on a slow disk (core#152: 5906 ms on a CI
+// machine) is still a stop that did not wait. What says that no request was cut off is the line the cut prints,
+// which each of the four looks for. The two cases of a held link use the same number against the hold, which is
+// 10 s by default as well (SAVE_HOLD_SECONDS): a hold that is sat out prints no line, so there the number is all.
+const WELL_BEFORE_THE_CUT = 8000;
+
 let dist: string;
 let top: string;
 let child: ChildProcess | undefined;
@@ -125,7 +134,7 @@ describe("SIGTERM while requests keep coming", () => {
 
     expect(exit).toMatchObject({ status: 0, signal: null });
     // Nothing here takes long to answer: far from the 10 s after which requests are cut off.
-    expect(exit.at - signalled).toBeLessThan(3000);
+    expect(exit.at - signalled).toBeLessThan(WELL_BEFORE_THE_CUT);
     expect(s.out()).not.toContain("still being answered");
     // A request answered after the signal was answered in full, and told that its connection ends there.
     // A request answered after the signal was answered in full. (Whether it was told `Connection: close` depends on
@@ -187,7 +196,8 @@ describe("SIGTERM while requests keep coming", () => {
     expect(got).toMatch(/^HTTP\/1\.1 201 /);
     expect(got.toLowerCase()).toContain("\r\nconnection: close\r\n");
     expect(exit).toMatchObject({ status: 0, signal: null });
-    expect(exit.at - signalled).toBeLessThan(3000);
+    expect(exit.at - signalled).toBeLessThan(WELL_BEFORE_THE_CUT);
+    expect(s.out()).not.toContain("still being answered");
     expect(s.items()).toBe(1);
   });
 });
@@ -221,7 +231,8 @@ describe("a link that was just saved, on the server itself (core#141)", () => {
     s.server.kill("SIGTERM");
     const exit = await s.exited;
     expect(exit).toMatchObject({ status: 0, signal: null });
-    expect(exit.at - signalled).toBeLessThan(3000);
+    expect(exit.at - signalled).toBeLessThan(WELL_BEFORE_THE_CUT);
+    expect(s.out()).not.toContain("still being answered");
     expect(s.out()).not.toContain("background work failed");
     // Left as it was saved, for the minute job of the next process.
     expect(row()).toEqual({ fetch_state: "pending", fetch_attempts: 0 });
@@ -250,7 +261,8 @@ describe("a link that was just saved, on the server itself (core#141)", () => {
 
     expect(got).toMatch(/^HTTP\/1\.1 201 /);
     expect(exit).toMatchObject({ status: 0, signal: null });
-    expect(exit.at - sent).toBeLessThan(3000);
+    expect(exit.at - sent).toBeLessThan(WELL_BEFORE_THE_CUT);
+    expect(s.out()).not.toContain("still being answered");
     expect(s.out()).not.toContain("background work failed");
     expect(row()).toEqual({ fetch_state: "pending", fetch_attempts: 0 });
   });
