@@ -539,7 +539,11 @@ describe("core#141: the server process empties the log after a delete", () => {
       expect(await s.remove(id)).toBe(204);
       // Not the 5 s a statement waits for a lock.
       expect(Date.now() - asked).toBeLessThan(3000);
-      await until(() => s.owed() === 1, 5000, "the note that the log is owed");
+      // The server writes the note and then says its line, and the line has still to come through the pipe: so
+      // the line is waited for, and the note is there by then. (Waiting for the note and looking for the line at
+      // once, the look came before the line: one run in two of the whole suite on the reviewer's machine.)
+      await until(() => /is not emptied after a delete/.test(s.out()), 5000, "the server's line that the log is not emptied");
+      expect(s.owed()).toBe(1);
       expect(s.out()).toMatch(/^the log beside the database is not emptied after a delete \(another connection is using the database\): the scheduled work tries again every minute$/m);
       expect(onDisk(s.path, COPIED)).toBe(true);
       reader.exec("COMMIT");
