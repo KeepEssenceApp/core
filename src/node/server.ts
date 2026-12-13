@@ -24,10 +24,12 @@
 //                   Then the caller's address is that header, and the peer of the connection when it is missing.
 //                   Otherwise it is always the peer: a client could name any address and slip past the rate limits.
 //                   See request.ts.
-//   STOP_REQUESTS_MS  default 10000: how long, after SIGTERM or SIGINT, the requests being answered have to finish.
-//                   Those left then are cut off, and the process exits. See `stop` at the end of this file.
+//   STOP_REQUESTS_MS  default 10000: how long, after SIGTERM or SIGINT, the requests being answered have to finish,
+//                   and their callers to read the answers to the end. Those left then are cut off, and the process
+//                   exits. See `stop` at the end of this file.
 import "./globals";
-import type { Server, ServerResponse } from "node:http";
+import type { IncomingMessage, Server, ServerResponse } from "node:http";
+import type { Socket } from "node:net";
 import { join, resolve } from "node:path";
 import { serve, type HttpBindings } from "@hono/node-server";
 import { archiveRetention, runHourly, runMinute } from "../cron";
@@ -111,7 +113,25 @@ const ctx = { waitUntil: keep, passThroughOnException() {}, props: {} } as unkno
 const trustedProxy = process.env.TRUSTED_PROXY === "1";
 
 // The responses being written, from the request's arrival until the response is finished or its connection gone.
+// Finished is the response's `finish`: its last byte is handed to the system. `end()` having been called is not
+// that: the bytes may still wait in Node, for a caller that reads slower than the server writes (core#159).
 const answering = new Set<ServerResponse>();
+// What is owed on each connection that is open. The stop closes a connection only when nothing is, and it goes by
+// this account. Node's own `closeIdleConnections()` is not used: it takes a response for finished as soon as
+// `end()` was called, and cut such responses short.
+type Connection = {
+  /** The responses on it that are not finished. */
+  unfinished: number;
+  /**
+   * `bytesRead` of its socket when the last request on it had arrived whole and its response was finished. More
+   * has come in since: a request is arriving. (A caller that sends its next request before the answer to the one
+   * before is not told apart: nothing that calls this server does that.)
+   */
+  read: number;
+  /** It was told that it ends here (`endUnused`). */
+  ended: boolean;
+};
+const connections = new Map<Socket, Connection>();
 let stopping = false;
 // The wait before the page of a link that was just saved is asked for (SAVE_HOLD_SECONDS, core#141). A stop ends
 // every such wait at once and the page is then not asked for: the item stays `pending`, and the minute job of the
@@ -144,14 +164,54 @@ log.afterDelete();
 function lastOnItsConnection(response: ServerResponse): void {
   if (!response.headersSent) response.setHeader("Connection", "close");
 }
+/** A request has arrived: its response is owed, on its connection too, until it is finished or the connection gone. */
+function owe(message: IncomingMessage, response: ServerResponse, connection: Connection | undefined): void {
+  answering.add(response);
+  if (connection) connection.unfinished++;
+  const over = () => {
+    if (!answering.delete(response) || !connection) return;
+    connection.unfinished--;
+    // What has come in on the connection is this request, once all of it is here (a refusal can be finished
+    // before the body it refuses has arrived).
+    const whole = () => {
+      connection.read = message.socket.bytesRead;
+    };
+    if (message.complete) whole();
+    else message.once("end", whole).once("close", whole);
+  };
+  // `close` without `finish`: the connection went before the response was written.
+  response.once("finish", over).once("close", over);
+}
+/**
+ * Every connection on which nothing is owed is told that it ends here: our side of it is closed, and it is gone
+ * when its caller, having read what was still on its way and then the end, closes its own side. Not `destroy()`:
+ * what the caller has not read yet is then left to the system, and is lost when the process is in a container
+ * that stops right after (measured, core#159; docs/pitfalls.md).
+ */
+function endUnused(): void {
+  for (const [socket, connection] of connections) {
+    if (connection.ended || connection.unfinished > 0 || socket.bytesRead > connection.read) continue;
+    connection.ended = true;
+    // Node closes a connection that is kept alive 6 s after its last response (5 s, and a second on top), with
+    // `destroy()`. From here on only its caller closes this one, or the cut at STOP_REQUESTS_MS.
+    socket.setTimeout(0);
+    socket.end();
+  }
+}
 
 const server = role === "worker" ? undefined : (serve(
   {
     fetch: (request, bindings) => {
       const { incoming: message, outgoing } = bindings as Partial<HttpBindings>;
-      if (outgoing) {
-        answering.add(outgoing);
-        outgoing.once("close", () => answering.delete(outgoing));
+      const connection = message && connections.get(message.socket);
+      if (message && connection?.ended) {
+        // It was sent on a connection that had been told it ends: there is nothing left to answer it on. It is not
+        // looked at, and the connection is gone at once: to its caller, a request that was not taken.
+        message.socket.destroy();
+        return new Response(null, { status: 503 });
+      }
+      if (message && outgoing) {
+        owe(message, outgoing, connection);
         // A request that came in on an open connection after the stop began is answered, and is the last one there.
         if (stopping) lastOnItsConnection(outgoing);
       }
@@ -163,6 +223,16 @@ const server = role === "worker" ? undefined : (serve(
   },
   (info) => console.log(`keepessence core listening on http://${info.address}:${info.port} (data in ${dataDir})`),
 ) as Server);
+if (server) {
+  server.on("connection", (socket: Socket) => {
+    connections.set(socket, { unfinished: 0, read: 0, ended: false });
+    socket.once("close", () => connections.delete(socket));
+  });
+  // Node's `close()` closes the idle connections itself, and does it by calling this method of the server: now it
+  // gets ours. Nothing in Node's documentation says that it goes through the method; a case of
+  // test-node/stop.test.ts fails when it no longer does.
+  server.closeIdleConnections = endUnused;
+}
 
 // Workers' cron triggers: "* * * * *" and "0 * * * *". One timer, set to the start of each minute.
 // Another server process on the same database (the other one of an upgrade) has the same timer: each claims the
@@ -192,12 +262,19 @@ if (!server) {
 }
 
 // SIGTERM (`docker stop`, an upgrade) and SIGINT. In order:
-//   1. No new connection is accepted, and the connections nobody is using are closed.
+//   1. No new connection is accepted, and the connections nobody is using are told that they end here (`endUnused`).
+//      Nobody is using a connection when no response on it is unfinished and no request is arriving on it. A
+//      response is finished when its last byte is handed to the system, not when `end()` is called.
 //   2. A request that is being answered is answered. Its response says `Connection: close` and the connection is
 //      closed after it. Without that, a caller that keeps its connection and goes on sending on it (a reverse
 //      proxy, the tunnel) is never idle, and the process would wait for it until it is killed.
-//   3. A connection that became idle in between (its response had begun before the stop) is closed within 100 ms.
-//   4. After STOP_REQUESTS_MS (default 10 s) the requests still being answered are cut off.
+//   3. A connection that nobody is using any more (its response had begun before the stop, so it could not say
+//      `Connection: close`) is told that it ends, within 100 ms of its response being finished. A connection that
+//      was told is gone when its caller has read to the end and closed its side; a request sent on it after that
+//      is not taken.
+//   4. After STOP_REQUESTS_MS (default 10 s) every connection still open is closed, whatever is on it: the
+//      requests still being answered are cut off, and so is a caller that has not read its answer to the end. A
+//      line says how many of each. A caller that never reads is waited for until then, and no longer.
 //   5. The background work is waited for (model calls, the scheduled work that had started), the database is
 //      closed, exit status 0. Whoever stops the process decides how long that may take (compose: stop_grace_period).
 //      A link saved in the last seconds, whose page is not asked for yet (SAVE_HOLD_SECONDS), is not waited for:
@@ -225,10 +302,15 @@ async function stop(signal: string): Promise<void> {
   const jobsStopped = jobs?.stop(stopJobsMs);
   if (server) {
     const closed = new Promise<void>((done) => server.close(() => done()));
+    // Node's `close()` has done this already, through the method that was put in its place. Done again here, so
+    // that step 1 does not depend on Node calling it.
+    endUnused();
     for (const response of answering) lastOnItsConnection(response);
-    const idle = setInterval(() => server.closeIdleConnections(), 100);
+    const idle = setInterval(endUnused, 100);
     const cut = setTimeout(() => {
-      console.log(`${answering.size} request(s) still being answered after ${stopRequestsMs} ms: their connections are closed`);
+      const open = [...connections.values()].filter((connection) => connection.unfinished === 0).length;
+      if (answering.size > 0) console.log(`${answering.size} request(s) still being answered after ${stopRequestsMs} ms: their connections are closed`);
+      if (open > 0) console.log(`${open} connection(s) still open after ${stopRequestsMs} ms with no request being answered on them: they are closed`);
       server.closeAllConnections();
     }, stopRequestsMs);
     await closed;
