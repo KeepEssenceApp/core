@@ -891,26 +891,33 @@ export async function userTables(env: Env): Promise<string[]> {
 export async function deleteAccount(env: Env, user: { id: string; email: string }, by: "operator" | "user" = "operator"): Promise<void> {
   await env.DB.prepare("UPDATE users SET suspended_at = COALESCE(suspended_at, ?) WHERE id = ?").bind(now(), user.id).run();
   const tables = await userTables(env);
-  for (let round = 0; round < DELETE_ROUNDS_MAX; round++) {
-    const res = await env.DB.batch(
-      tables.map((t) => env.DB.prepare(`DELETE FROM "${t}" WHERE rowid IN (SELECT rowid FROM "${t}" WHERE user_id = ? LIMIT ${DELETE_CHUNK})`).bind(user.id)),
-    );
-    if (res.every((r) => (r.meta.changes ?? 0) < DELETE_CHUNK)) break;
+  try {
+    for (let round = 0; round < DELETE_ROUNDS_MAX; round++) {
+      const res = await env.DB.batch(
+        tables.map((t) => env.DB.prepare(`DELETE FROM "${t}" WHERE rowid IN (SELECT rowid FROM "${t}" WHERE user_id = ? LIMIT ${DELETE_CHUNK})`).bind(user.id)),
+      );
+      if (res.every((r) => (r.meta.changes ?? 0) < DELETE_CHUNK)) break;
+    }
+    const prefix = `u/${user.id}/`;
+    for (;;) {
+      const page = await env.FILES.list({ prefix, limit: R2_PAGE });
+      if (page.objects.length > 0) await env.FILES.delete(page.objects.map((o) => o.key));
+      if (!page.truncated || page.objects.length === 0) break;
+    }
+    await env.DB.batch([
+      ...tables.map((t) => env.DB.prepare(`DELETE FROM "${t}" WHERE user_id = ?`).bind(user.id)),
+      env.DB.prepare("DELETE FROM login_codes WHERE email = ?").bind(user.email),
+      env.DB.prepare("DELETE FROM invites WHERE email = ?").bind(user.email),
+      env.DB.prepare("DELETE FROM users WHERE id = ?").bind(user.id),
+      // The operator's entry says who it was. The user's own deletion leaves the id and nothing else.
+      by === "user" ? auditStatement(env, "user.delete_self", user.id) : auditStatement(env, "user.delete", user.id, user.email),
+    ]);
+  } finally {
+    // As after the delete of one item (handlers/items.ts, core#141): the rows are overwritten in the file, and the
+    // pages they were first written to are still in the log beside it. Also for a run that was cut short above:
+    // what it did remove is removed. This only asks; the answer does not wait for it.
+    env.EMPTY_LOG?.();
   }
-  const prefix = `u/${user.id}/`;
-  for (;;) {
-    const page = await env.FILES.list({ prefix, limit: R2_PAGE });
-    if (page.objects.length > 0) await env.FILES.delete(page.objects.map((o) => o.key));
-    if (!page.truncated || page.objects.length === 0) break;
-  }
-  await env.DB.batch([
-    ...tables.map((t) => env.DB.prepare(`DELETE FROM "${t}" WHERE user_id = ?`).bind(user.id)),
-    env.DB.prepare("DELETE FROM login_codes WHERE email = ?").bind(user.email),
-    env.DB.prepare("DELETE FROM invites WHERE email = ?").bind(user.email),
-    env.DB.prepare("DELETE FROM users WHERE id = ?").bind(user.id),
-    // The operator's entry says who it was. The user's own deletion leaves the id and nothing else.
-    by === "user" ? auditStatement(env, "user.delete_self", user.id) : auditStatement(env, "user.delete", user.id, user.email),
-  ]);
 }
 
 const deleteUser: AdminHandler = async (env, request, params) => {
