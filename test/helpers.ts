@@ -41,6 +41,10 @@ export function makeEnv(extra: Partial<Env> = {}): Env {
     VAPID_PUBLIC_KEY: undefined,
     WEB: undefined,
     OUTBOUND: noNetwork,
+    // The ten seconds after a save in which nothing of an item goes out (core#141) are off here: the clock of a test
+    // stands still, so a save's fetch would really wait them, and every test that saves and then lets the minute
+    // job run would have to move the clock first. The tests about the hold set it (test/undo-141.test.ts).
+    SAVE_HOLD_SECONDS: "0",
     ...extra,
   };
 }

@@ -11,7 +11,7 @@ import { getUser, listAssistants } from "./accounts";
 import { signedFileUrl } from "./assets";
 import { coveredItems, coversOf, digestDay, digestDue, type DigestRow } from "./digests";
 import { mismatchReason, wrongTotal } from "./digestcheck";
-import { countStatement, displayTitle, fileOfItem, liveItem, maxExpiryDays, namesOf, OPENING_CHARS, sharedText, signature, WAITING_STATES } from "./items";
+import { countStatement, displayTitle, fileOfItem, liveItem, maxExpiryDays, namesOf, OPENING_CHARS, saveHold, sharedText, signature, WAITING_STATES } from "./items";
 import { isMarkedPoint, lookupForAnalysis } from "./lookup";
 import { notifyEventStatement } from "./notify";
 
@@ -20,6 +20,12 @@ export const WORK_KINDS: WorkKind[] = ["triage", "analysis", "digest", "deep_rea
 const TRIAGE_WHERE = `triaged_at IS NULL AND archived_at IS NULL AND fetch_state NOT IN ${WAITING_STATES}`;
 const ANALYSIS_WHERE = `triaged_at IS NOT NULL AND analysed_at IS NULL AND archived_at IS NULL AND fetch_state NOT IN ${WAITING_STATES}`;
 const FREE = "(claim_id IS NULL OR claim_expires_at <= ?)";
+/**
+ * Saved long enough ago to be handed to an assistant (core#141): `at` is now less the hold (saveHold). Asked where
+ * work is counted and where it is claimed, for sorting and for analysis alike, so that no assistant, built in or
+ * connected, is given anything of an item in the seconds its "undo" is on the screen.
+ */
+const settled = (at = "?") => `created_at <= ${at}`;
 /** Not waiting for the model's side to come back (core#137): `analysis_retry_at` is when the item may be tried again. */
 const analysisDue = (at = "?") => `(analysis_retry_at IS NULL OR analysis_retry_at <= ${at})`;
 
@@ -61,8 +67,8 @@ export async function listWork(env: Env, actor: AssistantActor) {
   const t = now();
   const work: { kind: WorkKind; count: number; oldest_due_at: string | null }[] = [];
   if (actor.steps.includes("triage")) {
-    const row = await env.DB.prepare(`SELECT COUNT(*) AS n, MIN(COALESCE(video_done_at, created_at)) AS oldest FROM items WHERE user_id = ? AND ${TRIAGE_WHERE} AND ${FREE}`)
-      .bind(user.id, t)
+    const row = await env.DB.prepare(`SELECT COUNT(*) AS n, MIN(COALESCE(video_done_at, created_at)) AS oldest FROM items WHERE user_id = ? AND ${TRIAGE_WHERE} AND ${FREE} AND ${settled()}`)
+      .bind(user.id, t, t - saveHold(env))
       .first<{ n: number; oldest: number | null }>();
     if (row && row.n > 0) {
       work.push({ kind: "triage", count: row.n, oldest_due_at: iso(row.oldest! + LIMITS.triage_default_after_minutes * MINUTE) });
@@ -70,9 +76,9 @@ export async function listWork(env: Env, actor: AssistantActor) {
   }
   if (actor.steps.includes("analysis")) {
     const row = await env.DB.prepare(
-      `SELECT COUNT(*) AS n, MIN(expires_at) AS oldest FROM items WHERE user_id = ? AND dispatch_to = ? AND ${ANALYSIS_WHERE} AND ${FREE} AND ${analysisDue()}`,
+      `SELECT COUNT(*) AS n, MIN(expires_at) AS oldest FROM items WHERE user_id = ? AND dispatch_to = ? AND ${ANALYSIS_WHERE} AND ${FREE} AND ${analysisDue()} AND ${settled()}`,
     )
-      .bind(user.id, actor.assistantId, t, t)
+      .bind(user.id, actor.assistantId, t, t, t - saveHold(env))
       .first<{ n: number; oldest: number | null }>();
     if (row && row.n > 0) work.push({ kind: "analysis", count: row.n, oldest_due_at: iso(row.oldest) });
   }
@@ -138,14 +144,16 @@ export async function claimWork(env: Env, actor: AssistantActor, kind: WorkKind,
       }
       n = Math.min(n, left);
     }
-    const where = kind === "triage" ? `user_id = ?3 AND ${TRIAGE_WHERE}` : `user_id = ?3 AND dispatch_to = ?6 AND ${ANALYSIS_WHERE} AND ${analysisDue("?4")}`;
+    // An item saved within the hold is passed by: it waits for the next call (core#141).
+    const where =
+      kind === "triage" ? `user_id = ?3 AND ${TRIAGE_WHERE} AND ${settled("?6")}` : `user_id = ?3 AND dispatch_to = ?6 AND ${ANALYSIS_WHERE} AND ${analysisDue("?4")} AND ${settled("?7")}`;
     const sql = `UPDATE items SET claim_id = ?1, claim_expires_at = ?2
        WHERE id IN (SELECT id FROM items WHERE ${where} AND (claim_id IS NULL OR claim_expires_at <= ?4) ORDER BY created_at LIMIT ?5)
        RETURNING id, title, kind, content_unavailable`;
     const stmt =
       kind === "triage"
-        ? env.DB.prepare(sql).bind(claimId, expires, user.id, t, n)
-        : env.DB.prepare(sql).bind(claimId, expires, user.id, t, n, actor.assistantId);
+        ? env.DB.prepare(sql).bind(claimId, expires, user.id, t, n, t - saveHold(env))
+        : env.DB.prepare(sql).bind(claimId, expires, user.id, t, n, actor.assistantId, t - saveHold(env));
     const rows = await stmt.all<{ id: string; title: string; kind: string; content_unavailable: number }>();
     work = rows.results.map((r) => ({ ref: r.id, title: displayTitle(r, user.lang) }));
   } else if (kind === "digest") {
@@ -364,9 +372,12 @@ export function triageStatements(
 ): D1PreparedStatement[] {
   const finalDispatch = userTags.has("assistant") ? item.dispatch_to : dispatchTo;
   const finalDays = userTags.has("expiry") ? item.expiry_days : maxExpiryDays(expiryDays);
+  // Written only while the item's row is there, as this batch runs (as the analysis is, below): the item was read
+  // a moment ago, and a delete that came in between must not leave tags that hang on an item that is gone (core#141).
   const upsert = (kind: "assistant" | "expiry", value: string) =>
     env.DB.prepare(
-      `INSERT INTO item_tags (item_id, user_id, kind, value, set_by) VALUES (?, ?, ?, ?, ?)
+      `INSERT INTO item_tags (item_id, user_id, kind, value, set_by)
+       SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM items WHERE id = ?1 AND user_id = ?2)
        ON CONFLICT (item_id, kind) DO UPDATE SET value = excluded.value, set_by = excluded.set_by WHERE item_tags.set_by <> 'user'`,
     ).bind(item.id, item.user_id, kind, value, chose[kind] ? "triage" : "core");
   const out = [
@@ -584,9 +595,11 @@ export async function submitResults(
         const a = checkAnalysis(r, item);
         if (a.unavailable) unreadable = true;
         statements.push(
+          // Written only while the item's row is there, as this batch runs: the item was read a moment ago, and a
+          // delete that came in between must not leave what was written about it behind (core#141).
           env.DB.prepare(
             `INSERT OR REPLACE INTO analyses (item_id, user_id, unavailable, summary, key_fact, points, verdict, related_hint, assistant_id, claim_id, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11 WHERE EXISTS (SELECT 1 FROM items WHERE id = ?1 AND user_id = ?2)`,
           ).bind(item.id, user.id, a.unavailable ? 1 : 0, a.summary, a.key_fact, JSON.stringify(a.points), a.verdict, a.related_hint, actor.assistantId, claim.id, t),
           env.DB.prepare("UPDATE items SET analysed_at = ?, claim_id = NULL, claim_expires_at = NULL WHERE id = ? AND user_id = ?").bind(t, item.id, user.id),
         );
@@ -751,15 +764,20 @@ function analysisOf(row: any, names: Map<string, string>, lang: Lang) {
   };
 }
 
+/**
+ * What else of this person's goes out with an item: the latest items of the same site, digests and notes. An item
+ * saved within the hold is not among them: its title and its id would otherwise leave with another item's work in
+ * the seconds its "undo" is on the screen (core#141).
+ */
 async function relatedTo(env: Env, user: UserRow, item: ItemRow) {
   const related: { kind: "item" | "digest" | "note"; ref: string; title: string; excerpt?: string }[] = [];
   const [items, digests, notes] = await env.DB.batch<any>([
     env.DB.prepare(
       `SELECT i.id, i.title, i.kind, i.content_unavailable, a.summary FROM items i
        LEFT JOIN analyses a ON a.item_id = i.id AND a.user_id = i.user_id
-       WHERE i.user_id = ? AND i.archived_at IS NULL AND i.id <> ? AND i.site IS NOT NULL AND i.site = ?
+       WHERE i.user_id = ? AND i.archived_at IS NULL AND i.id <> ? AND i.site IS NOT NULL AND i.site = ? AND i.${settled()}
        ORDER BY i.created_at DESC LIMIT 3`,
-    ).bind(user.id, item.id, item.site),
+    ).bind(user.id, item.id, item.site, now() - saveHold(env)),
     env.DB.prepare("SELECT day, summary FROM digests WHERE user_id = ? AND status = 'done' ORDER BY day DESC LIMIT 2").bind(user.id),
     env.DB.prepare("SELECT id, title, body FROM notes WHERE user_id = ? AND (item_id = ? OR (? <> '' AND item_url = ?)) ORDER BY created_at DESC LIMIT 3").bind(
       user.id,

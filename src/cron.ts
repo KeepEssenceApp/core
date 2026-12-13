@@ -9,7 +9,7 @@ import { purgeItemStatements } from "./handlers/items";
 import { cleanAssets, deleteIfUnreferenced, errorCode, ObjectNotDeleted, SuccessorUnknown } from "./services/assets";
 import { keepHandledLines } from "./services/digests";
 import { loadFetchSettings } from "./services/fetchers";
-import { fetchItemContent, filesOfItem, WAITING_STATES } from "./services/items";
+import { fetchItemContent, filesOfItem, saveHold, WAITING_STATES } from "./services/items";
 import { leaveQueueStatements } from "./services/notes";
 import { failOverdueTurns } from "./services/thread";
 import { sendDueNotifications } from "./services/notify";
@@ -38,7 +38,10 @@ async function step(name: string, fn: () => Promise<unknown>): Promise<void> {
   }
 }
 
-/** Links whose content never arrived (the request that saved them ended early). */
+/**
+ * Links whose content never arrived (the request that saved them ended early). A minute after the save, and never
+ * within the hold: for that long nothing of an item leaves the core (core#141).
+ */
 export async function fetchFallback(env: Env): Promise<void> {
   const rows = await env.DB.prepare(
     `UPDATE items SET fetch_attempts = fetch_attempts + 1
@@ -46,7 +49,7 @@ export async function fetchFallback(env: Env): Promise<void> {
        AND user_id ${NOT_SUSPENDED} ORDER BY created_at LIMIT 3)
      RETURNING id, user_id, url, title, title_from, body, fetch_attempts`,
   )
-    .bind(now() - MINUTE)
+    .bind(now() - Math.max(MINUTE, saveHold(env)))
     .all<ItemRow>();
   for (const item of rows.results) {
     if (item.fetch_attempts > 2) {

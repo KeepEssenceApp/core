@@ -192,6 +192,91 @@ describe("SIGTERM while requests keep coming", () => {
   });
 });
 
+// core#141: for SAVE_HOLD_SECONDS after a link is saved its page is not asked for (the person may still undo the
+// save). That wait is the server's own (env.WAIT in src/node/server.ts): it runs out by itself, and a stop ends it.
+// The address is one the page fetch refuses before it sends anything (not a public address), so nothing here goes
+// out, whichever way a case ends: `failed` in the row means the page was asked for, `pending` that it was not yet.
+describe("a link that was just saved, on the server itself (core#141)", () => {
+  const HELD = "http://127.0.0.1:9/a-page-nobody-asks-for";
+  const saveLink = async (s: Awaited<ReturnType<typeof start>>) => {
+    const r = await fetch(`${s.base}/v1/items`, {
+      method: "POST", headers: { ...s.auth, ...json, "idempotency-key": "held-link" }, body: JSON.stringify({ kind: "link", url: HELD }),
+    });
+    expect(r.status).toBe(201);
+    await r.text();
+  };
+  const row = () => {
+    const db = new NodeD1Database(join(top, "data", "core.sqlite"));
+    try {
+      return db.execute<{ fetch_state: string; fetch_attempts: number }>("SELECT fetch_state, fetch_attempts FROM items", []).results[0];
+    } finally {
+      db.close();
+    }
+  };
+
+  it("SIGTERM within the hold: the process does not sit the hold out, exits with status 0, and the page was not asked for", async () => {
+    const s = await start(); // the hold is the default: 10 s
+    await saveLink(s);
+    const signalled = Date.now();
+    s.server.kill("SIGTERM");
+    const exit = await s.exited;
+    expect(exit).toMatchObject({ status: 0, signal: null });
+    expect(exit.at - signalled).toBeLessThan(3000);
+    expect(s.out()).not.toContain("background work failed");
+    // Left as it was saved, for the minute job of the next process.
+    expect(row()).toEqual({ fetch_state: "pending", fetch_attempts: 0 });
+  });
+
+  it("a link whose save was still arriving when the signal came is saved, and its hold is not sat out either", async () => {
+    // The wait of this save begins after the stop did: nobody is left to end it, so it has to end as it begins.
+    const s = await start(); // the hold is the default: 10 s
+    const socket = connect(s.port, "127.0.0.1");
+    let got = "";
+    socket.on("data", (chunk) => (got += chunk.toString()));
+    socket.on("error", () => {});
+    const closed = new Promise<void>((done) => socket.on("close", () => done()));
+    const body = JSON.stringify({ kind: "link", url: HELD });
+    socket.write(
+      `POST /v1/items HTTP/1.1\r\nhost: 127.0.0.1\r\nauthorization: ${s.auth.authorization}\r\ncontent-type: application/json\r\n` +
+        `idempotency-key: held-arriving\r\ncontent-length: ${Buffer.byteLength(body)}\r\n\r\n${body.slice(0, 10)}`,
+    );
+    await new Promise((r) => setTimeout(r, 300));
+    s.server.kill("SIGTERM");
+    await new Promise((r) => setTimeout(r, 500));
+    const sent = Date.now();
+    socket.write(body.slice(10));
+    await closed;
+    const exit = await s.exited;
+
+    expect(got).toMatch(/^HTTP\/1\.1 201 /);
+    expect(exit).toMatchObject({ status: 0, signal: null });
+    expect(exit.at - sent).toBeLessThan(3000);
+    expect(s.out()).not.toContain("background work failed");
+    expect(row()).toEqual({ fetch_state: "pending", fetch_attempts: 0 });
+  });
+
+  it("left alone, its page is asked for once the hold is over and not before", async () => {
+    const s = await start({ SAVE_HOLD_SECONDS: "1" });
+    const before = Date.now();
+    await saveLink(s);
+    let asked = 0;
+    for (let waited = 0; !asked && waited < 15_000; waited += 25) {
+      if (row()?.fetch_state !== "pending") asked = Date.now();
+      else await new Promise((r) => setTimeout(r, 25));
+    }
+    expect(row()).toMatchObject({ fetch_state: "failed" });
+    // The save happened after `before`, so the page was asked for no sooner than a second after it.
+    expect(asked - before).toBeGreaterThanOrEqual(1000);
+  });
+
+  it("with the hold turned off (0), its page is asked for at once", async () => {
+    const s = await start({ SAVE_HOLD_SECONDS: "0" });
+    await saveLink(s);
+    for (let waited = 0; row()?.fetch_state === "pending" && waited < 15_000; waited += 25) await new Promise((r) => setTimeout(r, 25));
+    expect(row()).toMatchObject({ fetch_state: "failed" });
+  });
+});
+
 // core#72: removing archived items cannot be undone, so a value of ARCHIVE_RETENTION_DAYS that is not a whole
 // number of days above zero turns nothing on, and the server says so once, when it starts.
 describe("ARCHIVE_RETENTION_DAYS at the start", () => {

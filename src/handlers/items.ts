@@ -19,7 +19,7 @@ import {
   countStatement,
   defaultSite,
   endsAt,
-  fetchItemContent,
+  fetchAfterHold,
   ITEM_FROM,
   ITEM_SELECT,
   itemView,
@@ -383,8 +383,9 @@ async function save(cx: Cx, answer: Answer): Promise<Result> {
     throw e;
   }
   if (fetchNeeded) {
-    // The answer does not wait for the page. Cron picks the item up if this never finishes.
-    const job = fetchItemContent(env, { id, user_id: user.id, url: b.url!, title, title_from: clientTitle ? "client" : "derived", body: text || null }).catch(() => {});
+    // The answer does not wait for the page, and the page is not asked for until the hold is over: an item deleted
+    // before that never had its address sent anywhere (core#141). Cron picks the item up if this never finishes.
+    const job = fetchAfterHold(env, { id, user_id: user.id, url: b.url!, title, title_from: clientTitle ? "client" : "derived", body: text || null }, t).catch(() => {});
     if (cx.exec) cx.exec.waitUntil(job);
   }
   return saved;
@@ -775,12 +776,18 @@ export const deleteItem: Handler = async (cx) => {
   if ((cx.env.DELETE_COPIES_ON_USER_DELETE ?? "true") !== "false") {
     const files = await filesOfItem(cx.env, item);
     await cx.env.DB.batch(purgeItemStatements(cx.env, cx.user!.id, item.id));
-    for (const file of files) await deleteIfUnreferenced(cx.env, cx.user!.id, file);
-    // The row is gone, so the minute job could never find the job again: the runner is told now.
-    if (item.fetch_job) {
-      const cancel = cancelJob(cx.env, item.fetch_job);
-      if (cx.exec) cx.exec.waitUntil(cancel);
-      else await cancel;
+    try {
+      for (const file of files) await deleteIfUnreferenced(cx.env, cx.user!.id, file);
+      // The row is gone, so the minute job could never find the job again: the runner is told now.
+      if (item.fetch_job) {
+        const cancel = cancelJob(cx.env, item.fetch_job);
+        if (cx.exec) cx.exec.waitUntil(cancel);
+        else await cancel;
+      }
+    } finally {
+      // The row is deleted and overwritten, but the pages it was first written to are still in the database's log.
+      // Last, and whatever became of the files: this only asks, and the answer is not kept waiting (core#141).
+      cx.env.EMPTY_LOG?.();
     }
   } else {
     // The copy is kept out of sight and cleaned up later by archive_retention_days.
