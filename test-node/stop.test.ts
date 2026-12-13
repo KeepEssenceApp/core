@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { build } from "esbuild";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { LIMITS } from "../src/env";
 import { NodeD1Database } from "../src/node/d1";
 
 const ADMIN = "stop-test-admin-secret";
@@ -200,6 +201,85 @@ describe("SIGTERM while requests keep coming", () => {
     expect(exit.at - signalled).toBeLessThan(WELL_BEFORE_THE_CUT);
     expect(s.out()).not.toContain("still being answered");
     expect(s.items()).toBe(1);
+  });
+
+  // core#155: step 3 of the stop (src/node/server.ts), the connections that become idle after it began. The
+  // response here had begun before the signal, so it could not be told `Connection: close`; once it is written its
+  // connection is one that nobody sends on again, and no other step closes it: without step 3 it stays until
+  // Node's keep-alive time is over (5 s, and a second on top), and the process with it.
+  // What makes the response span the signal: it is the export of an account that holds some 33 MB of text, and the
+  // caller reads its head and then nothing. A connection that is not read keeps a few MB in the system's buffers
+  // at the most (measured on macOS: under 3 MB; the default limits of Linux are 4 MB for what is sent and 6 MB for
+  // what is received), so the server cannot have written the whole of it when the signal comes, whatever the
+  // machine. The case checks that itself: the process is still there after the stop began, which it would not be
+  // had the response been over. The only time the case looks at is the last one: about 0.1 s with step 3, 6 s without.
+  it("a response that had begun before the signal is written to its end, and its connection, on which nothing more is sent, is closed within a second", async () => {
+    const s = await start();
+    let gone = false;
+    void s.exited.then(() => (gone = true));
+    // 56 texts, each as long as a text may be, three bytes a character: 33.6 MB in the export.
+    for (let i = 0; i < 56; i++) {
+      const r = await fetch(`${s.base}/v1/items`, {
+        method: "POST", headers: { ...s.auth, ...json, "idempotency-key": `export-text-${i}` },
+        body: JSON.stringify({ kind: "text", text: `${i} `.padEnd(LIMITS.text_max_chars, "字") }),
+      });
+      expect(r.status).toBe(201);
+      await r.text();
+    }
+
+    const socket = connect(s.port, "127.0.0.1");
+    const got: Buffer[] = [];
+    let headEnd = -1;
+    let lastByte = 0;
+    let closed = 0;
+    socket.on("error", () => {});
+    socket.on("data", (chunk: Buffer) => {
+      got.push(chunk);
+      lastByte = Date.now();
+      if (headEnd < 0) {
+        headEnd = Buffer.concat(got).indexOf("\r\n\r\n");
+        if (headEnd >= 0) socket.pause(); // the head is here: from now on nothing is read
+      }
+    });
+    const ended = new Promise<void>((done) => socket.on("close", () => ((closed = Date.now()), done())));
+    socket.write(`GET /v1/export HTTP/1.1\r\nhost: 127.0.0.1\r\nauthorization: ${s.auth.authorization}\r\n\r\n`);
+    for (let waited = 0; headEnd < 0 && waited < 10_000; waited += 10) await new Promise((r) => setTimeout(r, 10));
+    const head = Buffer.concat(got).subarray(0, Math.max(headEnd, 0)).toString().toLowerCase();
+    expect(head).toMatch(/^http\/1\.1 200 /);
+    // The response began before the stop: it does not say that its connection ends with it.
+    expect(head).not.toContain("\r\nconnection: close");
+
+    s.server.kill("SIGTERM");
+    for (let waited = 0; !s.out().includes("SIGTERM: stopping") && waited < 10_000; waited += 10) await new Promise((r) => setTimeout(r, 10));
+    expect(s.out()).toContain("SIGTERM: stopping");
+    // The stop has begun and waits for this response: the process is there, and the connection is open.
+    await new Promise((r) => setTimeout(r, 300));
+    expect({ gone, closed }).toEqual({ gone: false, closed: 0 });
+
+    // Now the caller reads to the end, and sends nothing.
+    socket.resume();
+    await ended;
+    const exit = await s.exited;
+
+    // The whole response arrived: its chunks, one after the other, up to the one of length 0 that ends it.
+    const all = Buffer.concat(got);
+    let at = headEnd + 4;
+    let body = 0;
+    let whole = false;
+    while (!whole && at < all.length) {
+      const line = all.indexOf("\r\n", at);
+      if (line < 0) break;
+      const size = Number.parseInt(all.subarray(at, line).toString(), 16);
+      if (!Number.isFinite(size)) break;
+      whole = size === 0 && line + 4 === all.length;
+      body += size;
+      at = line + 2 + size + 2;
+    }
+    expect({ whole, body: body > 30_000_000 }).toEqual({ whole: true, body: true });
+    // And the server closed the connection right after the last byte of it: nobody else was there to do it.
+    expect(closed - lastByte).toBeLessThan(1000);
+    expect(exit).toMatchObject({ status: 0, signal: null });
+    expect(s.out()).not.toContain("still being answered");
   });
 });
 
