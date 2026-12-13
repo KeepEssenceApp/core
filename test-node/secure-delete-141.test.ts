@@ -514,9 +514,13 @@ describe("core#141: the server process empties the log after a delete", () => {
     const ids = [await s.save(`${COPIED} is what was copied.`, "log-emptied-1"), await s.save(LONG, "log-emptied-2")];
     expect(holds(`${s.path}-wal`, COPIED)).toBe(true);
     for (const id of ids) expect(await s.remove(id)).toBe(204);
-    await until(() => !onDisk(s.path, COPIED), 5000, "the log to be emptied");
+    // The emptying comes after the answer, and it is two steps: the log is folded into the file, then cut to
+    // nothing. Between the two the words are in neither file while the log still has its length, so this waits
+    // for the cut, not for the words to be gone. (Waiting for the words, one run in four on the CI machine looked
+    // in between and found the log 86552 bytes long: what the second delete alone had written.)
+    await until(() => statSync(`${s.path}-wal`).size === 0, 5000, "the log to be emptied after the last delete");
     expect(s.running()).toBe(true);
-    expect(statSync(`${s.path}-wal`).size).toBe(0);
+    expect(onDisk(s.path, COPIED)).toBe(false);
     expect(onDisk(s.path, "go on and on")).toBe(false);
     expect(holds(s.path, "A note about tea that stays.")).toBe(true);
     expect(s.owed()).toBe(0);
@@ -544,7 +548,10 @@ describe("core#141: the server process empties the log after a delete", () => {
     }
     // Nothing happens before the minute begins; then the timer does it.
     await sleep(60_000 - (Date.now() % 60_000) + 500);
-    await until(() => s.owed() === 0, 10_000, "the server's timer to empty the log");
+    // Read off what the server says, not off the database: a look into the database at the wrong moment would
+    // itself be a reader in the way, and the emptying would then be a minute later.
+    await until(() => /^the log beside the database is emptied /m.test(s.out()), 10_000, "the server's timer to empty the log");
+    expect(s.owed()).toBe(0);
     expect(onDisk(s.path, COPIED)).toBe(false);
     expect(onDisk(s.path, "go on and on")).toBe(false);
     expect(s.out()).toMatch(/^the log beside the database is emptied \(owed since \d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z\)$/m);
