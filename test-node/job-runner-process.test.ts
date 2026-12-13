@@ -295,10 +295,10 @@ describe("what keeps the worker from starting", () => {
     expect(wrong.out()).toContain('ROLE is "wroker": it has to be all, api or worker');
   });
 
-  it("each ROLE writes with synchronous FULL (2); the scheduled work runs for all and worker, not for api", async () => {
+  it("each ROLE writes with synchronous FULL (2) and secure_delete on; the scheduled work runs for all and worker, not for api", async () => {
     const roles = ["all", "api", "worker"];
     const servers = await Promise.all(roles.map((role) => start({ ROLE: role }, join(top, role))));
-    for (const [i, s] of servers.entries()) expect(s.out(), roles[i]).toMatch(/database \S+: journal_mode wal, synchronous 2\n/);
+    for (const [i, s] of servers.entries()) expect(s.out(), roles[i]).toMatch(/database \S+: journal_mode wal, synchronous 2, secure_delete 1\n/);
     // The scheduled work claims its minute in core_state when the minute begins.
     const wait = 60_000 - (Date.now() % 60_000) + 2500;
     await sleep(wait);

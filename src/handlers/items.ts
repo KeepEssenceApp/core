@@ -19,7 +19,7 @@ import {
   countStatement,
   defaultSite,
   endsAt,
-  fetchItemContent,
+  fetchAfterHold,
   ITEM_FROM,
   ITEM_SELECT,
   itemView,
@@ -383,8 +383,9 @@ async function save(cx: Cx, answer: Answer): Promise<Result> {
     throw e;
   }
   if (fetchNeeded) {
-    // The answer does not wait for the page. Cron picks the item up if this never finishes.
-    const job = fetchItemContent(env, { id, user_id: user.id, url: b.url!, title, title_from: clientTitle ? "client" : "derived", body: text || null }).catch(() => {});
+    // The answer does not wait for the page, and the page is not asked for until the hold is over: an item deleted
+    // before that never had its address sent anywhere (core#141). Cron picks the item up if this never finishes.
+    const job = fetchAfterHold(env, { id, user_id: user.id, url: b.url!, title, title_from: clientTitle ? "client" : "derived", body: text || null }, t).catch(() => {});
     if (cx.exec) cx.exec.waitUntil(job);
   }
   return saved;

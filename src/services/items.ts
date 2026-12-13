@@ -1,6 +1,6 @@
 // Items: saving helpers, the views the reading clients get, counts, and the page fetch result.
 import { CONTRACT } from "../generated/contract";
-import { DAY, MINUTE, now } from "../clock";
+import { DAY, MINUTE, now, SECOND } from "../clock";
 import { LIMITS, num, type Env } from "../env";
 import type { Lang } from "../errors";
 import { localDay } from "../time";
@@ -218,6 +218,40 @@ function pageTitle(page: { title: string; site: string }, item: { url: string | 
 function readTitle(page: { title: string; heading?: string; site: string; text: string }, item: { url: string | null; title: string }): string {
   const fromBody = page.heading ? pageTitle({ title: page.heading, site: page.site }, item) : "";
   return pageTitle(page, item) || fromBody || firstSentence(page.text) || item.title;
+}
+
+/**
+ * How long after an item is saved nothing of it leaves the core, in milliseconds (core#141). What was saved may be
+ * a password that was on the clipboard, and the person takes it back with "undo" in the seconds after: until this
+ * time is over the item's page is not asked for (no fetcher, no reader service, no runner is given the address:
+ * the save's own fetch waits, and the minute job takes an item no sooner), and no assistant is handed the item
+ * (claimWork, which the built-in assistants and the connected ones both go through, passes it by). An item deleted
+ * within this time was therefore never anywhere but here. After it the item goes on as it always did; deleting it
+ * later removes it just the same, but its address or its words may have been sent out by then.
+ *
+ * Not held: what the person does with the item themselves in those seconds (asks a question about it, opens it on
+ * another device), and an assistant the person connected reading their list.
+ */
+export function saveHold(env: Env): number {
+  return Math.max(0, num(env.SAVE_HOLD_SECONDS, 10)) * SECOND;
+}
+
+/**
+ * The page of a link that was just saved, asked for once the hold is over. After the wait the row is read again:
+ * an item that is gone (deleted, the "undo" of the save) or no longer waiting for its page is not fetched, and its
+ * address goes nowhere. A process that stops during the wait leaves the item `pending`, and the minute job takes it:
+ * the server's own wait (env.WAIT) is ended by a stop and rejects, which ends this without a fetch.
+ */
+export async function fetchAfterHold(env: Env, item: Pick<ItemRow, "id" | "user_id" | "url" | "title" | "title_from" | "body">, savedAt: number): Promise<void> {
+  const wait = savedAt + saveHold(env) - now();
+  if (wait > 0) {
+    await (env.WAIT ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms))))(wait);
+    const still = await env.DB.prepare("SELECT 1 AS there FROM items WHERE id = ? AND user_id = ? AND fetch_state = 'pending' AND archived_at IS NULL")
+      .bind(item.id, item.user_id)
+      .first<{ there: number }>();
+    if (!still) return;
+  }
+  await fetchItemContent(env, item);
 }
 
 /**

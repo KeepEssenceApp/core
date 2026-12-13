@@ -176,7 +176,7 @@ describe("the server", () => {
     });
   }
   /** What the server read back from its own connection when it started. */
-  const reported = (out: string) => /^database (.+): journal_mode (\w+), synchronous (\d+)$/m.exec(out)?.slice(1);
+  const reported = (out: string) => /^database (.+): journal_mode (\w+), synchronous (\d+), secure_delete (\d+)$/m.exec(out)?.slice(1);
   const invite = async (base: string, email: string) =>
     (await fetch(`${base}/admin/invites`, {
       method: "POST", headers: { "content-type": "application/json", authorization: "Bearer durability-test-admin-secret" }, body: JSON.stringify({ email }),
@@ -185,7 +185,7 @@ describe("the server", () => {
   it("once started, has synchronous = 2 on the connection it serves from", async () => {
     const data = join(top, "data");
     const one = await start(data);
-    expect(reported(one.out)).toEqual([join(data, "core.sqlite"), "wal", "2"]);
+    expect(reported(one.out)).toEqual([join(data, "core.sqlite"), "wal", "2", "1"]);
     expect(await invite(one.base, "ann@example.com")).toBe(201);
   });
 
@@ -193,8 +193,8 @@ describe("the server", () => {
     const data = join(top, "data");
     const one = await start(data);
     const two = await start(data);
-    expect(reported(one.out)).toEqual([join(data, "core.sqlite"), "wal", "2"]);
-    expect(reported(two.out)).toEqual([join(data, "core.sqlite"), "wal", "2"]);
+    expect(reported(one.out)).toEqual([join(data, "core.sqlite"), "wal", "2", "1"]);
+    expect(reported(two.out)).toEqual([join(data, "core.sqlite"), "wal", "2", "1"]);
     expect(await invite(one.base, "ann@example.com")).toBe(201);
     expect(await invite(two.base, "bob@example.com")).toBe(201);
     expect(await invite(one.base, "cat@example.com")).toBe(201);

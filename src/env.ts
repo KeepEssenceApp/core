@@ -42,6 +42,12 @@ export interface Env {
   ASK_CONTENT_CHARS?: string;
   BODY_MAX_CHARS?: string;
   SAVE_RATE_PER_MINUTE?: string;
+  /**
+   * For how many seconds after an item is saved nothing of it leaves the core: its page is not asked for, and no
+   * assistant, built in or connected, is handed it (default 10; 0 turns the wait off). An item deleted within them
+   * was never sent anywhere (core#141). See saveHold() in services/items.ts.
+   */
+  SAVE_HOLD_SECONDS?: string;
   PUBLIC_RATE_PER_10_MIN?: string;
   DELETE_COPIES_ON_USER_DELETE?: string;
   ARCHIVE_RETENTION_DAYS?: string;
@@ -73,6 +79,12 @@ export interface Env {
 
   /** Tests only: replaces every outbound request (pages, model, push, mail, client metadata). */
   OUTBOUND?: (input: string, init?: RequestInit) => Promise<Response>;
+  /**
+   * The wait before the page of a link that was just saved is asked for (SAVE_HOLD_SECONDS). Not a setting: the
+   * Node server gives one that a stop ends (rejected: the page is then left to the minute job), tests give their
+   * own, and without one it is a timer.
+   */
+  WAIT?: (ms: number) => Promise<void>;
 }
 
 export const LIMITS = CONTRACT.limits as {

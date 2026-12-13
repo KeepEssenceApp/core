@@ -44,6 +44,7 @@ ANALYSIS_PER_USER_PER_DAY = "200"
 DIGEST_PER_USER_PER_DAY = "1"
 BODY_MAX_CHARS = "100000"         # stored page text
 SAVE_RATE_PER_MINUTE = "120"      # per device
+SAVE_HOLD_SECONDS = "0"           # off in the tests (their clock stands still); the tests about the hold set it
 PUBLIC_RATE_PER_10_MIN = "30"     # per IP hash, per public endpoint
 DELETE_COPIES_ON_USER_DELETE = "true"
 ARCHIVE_RETENTION_DAYS = ""       # empty: keep archived items

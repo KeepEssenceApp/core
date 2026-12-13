@@ -188,6 +188,15 @@ export class NodeD1Database {
       // file directly, like settleDatabase below, write with).
       db.exec("PRAGMA synchronous = FULL");
     }
+    // What a DELETE takes out, and what an UPDATE replaces, is overwritten with zeros in the file as it is removed
+    // (core#141). Without this the bytes stay in the pages SQLite has freed until something else happens to be
+    // written over them, and a backup copies pages as they are: an item its owner deleted (the "undo" of a save:
+    // what was saved may be a password) would travel on in every backup of the database. Like `synchronous`, the
+    // setting belongs to the connection and not to the file: every connection that deletes says it for itself. No
+    // VACUUM is involved and nothing already in the file is rewritten: what was freed before this was set stays as
+    // it is until its page is used again. The log is another matter: the pages a row was first written to stay in
+    // `-wal` until the log is next folded in and written over (see docs/pitfalls.md).
+    db.exec("PRAGMA secure_delete = ON");
     this.#cache.clear();
     this.#counters = db.prepare("SELECT total_changes() AS total, last_insert_rowid() AS rowid");
     this.#changes = db.prepare("SELECT changes() AS n");
@@ -209,6 +218,11 @@ export class NodeD1Database {
   durability(): { journalMode: string; synchronous: number } {
     const one = (sql: string) => Object.values(this.#db.prepare(sql).get() ?? {})[0];
     return { journalMode: String(one("PRAGMA journal_mode")), synchronous: Number(one("PRAGMA synchronous")) };
+  }
+
+  /** Whether what this connection deletes is overwritten in the file as it goes (`PRAGMA secure_delete`), as SQLite reports it. */
+  secureDelete(): boolean {
+    return Number(Object.values(this.#db.prepare("PRAGMA secure_delete").get() ?? {})[0]) === 1;
   }
 
   /**

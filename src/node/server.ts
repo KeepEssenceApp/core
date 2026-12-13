@@ -52,7 +52,7 @@ const SETTINGS = [
   "APP_ORIGIN", "PUBLIC_ORIGIN", "ALLOWED_ORIGINS", "ALLOW_HTTP", "LLM_BASE_URL", "LLM_MODEL", "LLM_MODEL_TRIAGE",
   "LLM_MODEL_WORKER", "LLM_EFFORT_TRIAGE", "LLM_EFFORT_WORKER", "TRIAGE_BATCH", "TRIAGE_USERS_PER_RUN",
   "ANALYSIS_BATCH", "ANALYSIS_BUDGET_MS", "ANALYSIS_USERS_PER_RUN", "ANALYSIS_PER_USER_PER_DAY",
-  "DIGEST_PER_USER_PER_DAY", "ASK_PER_USER_PER_DAY", "ASK_RATE_PER_MINUTE", "ASK_TIMEOUT_MS", "ASK_CONTENT_CHARS", "BODY_MAX_CHARS", "SAVE_RATE_PER_MINUTE", "PUBLIC_RATE_PER_10_MIN",
+  "DIGEST_PER_USER_PER_DAY", "ASK_PER_USER_PER_DAY", "ASK_RATE_PER_MINUTE", "ASK_TIMEOUT_MS", "ASK_CONTENT_CHARS", "BODY_MAX_CHARS", "SAVE_RATE_PER_MINUTE", "SAVE_HOLD_SECONDS", "PUBLIC_RATE_PER_10_MIN",
   "DELETE_COPIES_ON_USER_DELETE", "ARCHIVE_RETENTION_DAYS", "PAGE_FETCH_TIMEOUT_MS", "CORE_VERSION", "LLM_API_KEY",
   "ADMIN_SECRET", "SIGNING_KEY", "VAPID_PRIVATE_KEY", "VAPID_PUBLIC_KEY", "RESEND_API_KEY", "FEEDBACK_GITHUB_REPO",
   "FEEDBACK_GITHUB_TOKEN", "EMAIL_FROM", "JOBS",
@@ -80,7 +80,7 @@ const applied = applyMigrations(db, readMigrations(resolve(process.env.MIGRATION
 if (applied.length > 0) console.log(`migrations applied: ${applied.join(", ")}`);
 // Read back from the connection the requests are served on, not repeated from the code that set it.
 const durability = db.durability();
-console.log(`database ${database}: journal_mode ${durability.journalMode}, synchronous ${durability.synchronous}`);
+console.log(`database ${database}: journal_mode ${durability.journalMode}, synchronous ${durability.synchronous}, secure_delete ${db.secureDelete() ? 1 : 0}`);
 
 const env: Env = { DB: db as unknown as D1Database, FILES: openFiles(process.env.FILES_DIR || join(dataDir, "files")) };
 if (process.env.WEB_DIR) {
@@ -112,6 +112,24 @@ const trustedProxy = process.env.TRUSTED_PROXY === "1";
 // The responses being written, from the request's arrival until the response is finished or its connection gone.
 const answering = new Set<ServerResponse>();
 let stopping = false;
+// The wait before the page of a link that was just saved is asked for (SAVE_HOLD_SECONDS, core#141). A stop ends
+// every such wait at once and the page is then not asked for: the item stays `pending`, and the minute job of the
+// next process takes it. Without this a stop would sit out what is left of the hold, and the page fetch after it.
+const held = new Set<() => void>();
+env.WAIT = (ms) =>
+  new Promise<void>((over, ended) => {
+    const end = () => {
+      clearTimeout(waiting);
+      held.delete(end);
+      ended(new Error("stopping: the page is left to the next process"));
+    };
+    const waiting = setTimeout(() => {
+      held.delete(end);
+      over();
+    }, ms);
+    held.add(end);
+    if (stopping) end();
+  });
 /** The connection of this response is closed after it, and the peer told so: nothing more arrives on it. */
 function lastOnItsConnection(response: ServerResponse): void {
   if (!response.headersSent) response.setHeader("Connection", "close");
@@ -170,6 +188,8 @@ if (!server) {
 //   4. After STOP_REQUESTS_MS (default 10 s) the requests still being answered are cut off.
 //   5. The background work is waited for (model calls, the scheduled work that had started), the database is
 //      closed, exit status 0. Whoever stops the process decides how long that may take (compose: stop_grace_period).
+//      A link saved in the last seconds, whose page is not asked for yet (SAVE_HOLD_SECONDS), is not waited for:
+//      its wait ends with the signal, and the next process asks for the page.
 // The worker of the jobs table stops beside 1 to 4, from the same moment: it takes nothing more, what it is running
 // has STOP_JOBS_MS to end, and what is left then is given back (job-runner.ts). That is over before 4 is, so the
 // jobs never make a stop longer; step 5 does not wait for a job's handler.
@@ -189,6 +209,7 @@ async function stop(signal: string): Promise<void> {
   stopping = true;
   console.log(`${signal}: stopping`);
   clearTimeout(timer);
+  for (const end of [...held]) end();
   const jobsStopped = jobs?.stop(stopJobsMs);
   if (server) {
     const closed = new Promise<void>((done) => server.close(() => done()));
