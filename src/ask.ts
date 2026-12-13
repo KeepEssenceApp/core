@@ -11,7 +11,7 @@ import { now } from "./clock";
 import { num, type Env } from "./env";
 import { err } from "./errors";
 import { builtinActor } from "./services/accounts";
-import { signedDownloadUrl } from "./services/assets";
+import { signedFileUrl } from "./services/assets";
 import { displayTitle, fileOfItem, liveItem } from "./services/items";
 import { askModel, modelConfigured, type ContentBlock } from "./services/model";
 import { setting } from "./services/settings";
@@ -231,7 +231,8 @@ export async function askAboutItem(env: Env, user: UserRow, itemId: string, ques
   // A text file's content is the body; an older item gets it now (as for the analysis).
   const file = await fileOfItem(env, item);
   const canReadOriginal = readable(item, origin);
-  const block = !item.body?.trim() && !item.recognized_text?.trim() && item.asset_id && canReadOriginal ? fileBlock(file.type, await signedDownloadUrl(env, origin, user.id, item.asset_id)) : null;
+  // The address the model fetches an image or a PDF from names the file only, nothing of the account (core#146).
+  const block = !item.body?.trim() && !item.recognized_text?.trim() && item.asset_id && canReadOriginal ? fileBlock(file.type, await signedFileUrl(env, origin, item.asset_id)) : null;
   const left = await questionsLeft(env, user);
 
   const [analysis, queue] = await env.DB.batch<any>([

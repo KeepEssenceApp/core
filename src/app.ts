@@ -127,7 +127,7 @@ async function noteRefusedEarly(cx: Cx, e: unknown): Promise<void> {
 /** Routes the core serves that are not operations of the contract. Kept short and listed in one place. */
 export const EXTRA_ROUTES: { method: string; path: string; why: string }[] = [
   { method: "PUT", path: "/v1/uploads/{id}", why: "the signed upload address that POST /v1/assets hands out" },
-  { method: "GET", path: "/v1/downloads/{id}", why: "the signed download address that GET /v1/assets/{id} hands out" },
+  { method: "GET", path: "/v1/downloads/{id}", why: "the signed download addresses: the account's own that GET /v1/assets/{id} hands out, and a file's that the model and assistants are given" },
   // The operator (admin) interface: docs/admin-api.md. One list, in handlers/admin.ts.
   ...ADMIN_ROUTES.map((r) => ({ method: r.method, path: r.path, why: r.why })),
 ];

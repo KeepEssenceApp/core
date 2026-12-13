@@ -8,7 +8,7 @@ import { addDays, localDay, localToUtc } from "../time";
 import type { AssistantActor, AssistantRow, ItemRow, Step, UserRow, WorkKind } from "../types";
 import { iso, newId, parseJson, truncate } from "../util";
 import { getUser, listAssistants } from "./accounts";
-import { signedDownloadUrl } from "./assets";
+import { signedFileUrl } from "./assets";
 import { coveredItems, coversOf, digestDay, digestDue, type DigestRow } from "./digests";
 import { mismatchReason, wrongTotal } from "./digestcheck";
 import { countStatement, displayTitle, fileOfItem, liveItem, maxExpiryDays, namesOf, OPENING_CHARS, sharedText, signature, WAITING_STATES } from "./items";
@@ -796,6 +796,8 @@ export async function getContext(env: Env, actor: AssistantActor, itemId: string
   }
   const names = namesOf(await listAssistants(env, user.id, true));
   // A text file's content is the body; an older item gets it now. Images and PDFs are handed out as an address.
+  // That address, and the address of each of the item's pictures, names the file only and nothing of the account
+  // (signedFileUrl, core#146): the built-in analysis hands it on to the model, an assistant to whatever it runs on.
   const file = await fileOfItem(env, item);
   const analysis = await env.DB.prepare("SELECT * FROM analyses WHERE item_id = ? AND user_id = ?").bind(item.id, user.id).first<any>();
   if (queue && (purpose === "deep_read" || purpose === "deep_dive")) {
@@ -821,7 +823,7 @@ export async function getContext(env: Env, actor: AssistantActor, itemId: string
       recognized_text: item.recognized_text ?? null,
       video_state: item.video_state ?? null,
       content_unavailable: item.content_unavailable === 1,
-      asset_url: item.asset_id ? await signedDownloadUrl(env, origin, user.id, item.asset_id) : null,
+      asset_url: item.asset_id ? await signedFileUrl(env, origin, item.asset_id) : null,
       asset_type: file.type,
       // What the user had copied when saving the link, and the item's pictures (r7.7): neither is the page's.
       clip_text: item.clip_text ?? null,
@@ -833,7 +835,7 @@ export async function getContext(env: Env, actor: AssistantActor, itemId: string
           )
             .bind(user.id, item.id)
             .all<{ asset_id: string; content_type: string }>()
-        ).results.map(async (p) => ({ asset_type: p.content_type, asset_url: await signedDownloadUrl(env, origin, user.id, p.asset_id) })),
+        ).results.map(async (p) => ({ asset_type: p.content_type, asset_url: await signedFileUrl(env, origin, p.asset_id) })),
       ),
       saved_at: iso(item.created_at),
       // Not written out when there is none (`undefined` is left out of the JSON).
