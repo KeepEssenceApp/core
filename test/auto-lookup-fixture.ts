@@ -35,7 +35,7 @@ export const POST_ANSWER = {
         "source": "github",
         "reason": "文案说 2.1 万 Star，项目现在 21,340 star，很接近；项目名称、描述或话题里有 typesetting、layout；2026-06-01 创建，和文案「半年」一类的说法对得上；明显比第二个候选（example-org/another-repo）更符合",
         "confidence": 0.95,
-        "summary": "A typesetting tool that lays plain text out as pages ready for print.。README：Example Repo is an open-source typesetting tool: write plain text, get pages laid out for print. Most tools ask for a template first; this one reads the structure of the text and chooses the layout itself. Headings, notes and tables keep their place when the page size changes. It is a stand-in written for a test and stands for no real project…",
+        "summary": "A typesetting tool that lays plain text out as pages ready for print.。README：example-repo is an open-source typesetting tool: write plain text, get pages laid out for print. Most tools ask for a template first; this one reads the structure of the text and chooses the layout itself. Headings, notes and tables keep their place when the page size changes. It is a stand-in written for a test and stands for no real project…",
         "shown": true
       }
     ],
