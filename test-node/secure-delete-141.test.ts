@@ -16,7 +16,7 @@ import type { Env } from "../src/env";
 import { NodeD1Database, snapshotDatabase } from "../src/node/d1";
 import { LOG_OWED_KEY, logEmptier, type LogEmptier } from "../src/node/log";
 import { applyMigrations, readMigrations } from "../src/node/migrate";
-import { call, makeEnv, PNG, saveImage, saveText, signIn } from "../test/helpers";
+import { ADMIN as OPERATOR, call, makeEnv, PNG, saveImage, saveText, signIn } from "../test/helpers";
 
 const COPIED = "quartz zebra umbrella seven";
 /** Too long for the row's own page: SQLite keeps the rest in pages of their own, and a delete frees those whole. */
@@ -254,6 +254,55 @@ describe("core#141: after a user's delete the log beside the database file is em
     expect(s.asked.length).toBe(1);
   });
 
+  it("the user deleting their own account asks for it as well, and so does the operator deleting one: neither file holds what the account had saved", async () => {
+    const s = service("as the service sets it");
+    const bob = await signIn(s.env, "bob@example.com");
+    const kept = await saveText(s.env, bob.token, "A note about tea that stays.");
+    for (const by of ["the user", "the operator"] as const) {
+      const ann = await signIn(s.env);
+      await saveText(s.env, ann.token, `${COPIED} is what was copied.`);
+      await saveText(s.env, ann.token, LONG);
+      expect(holds(s.wal, COPIED), by).toBe(true);
+      const answer =
+        by === "the user"
+          ? await call(s.env, "DELETE", "/v1/account", { token: ann.token, body: { confirm_email: ann.email } })
+          : await call(s.env, "DELETE", `/admin/users/${ann.userId}`, { token: OPERATOR, body: { confirm_email: ann.email } });
+      expect(answer.status, by).toBe(204);
+      // The answer is here; asked for once, and not done yet.
+      expect(s.asked.length, by).toBe(1);
+      expect(holds(s.wal, COPIED), by).toBe(true);
+      s.comeRound();
+      expect(statSync(s.wal).size, by).toBe(0);
+      for (const word of [COPIED, "go on and on"]) expect(onDisk(s.path, word), `${by}: ${word}`).toBe(false);
+      expect(s.database.execute("SELECT email FROM users", []).results, by).toEqual([{ email: "bob@example.com" }]);
+    }
+    // The other account's is there.
+    expect(holds(s.path, "A note about tea that stays.")).toBe(true);
+    expect((await call(s.env, "GET", `/v1/items/${kept}`, { token: bob.token })).status).toBe(200);
+    expect(s.said).toEqual([]);
+  });
+
+  it("an account's delete that is cut short after its rows are gone (the files do not answer) asks for it too", async () => {
+    const s = service("as the service sets it");
+    const ann = await signIn(s.env);
+    await saveText(s.env, ann.token, LONG);
+    const files = new Proxy(s.env.FILES, {
+      get(target, key) {
+        if (key === "list") return async () => Promise.reject(new Error("the disk does not answer"));
+        const value = Reflect.get(target, key);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const answer = await call({ ...s.env, FILES: files }, "DELETE", "/v1/account", { token: ann.token, body: { confirm_email: ann.email } });
+    expect(answer.status).toBe(500);
+    // The account is still there, to be deleted again; its items are gone, and the log is asked to be emptied.
+    expect(s.database.execute("SELECT count(*) AS n FROM users", []).results).toEqual([{ n: 1 }]);
+    expect(s.database.execute("SELECT count(*) AS n FROM items", []).results).toEqual([{ n: 0 }]);
+    expect(s.asked.length).toBe(1);
+    s.comeRound();
+    expect(onDisk(s.path, COPIED)).toBe(false);
+  });
+
   it("with another connection reading at the time of the delete it is not done then, and nobody waits: it is written down, and the scheduled work does it in a later minute, once the reader is done", async () => {
     const s = service("as the service sets it");
     const ann = await signIn(s.env);
@@ -459,8 +508,8 @@ describe("core#141: the server process empties the log after a delete", () => {
     throw new Error(`waited ${ms} ms in vain for ${name}`);
   }
 
-  /** A server on a new data directory, with a signed-in user. */
-  async function start(settings: Record<string, string> = {}) {
+  /** The server process on the data directory of this test: started, and listening. */
+  async function launch(settings: Record<string, string> = {}) {
     const child = spawn(process.execPath, [join(dist, "server.mjs")], {
       env: {
         PATH: process.env.PATH ?? "", DATA_DIR: join(top, "data"), PORT: "0",
@@ -476,7 +525,21 @@ describe("core#141: the server process empties the log after a delete", () => {
     let gone = false;
     child.on("close", () => (gone = true));
     await until(() => gone || /listening on http:\/\/[^:]+:\d+/.test(out), 15_000, "the server to listen");
-    const base = `http://127.0.0.1:${/listening on http:\/\/[^:]+:(\d+)/.exec(out)?.[1]}`;
+    return {
+      base: `http://127.0.0.1:${/listening on http:\/\/[^:]+:(\d+)/.exec(out)?.[1]}`,
+      out: () => out,
+      running: () => !gone,
+      /** As `kill -9` does it: nothing of the process runs after this. */
+      killed: async () => {
+        child.kill("SIGKILL");
+        await until(() => gone, 5000, "the killed server to be gone");
+      },
+    };
+  }
+
+  /** A server on a new data directory, with a signed-in user. */
+  async function start(settings: Record<string, string> = {}) {
+    const { base, out, running, killed } = await launch(settings);
     const post = async (path: string, headers: Record<string, string>, body: unknown) => {
       const r = await fetch(base + path, { method: "POST", headers, body: JSON.stringify(body) });
       const text = await r.text();
@@ -491,8 +554,9 @@ describe("core#141: the server process empties the log after a delete", () => {
     const path = join(top, "data", "core.sqlite");
     return {
       path,
-      out: () => out,
-      running: () => !gone,
+      out,
+      running,
+      killed,
       save: async (text: string, key: string) => (await post("/v1/items", { ...auth, ...json, "idempotency-key": key }, { kind: "text", text })).item_id!,
       remove: async (id: string) => (await fetch(`${base}/v1/items/${id}`, { method: "DELETE", headers: auth })).status,
       /** As another process reads it. */
@@ -561,4 +625,36 @@ describe("core#141: the server process empties the log after a delete", () => {
     expect(s.out()).toMatch(/^the log beside the database is emptied \(owed since \d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z\)$/m);
     expect(s.running()).toBe(true);
   }, 100_000);
+
+  it("a process killed right after a delete, before its log was emptied: the process started in its place empties the log as it starts, with no delete and no scheduled work", async () => {
+    // No scheduled work in either process: what empties the log below is neither a timer nor a later delete.
+    const first = await start({ CRON: "0" });
+    await first.save("A note about tea that stays.", "log-start-kept");
+    const id = await first.save(LONG, "log-start-1");
+    // The reader is only what makes this the same on every run: with it in the way the log is certainly not emptied
+    // in the milliseconds between the answer and the kill.
+    const reader = new DatabaseSync(first.path, { readOnly: true });
+    try {
+      reader.exec("BEGIN");
+      expect(reader.prepare("SELECT count(*) AS n FROM items").get()).toEqual({ n: 2 });
+      expect(await first.remove(id)).toBe(204);
+      await first.killed();
+      reader.exec("COMMIT");
+    } finally {
+      reader.close();
+    }
+    // The item is deleted, and what the killed process left on the disk still has its words. Whether it got as far
+    // as writing down that the log is owed is not asked: with no scheduled work nobody would read that either.
+    expect(onDisk(first.path, COPIED)).toBe(true);
+    expect(statSync(`${first.path}-wal`).size).toBeGreaterThan(0);
+
+    const second = await launch({ CRON: "0" });
+    // The cut, then the words (see the first case of this group).
+    await until(() => statSync(`${first.path}-wal`).size === 0, 5000, "the log to be emptied by the process that starts");
+    expect(onDisk(first.path, COPIED)).toBe(false);
+    expect(onDisk(first.path, "go on and on")).toBe(false);
+    expect(holds(first.path, "A note about tea that stays.")).toBe(true);
+    expect(second.out()).not.toMatch(/the log beside the database/);
+    expect(second.running()).toBe(true);
+  });
 });

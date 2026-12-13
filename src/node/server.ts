@@ -136,6 +136,10 @@ env.WAIT = (ms) =>
 // connection is in the way it is written down, and the timer below tries at every minute until it is done.
 const log = logEmptier(db);
 env.EMPTY_LOG = log.afterDelete;
+// And once as the process starts: one that was killed in the milliseconds after a delete emptied nothing and wrote
+// nothing down, and whatever is started in its place is the one that comes back for it. Like after a delete: not
+// done while another connection is in the way (the other process of an upgrade), written down, and done by the timer.
+log.afterDelete();
 /** The connection of this response is closed after it, and the peer told so: nothing more arrives on it. */
 function lastOnItsConnection(response: ServerResponse): void {
   if (!response.headersSent) response.setHeader("Connection", "close");

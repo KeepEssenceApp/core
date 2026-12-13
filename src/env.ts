@@ -86,10 +86,10 @@ export interface Env {
    */
   WAIT?: (ms: number) => Promise<void>;
   /**
-   * Called after a user's delete has been committed (core#141): asks that the log beside the database file, which
-   * still holds the pages the item was first written to, be emptied. Not a setting: the Node server gives it
-   * (src/node/log.ts). It returns at once and the answer does not wait for the work. Without one nothing is done:
-   * on Workers there is no log file of ours to empty.
+   * Called after a user's delete has been committed, of one item or of the whole account (core#141): asks that the
+   * log beside the database file, which still holds the pages the rows were first written to, be emptied. Not a
+   * setting: the Node server gives it (src/node/log.ts). It returns at once and the answer does not wait for the
+   * work. Without one nothing is done: on Workers there is no log file of ours to empty.
    */
   EMPTY_LOG?: () => void;
 }

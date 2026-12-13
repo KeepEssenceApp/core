@@ -21,7 +21,8 @@
 // What is left: from the delete until the log is emptied (normally a few milliseconds; with a reader in the way,
 // until the next minute after it has finished), a copy of the whole data directory taken past the service still
 // has the words (docs/pitfalls.md). A process that is killed in exactly that time, before it could write the row,
-// leaves nothing owed; the log is then emptied by the next delete, or when the last process stops.
+// leaves nothing owed; the log is then emptied by the process started after it, which asks for it once as it
+// starts (server.ts), and failing that by the next delete, or when the last process stops.
 import { randomBytes } from "node:crypto";
 import type { NodeD1Database } from "./d1";
 
@@ -29,7 +30,7 @@ import type { NodeD1Database } from "./d1";
 export const LOG_OWED_KEY = "log.empty_owed";
 
 export interface LogEmptier {
-  /** After a user's delete has been committed. Returns at once; the log is emptied once the caller has answered. */
+  /** After a user's delete has been committed, and once as the server starts. Returns at once; the log is emptied once the caller has answered. */
   afterDelete(): void;
   /** The scheduled work's part: empties the log if that is owed. False while it is still owed. */
   again(): boolean;
