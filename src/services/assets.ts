@@ -1,5 +1,6 @@
 // Files in R2. Upload and download addresses point at the core itself and are signed with
-// SIGNING_KEY (HMAC-SHA-256); an upload address is locked to its byte count and type.
+// SIGNING_KEY (HMAC-SHA-256); an upload address is locked to its byte count and type. There are two download
+// addresses: the account's own (it names the account) and a file's (it does not: for the model and assistants).
 import { HOUR, MINUTE, now } from "../clock";
 import { LIMITS, signingKey, type Env } from "../env";
 import { hmacHex, safeEqual, truncate } from "../util";
@@ -39,6 +40,11 @@ export async function verifyUpload(env: Env, asset: AssetRow, exp: string | null
   return safeEqual(sig, await hmacHex(signingKey(env), uploadMessage(asset, e)));
 }
 
+/**
+ * The download address the account's own client gets (GET /v1/assets/{id}): it names the account (`u`), and the
+ * signature is over the account, the file and the time. Only ever handed to a client signed in to that account:
+ * never to the model or to an assistant (signedFileUrl is for those).
+ */
 export async function signedDownloadUrl(env: Env, origin: string, userId: string, assetId: string): Promise<string> {
   const expires = now() + DOWNLOAD_MINUTES * MINUTE;
   const sig = await hmacHex(signingKey(env), `dl|${userId}|${assetId}|${expires}`);
@@ -49,6 +55,34 @@ export async function verifyDownload(env: Env, userId: string, assetId: string, 
   const e = Number(exp);
   if (!sig || !Number.isFinite(e) || e <= now()) return false;
   return safeEqual(sig, await hmacHex(signingKey(env), `dl|${userId}|${assetId}|${e}`));
+}
+
+/**
+ * What a file address is signed over: the file and the time it ends, and nothing of the account. It starts with a
+ * word of its own, so it is never the message of the account's address (`dl|…`) or of an upload (`up|…`): a
+ * signature made for one kind of address does not pass for another.
+ */
+function fileMessage(assetId: string, exp: number): string {
+  return `dlf|${assetId}|${exp}`;
+}
+
+/**
+ * The download address of one file for someone outside the account's own clients (core#146): the model that is
+ * shown an image or a PDF, and an assistant that asks for an item's context. Nothing in it names the account: the
+ * file's id, when it ends, and a signature over those two. It is good for that one file and for the same five
+ * minutes as the account's own address; a file's id belongs to one account for good, so it cannot reach a file of
+ * anyone else.
+ */
+export async function signedFileUrl(env: Env, origin: string, assetId: string): Promise<string> {
+  const expires = now() + DOWNLOAD_MINUTES * MINUTE;
+  const sig = await hmacHex(signingKey(env), fileMessage(assetId, expires));
+  return `${origin}/v1/downloads/${assetId}?exp=${expires}&sig=${sig}`;
+}
+
+export async function verifyFileDownload(env: Env, assetId: string, exp: string | null, sig: string | null): Promise<boolean> {
+  const e = Number(exp);
+  if (!sig || !Number.isFinite(e) || e <= now()) return false;
+  return safeEqual(sig, await hmacHex(signingKey(env), fileMessage(assetId, e)));
 }
 
 /** File types the core reads itself: their text becomes the item's body. */

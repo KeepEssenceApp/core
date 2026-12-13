@@ -101,7 +101,8 @@ describe("QA #20: uploaded files are read, and a failing analysis stops after th
     expect([...byTitle.keys()].sort()).toEqual(["Paper.pdf", "Photo", "Screenshot"]);
     const shot = byTitle.get("Screenshot");
     expect(shot).toHaveLength(2);
-    expect(shot[0]).toEqual({ type: "image", source: { type: "url", url: expect.stringMatching(/^https:\/\/app\.test\/v1\/downloads\/fil_[\w-]+\?u=usr_[\w-]+&exp=\d+&sig=[0-9a-f]{64}$/) } });
+    // The address names the file and when it ends, nothing of the account (core#146).
+    expect(shot[0]).toEqual({ type: "image", source: { type: "url", url: expect.stringMatching(/^https:\/\/app\.test\/v1\/downloads\/fil_[\w-]+\?exp=\d+&sig=[0-9a-f]{64}$/) } });
     expect(shot[1].type).toBe("text");
     const paper = byTitle.get("Paper.pdf");
     expect(paper[0]).toEqual({ type: "document", source: { type: "url", url: expect.stringMatching(/^https:\/\/app\.test\/v1\/downloads\/fil_/) } });

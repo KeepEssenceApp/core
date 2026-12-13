@@ -279,7 +279,10 @@ const unavailable = (itemId: string, usage: Spent | null = null): Analysed => ({
   usage,
 });
 
-/** What the model is shown of a file with no text: an image or a PDF, fetched by the model from the core's signed https address. */
+/**
+ * What the model is shown of a file with no text: an image or a PDF, fetched by the model from the core's signed
+ * https address. The address must be a file's (signedFileUrl): the account's own names the account (core#146).
+ */
 export function fileBlock(type: string | null | undefined, url: string | null | undefined): ContentBlock | null {
   if (!url || !/^https:\/\//.test(url)) return null;
   if (type?.startsWith("image/")) return { type: "image", source: { type: "url", url } };

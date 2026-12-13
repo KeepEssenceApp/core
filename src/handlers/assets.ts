@@ -13,6 +13,7 @@ import {
   signedUploadUrl,
   storageOf,
   verifyDownload,
+  verifyFileDownload,
   verifyUpload,
   type AssetRow,
 } from "../services/assets";
@@ -174,17 +175,29 @@ export async function handleUpload(env: Env, request: Request, id: string): Prom
   return new Response(null, { status: 204 });
 }
 
-/** GET /v1/downloads/{id}?exp&sig. Valid for 5 minutes. */
+/**
+ * GET /v1/downloads/{id}?exp&sig, with or without `u`. Valid for 5 minutes.
+ *
+ * Two kinds of address end here, and `u` says which. With `u` it is the account's own (signedDownloadUrl): as
+ * before, the signature is over the account, the file and the time, and the file must be that account's. Without
+ * `u` it is a file's address (signedFileUrl, core#146: what the model and assistants are given): the signature is
+ * over the file and the time. Each is checked against its own message only, so taking `u` off one or adding it to
+ * the other is refused, and nothing is read before the signature holds.
+ */
 export async function handleDownload(env: Env, request: Request, id: string): Promise<Response> {
   const url = new URL(request.url);
-  const userId = url.searchParams.get("u") ?? "";
-  if (!(await verifyDownload(env, userId, id, url.searchParams.get("exp"), url.searchParams.get("sig")))) throw err("unauthorized");
-  const asset = await env.DB.prepare(
-    `SELECT a.*, u.suspended_at AS owner_suspended_at FROM assets a JOIN users u ON u.id = a.user_id
-     WHERE a.id = ? AND a.user_id = ? AND a.status = 'stored'`,
-  )
-    .bind(id, userId)
-    .first<AssetRow & { owner_suspended_at: number | null }>();
+  const exp = url.searchParams.get("exp");
+  const sig = url.searchParams.get("sig");
+  const userId = url.searchParams.get("u");
+  if (!(userId === null ? await verifyFileDownload(env, id, exp, sig) : await verifyDownload(env, userId, id, exp, sig))) throw err("unauthorized");
+  // A file's id is the row's key: it names one file of one account. The account's own address asks for that
+  // account besides, with the statement it always had.
+  const row = "SELECT a.*, u.suspended_at AS owner_suspended_at FROM assets a JOIN users u ON u.id = a.user_id";
+  const found =
+    userId === null
+      ? env.DB.prepare(`${row} WHERE a.id = ? AND a.status = 'stored'`).bind(id)
+      : env.DB.prepare(`${row} WHERE a.id = ? AND a.user_id = ? AND a.status = 'stored'`).bind(id, userId);
+  const asset = await found.first<AssetRow & { owner_suspended_at: number | null }>();
   if (asset && asset.owner_suspended_at !== null) throw err("unauthorized");
   const object = asset ? await env.FILES.get(asset.r2_key) : null;
   if (!asset || !object) throw err("not_found");
