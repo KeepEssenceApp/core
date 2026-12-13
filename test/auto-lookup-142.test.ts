@@ -9,7 +9,7 @@ import { advance, DAY, HOUR } from "../src/clock";
 import { cleanArchive, expireItems, runMinute } from "../src/cron";
 import type { Env } from "../src/env";
 import { fetchContent, longEnough, usable } from "../src/services/fetchers";
-import { isLookupPoint, LOOKUP_MAX_ITEMS, LOOKUP_URL_MAX_IN_POINT, lookupColumn, lookupForAnalysis, lookupNames, lookupPoints, lookupView, mentions, parseLookup, storedLookup } from "../src/services/lookup";
+import { isLookupPoint, LOOKUP_MAX_ITEMS, LOOKUP_SAID_CHARS, LOOKUP_URL_MAX_IN_POINT, lookupColumn, lookupForAnalysis, lookupNames, lookupPoints, lookupView, mentions, parseLookup, storedLookup } from "../src/services/lookup";
 import { composeNotification } from "../src/services/notify";
 import { CHENEY_ANSWER, CHENEY_ANSWER_OFF, CHENEY_URL } from "./auto-lookup-fixture";
 import { ADMIN, builtinModel, call, connectAssistant, db, idem, LLM, makeEnv, signIn, signInMine, tool, type Outbound, type Session } from "./helpers";
@@ -18,7 +18,7 @@ const RUNNER = "https://runner.example.net";
 const REPO = "https://github.com/volcengine/OpenViking";
 const ENTRY = CHENEY_ANSWER.related.items[0];
 const PREFIX_ZH = "自动查找（不是视频内容）：";
-const PREFIX_EN = "Automatic lookup (not from the video): ";
+const PREFIX_EN = "Found automatically (not from the video): ";
 /** What the stand-in for the model says of the item itself, and of the entry. */
 const OWN = { summary: "一条视频号帖子，说一个记忆系统不到一年拿到四万多星，没有写项目名称。", key_fact: "视频号帖子，作者示例作者", points: ["帖子只有标题和话题，没有写项目名称，视频没有读到。"], verdict: "good_to_know" };
 const SAID = "这条帖子讲的可能是一个给智能体用的开源上下文数据库，把记忆、知识和技能放在一处。";
@@ -203,7 +203,7 @@ describe("core#142: an answer with `related` (the post of the ticket)", () => {
     expect(ctx.data.item.body).toBe(CHENEY_ANSWER.data.content);
     expect(ctx.data.item.auto_lookup.items).toEqual([{ kind: "repository", title: ENTRY.title, url: REPO, source: "github", reason: ENTRY.reason, confidence: 0.95, summary: ENTRY.summary }]);
     expect(ctx.data.item.auto_lookup.point_prefix).toBe(PREFIX_ZH);
-    expect(ctx.data.item.auto_lookup.note).toContain("自动查找，不是视频内容，也不是帖子正文");
+    expect(ctx.data.item.auto_lookup.note).toContain("自动查找，不是视频内容，也不是帖子正文：根据这条帖子上的文字、作者和话题在公开网页上自动找到的，可能找错。");
     expect(ctx.data.item.auto_lookup.note).toContain("带上那一项的链接");
     expect((await call(env, "GET", `/v1/assistant/items/${id}/context?for=analysis`, { token: helper.access })).json).toEqual(ctx.data);
     expect((await tool(env, chat.access, "get_context", { id, for: "deep_dive" })).data.item).not.toHaveProperty("auto_lookup");
@@ -390,6 +390,10 @@ describe("core#142: what the built-in assistant may do with the lookup", () => {
     expect([...point].length).toBeLessThanOrEqual(300);
     expect(point.endsWith(` ${long}`)).toBe(true);
     expect(point.startsWith(PREFIX_EN)).toBe(true);
+    // What the model is asked to keep its sentence to is said whole, in either language, beside the longest address a point may hold.
+    for (const mark of [PREFIX_ZH, PREFIX_EN]) expect(300 - [...mark].length - 1 - LOOKUP_URL_MAX_IN_POINT).toBeGreaterThanOrEqual(LOOKUP_SAID_CHARS);
+    const said = `${"a".repeat(LOOKUP_SAID_CHARS - 1)}.`;
+    expect(lookupPoints([{ url: long, text: said }], [{ ...entries[0], url: long }], PREFIX_EN, 300)).toEqual([`${PREFIX_EN}${said} ${long}`]);
   });
 
   it("an address that was not handed out, an entry named twice, nothing said, and anything that is not such a list are left out; at most two", () => {
@@ -553,6 +557,18 @@ describe("core#142: the lookup goes with the item", () => {
     const meta = (await call(makeEnv(), "GET", "/v1/meta")).json;
     expect(meta.shared_rules.auto_lookup.label).toEqual({ zh: "自动查找，不是视频内容", en: "Found automatically, not from the video" });
     expect(meta.shared_rules.auto_lookup.point_prefix).toEqual({ zh: PREFIX_ZH, en: PREFIX_EN });
+    // The line under the heading, as the user-experience review settled it (spec#49).
+    expect(meta.shared_rules.auto_lookup.note).toEqual({
+      zh: "根据这条帖子上的文字、作者和话题自动找到的。不是视频里说的，也不是帖子里写的，可能找错。",
+      en: "Found automatically from this post's caption, author and topics. Not what the video says, and not written in the post. It may be wrong.",
+    });
+    // What an assistant is told quotes the mark of its own language, character for character.
+    expect(meta.shared_rules.auto_lookup.assistant_note.zh).toContain(`那条要点以「${PREFIX_ZH}」开头`);
+    expect(meta.shared_rules.auto_lookup.assistant_note.zh).toContain("根据这条帖子上的文字、作者和话题在公开网页上自动找到的");
+    expect(meta.shared_rules.auto_lookup.assistant_note.en).toContain(`that point begins with "${PREFIX_EN}" and holds the link`);
+    // The heading of the block and the mark of a point say the same thing in the same words.
+    expect(PREFIX_EN.startsWith("Found automatically")).toBe(true);
+    expect(meta.shared_rules.auto_lookup.label.en.startsWith("Found automatically")).toBe(true);
     expect(Object.keys(meta.shared_rules.auto_lookup).sort()).toEqual(["assistant_note", "description", "label", "note", "point_prefix"]);
     // The words the product does not use are not in them.
     for (const text of Object.values(meta.shared_rules.auto_lookup).flatMap((v: any) => (typeof v === "string" ? [v] : Object.values(v)))) expect(String(text)).not.toMatch(/搜索|search/i);

@@ -128,8 +128,11 @@ export function lookupForAnalysis(column: string | null | undefined): LookupEntr
 
 /** How many points of one analysis may come from the lookup. */
 export const LOOKUP_POINTS_MAX = 2;
-/** What the model is asked to keep its sentence to; with the mark and the longest address it still fits a point. */
-export const LOOKUP_SAID_CHARS = 100;
+/**
+ * What the model is asked to keep its sentence to; with the mark and the longest address it still fits a point.
+ * The longer mark is the English one (42 characters): 300 - 42 - 1 - 160 leaves 97.
+ */
+export const LOOKUP_SAID_CHARS = 95;
 /** A point with less room than this for what is said is not written. */
 const SAID_MIN = 20;
 
