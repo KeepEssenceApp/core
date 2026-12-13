@@ -1,0 +1,18 @@
+-- core#142: what an automatic lookup found about a post that says little about itself (the reader service's
+-- `related`, beside its `data`: a repository, an article of the author's ...). It is not the author's words and not
+-- what the video says, so it is kept apart from `body`, `opening` and `recognized_text`, and takes no part in
+-- whether the item counts as read (`content_unavailable`).
+--
+-- `auto_lookup`: a JSON object, `{"items": [{kind, title, url, source, reason, confidence, summary}, ...]}`, as the
+-- core understood the answer (services/lookup.ts): only the entries the service marked as sure enough to put
+-- before a reader (`shown: true`), which are the ones handed to the analysis and given to a client. `kind` is the
+-- service's own word, kept as it came: no list of kinds is written down here or in the code. An object, not a
+-- list, so that what a later lookup adds (what it checked, and what came of it) gets a name of its own beside
+-- `items`. NULL: nothing was found, the service said nothing, or what it said could not be understood.
+--
+-- Part of the item: the column goes with the row, when the item is deleted and when its archived copy is removed.
+--
+-- One nullable column of `items`, no index, and no row is changed: every item there is starts at NULL. A process of
+-- the version before names its columns when it writes an item and does not read this one, so it can run beside one
+-- of this version on the same database.
+ALTER TABLE items ADD COLUMN auto_lookup TEXT;

@@ -101,6 +101,8 @@ export interface ItemRow {
   video_state: "reading" | "recognized" | "no_speech" | "too_long" | "unavailable" | null;
   recognized_text: string | null;
   video_done_at: number | null;
+  /** What an automatic lookup found about the post, as JSON (services/lookup.ts, core#142); NULL: nothing. Not the item's content. */
+  auto_lookup: string | null;
   /** How often the built-in assistant failed to analyse it with the model answering (QA #20): at three it is given up. */
   analysis_attempts: number;
   /** How often it failed because the model's side was down (core#137): no limit. */

@@ -11,6 +11,7 @@ import { keepHandledLines } from "../services/digests";
 import { because, noteLastSave, reasonOf, type RefusedReason } from "../services/last-save";
 import { cancelJob } from "../services/fetchers";
 import { idempotent, rateLimit, type Answer } from "../services/guard";
+import { lookupView } from "../services/lookup";
 import { withoutSiteTag } from "../services/pagerules";
 import {
   bodyMaxChars,
@@ -599,11 +600,14 @@ export const searchItems: Handler = async (cx) => {
 
 async function detail(cx: Cx, id: string) {
   const [row, tags] = await cx.env.DB.batch<any>([
-    cx.env.DB.prepare(`SELECT ${ITEM_SELECT}, i.body, i.recognized_text, i.clip_text ${ITEM_FROM} WHERE i.user_id = ? AND i.id = ? AND i.archived_at IS NULL`).bind(cx.user!.id, id),
+    cx.env.DB.prepare(`SELECT ${ITEM_SELECT}, i.body, i.recognized_text, i.clip_text, i.auto_lookup ${ITEM_FROM} WHERE i.user_id = ? AND i.id = ? AND i.archived_at IS NULL`).bind(cx.user!.id, id),
     cx.env.DB.prepare("SELECT kind, value, set_by FROM item_tags WHERE user_id = ? AND item_id = ? ORDER BY kind").bind(cx.user!.id, id),
   ]);
-  const item = row.results[0] as (ItemJoined & { body: string | null; recognized_text: string | null; clip_text: string | null }) | undefined;
+  const item = row.results[0] as (ItemJoined & { body: string | null; recognized_text: string | null; clip_text: string | null; auto_lookup: string | null }) | undefined;
   if (!item) throw err("not_found");
+  // What an automatic lookup found about the post (core#142): not the item's content, given apart from `body` and
+  // `recognized_text`, and not named at all when there is nothing.
+  const lookup = lookupView(item.auto_lookup);
   const n = await names(cx);
   // Who decided each value: the user, the sorting step, or nobody yet (the default stands).
   const setBy = (kind: string): "user" | "triage" | "default" => {
@@ -620,6 +624,7 @@ async function detail(cx: Cx, id: string) {
     asset_id: item.asset_id,
     // The text that was copied when the link was saved: not the page's words, shown apart from the body.
     clip_text: item.clip_text ?? null,
+    ...(lookup ? { auto_lookup: lookup } : {}),
     // A kept item has no end date, so its expiry tag does not apply and is not listed (QA #7).
     tags: (tags.results as { kind: string; value: string; set_by: string }[])
       .filter((t) => !(item.pinned && t.kind === "expiry"))

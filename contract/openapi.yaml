@@ -190,6 +190,19 @@ x-shared-rules:
     unavailable: { zh: "视频里的话没取到。", en: "What is said in the video could not be fetched." }
     recognized_text_label: { zh: "识别出来的文字", en: "Recognized text" }
     recognized_text_note: { zh: "从视频的声音识别出来的，可能有错字。", en: "Recognized from the video's sound. It may contain mistakes." }
+  auto_lookup:
+    description: >
+      What goes with `Item.auto_lookup`: the entries an automatic lookup found for a post that says little about
+      itself. They are not the item's content, neither the author's words nor what its video says, and they may
+      be about something else. A client shows them apart from `body` and `recognized_text`, under `label` and
+      with `note`. `point_prefix` is how a point of an analysis that says something from an entry begins; the
+      point also holds the entry's `url`. `assistant_note` is given to an assistant together with the entries.
+    label: { zh: "自动查找，不是视频内容", en: "Found automatically, not from the video" }
+    note: { zh: "按这条帖子的文案、作者和话题自动找到的，不是视频里说的话，也不是帖子正文，可能找错。", en: "Looked up automatically from the post's caption, author and topics. Not what the video says and not the post's own text, and it may be wrong." }
+    point_prefix: { zh: "自动查找（不是视频内容）：", en: "Automatic lookup (not from the video): " }
+    assistant_note:
+      zh: "自动查找，不是视频内容，也不是帖子正文：按这条帖子的文案、作者和话题在公开网页上自动找到的，可能找错。解读里凡是出自这里的话，只写在要点里，那条要点以「自动查找（不是视频内容）：」开头，并带上那一项的链接；概述、关键事实和关联提示里不写；不写成视频里说的、帖子里写的或作者说的。"
+      en: "Found automatically. Not from the video and not the post's own text: looked up on the public web from the post's caption, author and topics, and it may be wrong. In an analysis, whatever is taken from here goes only into a point, and that point begins with \"Automatic lookup (not from the video): \" and holds the link of the entry it comes from. Nothing of it goes into the summary, the key fact or the related hint, and it is never written as what the video, the post or the author says."
   notifications:
     # The `title_*` sentences: what each one means stands in its first two or three characters (a folded card on Android shows no more of the heading line).
     title_analysis: { zh: "解读好了", en: "Analysis ready" }
@@ -2534,12 +2547,46 @@ components:
             recognized_text: { type: [string, "null"], description: "What was recognized from the sound of the item's video, at most 30000 characters. Not the author's, and it may contain mistakes: show it apart from `body`, with `shared_rules.video.recognized_text_note`. Part of the item: gone with it, and in the export." }
             asset_id: { type: [string, "null"] }
             clip_text: { type: [string, "null"], description: "A text that was copied when the link was saved, sent along by the client. Not the page's: show it apart from `body`. Part of the item: gone with it, and in the export." }
+            auto_lookup: { $ref: "#/components/schemas/AutoLookup" }
             tags: { type: array, description: "No `expiry:` tag is listed while the item is pinned.", items: { type: string, description: "`kind:value`" } }
             expiry_days: { type: [integer, "null"] }
             expires_at: { type: [string, "null"], format: date-time, description: When the item will be deleted. Null when pinned. }
             retention_set_by: { type: string, enum: [user, triage, default], description: "Who decided how long the item is kept: the user, the sorting step, or nobody yet." }
             assistant_set_by: { type: string, enum: [user, triage, default], description: "Who decided which assistant analyses the item." }
             can_chat: { type: boolean, description: "Whether the conversation about an item is on in this core (`getItemThread`): false when the operator has set the questions a day to 0, and a question is then answered 409. Whether a question can be asked about this very item now is `unavailable` of its conversation. Absent on an older core: treat as false." }
+
+    AutoLookup:
+      type: object
+      description: >
+        What an automatic lookup found for a post that says little about itself (so far: a short-video post that
+        is little more than a title). Optional: absent when nothing was found, when the item is not such a post,
+        and on an older core. It is not the item's content, neither the author's words nor what the video says,
+        and it may be about something else: it is never part of `body`, `opening` or `recognized_text`, it does
+        not make an item count as read (`content_unavailable` is decided without it), the lookup by keyword does
+        not look in it, and lists and notifications do not carry it. Show it apart from `body` and
+        `recognized_text`, under `shared_rules.auto_lookup.label` and with `shared_rules.auto_lookup.note`. An
+        analysis may say something from an entry only in a point that begins with
+        `shared_rules.auto_lookup.point_prefix` and holds the entry's `url`; the daily digest is written without
+        such points. Part of the item: gone with it, and in the export. An object, so that what a later lookup
+        adds beside `items` gets a name of its own: a client ignores the fields it does not know.
+      required: [items]
+      properties:
+        items:
+          type: array
+          description: The entries sure enough to be shown, the surest first; never empty.
+          items: { $ref: "#/components/schemas/AutoLookupEntry" }
+
+    AutoLookupEntry:
+      type: object
+      required: [url]
+      properties:
+        kind: { type: string, description: "What the entry is, in a word of the lookup's own: so far `repository` (a public code repository the post seems to be about) and `author_article` (an article by the post's author). Not a closed list: more kinds will come, and a client shows a kind it does not know as a plain link with its title. Empty when the lookup gave none." }
+        title: { type: string, description: "The entry's own title or name." }
+        url: { type: string, format: uri, description: "Where the entry is: a public http or https address." }
+        source: { type: string, description: "Where it was found: the name of a site, or a host." }
+        reason: { type: string, description: "Why the lookup takes it to be related to the post, in the lookup's own words." }
+        confidence: { type: [number, "null"], minimum: 0, maximum: 1, description: "How sure the lookup is, from 0 to 1. Null when it gave no number." }
+        summary: { type: string, description: "The beginning of what the entry itself says. Empty when there is none." }
 
     ThreadTurnId:
       type: string
@@ -2993,6 +3040,23 @@ components:
             asset_type: { type: [string, "null"], description: The content type of the item's file. }
             asset_url: { type: [string, "null"], description: A short-lived download address for an image or file. }
             clip_text: { type: [string, "null"], description: "A text the user had copied when saving the link. Not the page's words." }
+            auto_lookup:
+              type: object
+              description: >
+                What an automatic lookup found for a post that says little about itself (`Item.auto_lookup`). Given
+                for `analysis` only, and absent when there is nothing. It is not the item's content, neither the
+                author's words nor what the video says, and it may be about something else. In an analysis,
+                whatever is taken from an entry goes only into a point; that point begins with `point_prefix` and
+                holds the entry's `url`. Nothing of it goes into `summary`, `key_fact` or `related_hint`, and it is
+                never written as what the video, the post or the author says.
+              required: [note, point_prefix, items]
+              properties:
+                note: { type: string, description: "What these entries are and how an analysis may use them, in the language of the account (`shared_rules.auto_lookup.assistant_note`)." }
+                point_prefix: { type: string, description: "How a point that says something from an entry begins, in the language of the account (`shared_rules.auto_lookup.point_prefix`). For an analysis written in the other language, use that language's text." }
+                items:
+                  type: array
+                  description: "The entries handed to the analysis: those of `Item.auto_lookup` whose `url` is at most 160 characters, so that a point can hold it."
+                  items: { $ref: "#/components/schemas/AutoLookupEntry" }
             attachments:
               type: array
               description: "The pictures of the item, those saved with it and then those the user added after saving it, in the order of `Item.attachment_ids`. Empty when there is none."

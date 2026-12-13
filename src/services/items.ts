@@ -8,6 +8,7 @@ import type { AssistantRow, ItemRow, UserRow } from "../types";
 import { firstSentence, iso, looksLikeUrl, parseJson, shorten, truncate } from "../util";
 import { assetText, isTextType, type AssetRow } from "./assets";
 import { cancelJob, fetchContent } from "./fetchers";
+import { lookupColumn } from "./lookup";
 import { titleWins, usableTitle, withoutSiteTag } from "./pagerules";
 import { siteOf } from "./fetchpage";
 
@@ -230,8 +231,11 @@ export async function fetchItemContent(env: Env, item: Pick<ItemRow, "id" | "use
   // A video that was not read (too long, not to be had) is part of how the item ended; one that is
   // being read is not: the item waits for it (below).
   const unread = got?.video && got.video.state !== "reading" ? got.video.state : null;
+  // What was looked up about the post (core#142) is stored in its own column, whatever became of the page: it is
+  // not the body, it is not counted as content, and NULL when nothing was found.
+  const lookup = lookupColumn(got?.lookup);
   if (page && got?.video?.state === "reading") {
-    await waitForVideo(env, item, page, got.video.job);
+    await waitForVideo(env, item, page, got.video.job, lookup);
     return;
   }
   if (page && got?.thin) {
@@ -241,20 +245,20 @@ export async function fetchItemContent(env: Env, item: Pick<ItemRow, "id" | "use
     const offered = keep ? "" : pageTitle(page, item);
     await env.DB.prepare(
       `UPDATE items SET fetch_state = 'failed', title = ?, title_from = ?, site = COALESCE(NULLIF(?, ''), site),
-         content_unavailable = CASE WHEN body IS NULL OR body = '' THEN 1 ELSE 0 END, video_state = ?
+         content_unavailable = CASE WHEN body IS NULL OR body = '' THEN 1 ELSE 0 END, video_state = ?, auto_lookup = ?
        WHERE id = ? AND user_id = ? AND fetch_state = 'pending'`,
     )
-      .bind(keep ? item.title : offered || item.title, keep ? "client" : offered && offered !== item.title ? "fetch" : item.title_from, page.site, unread, item.id, item.user_id)
+      .bind(keep ? item.title : offered || item.title, keep ? "client" : offered && offered !== item.title ? "fetch" : item.title_from, page.site, unread, lookup, item.id, item.user_id)
       .run();
     return;
   }
   if (!page) {
     // Text the client already sent is content; only a link with nothing at all is "unavailable".
     await env.DB.prepare(
-      `UPDATE items SET fetch_state = 'failed', content_unavailable = CASE WHEN body IS NULL OR body = '' THEN 1 ELSE 0 END, video_state = ?
+      `UPDATE items SET fetch_state = 'failed', content_unavailable = CASE WHEN body IS NULL OR body = '' THEN 1 ELSE 0 END, video_state = ?, auto_lookup = ?
        WHERE id = ? AND user_id = ? AND fetch_state = 'pending'`,
     )
-      .bind(unread, item.id, item.user_id)
+      .bind(unread, lookup, item.id, item.user_id)
       .run();
     return;
   }
@@ -263,10 +267,10 @@ export async function fetchItemContent(env: Env, item: Pick<ItemRow, "id" | "use
   const body = item.body ? item.body : page.text;
   await env.DB.prepare(
     `UPDATE items SET fetch_state = 'done', title = ?, title_from = ?, site = COALESCE(NULLIF(?, ''), site), body = ?, opening = ?,
-       content_unavailable = 0, video_state = ?
+       content_unavailable = 0, video_state = ?, auto_lookup = ?
      WHERE id = ? AND user_id = ? AND fetch_state = 'pending'`,
   )
-    .bind(title, keepTitle ? "client" : "fetch", page.site, body, truncate(body, OPENING_CHARS), unread, item.id, item.user_id)
+    .bind(title, keepTitle ? "client" : "fetch", page.site, body, truncate(body, OPENING_CHARS), unread, lookup, item.id, item.user_id)
     .run();
 }
 
@@ -276,16 +280,16 @@ export async function fetchItemContent(env: Env, item: Pick<ItemRow, "id" | "use
  * no assistant takes the item until the words are there or `video_wait_minutes` have passed. It is
  * not "content could not be fetched" while it waits, whatever the caption is.
  */
-async function waitForVideo(env: Env, item: Pick<ItemRow, "id" | "user_id" | "url" | "title" | "title_from" | "body">, page: { title: string; heading?: string; site: string; text: string }, job: string): Promise<void> {
+async function waitForVideo(env: Env, item: Pick<ItemRow, "id" | "user_id" | "url" | "title" | "title_from" | "body">, page: { title: string; heading?: string; site: string; text: string }, job: string, lookup: string | null): Promise<void> {
   const keepTitle = item.title_from === "client" && item.title;
   const title = keepTitle ? item.title : readTitle(page, item);
   const body = item.body ? item.body : page.text;
   const res = await env.DB.prepare(
     `UPDATE items SET fetch_state = 'video_wait', title = ?, title_from = ?, site = COALESCE(NULLIF(?, ''), site), body = ?, opening = ?,
-       content_unavailable = 0, video_state = 'reading', fetch_job = ?, fetch_deadline = ?
+       content_unavailable = 0, video_state = 'reading', fetch_job = ?, fetch_deadline = ?, auto_lookup = ?
      WHERE id = ? AND user_id = ? AND fetch_state = 'pending' AND archived_at IS NULL`,
   )
-    .bind(title, keepTitle ? "client" : "fetch", page.site, body || null, truncate(body, OPENING_CHARS), job, now() + LIMITS.video_wait_minutes * MINUTE, item.id, item.user_id)
+    .bind(title, keepTitle ? "client" : "fetch", page.site, body || null, truncate(body, OPENING_CHARS), job, now() + LIMITS.video_wait_minutes * MINUTE, lookup, item.id, item.user_id)
     .run();
   // The item is gone, archived, or another read of it got there first: nobody will ask about this job.
   if ((res.meta.changes ?? 0) === 0) await cancelJob(env, job);
