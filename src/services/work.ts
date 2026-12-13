@@ -372,9 +372,12 @@ export function triageStatements(
 ): D1PreparedStatement[] {
   const finalDispatch = userTags.has("assistant") ? item.dispatch_to : dispatchTo;
   const finalDays = userTags.has("expiry") ? item.expiry_days : maxExpiryDays(expiryDays);
+  // Written only while the item's row is there, as this batch runs (as the analysis is, below): the item was read
+  // a moment ago, and a delete that came in between must not leave tags that hang on an item that is gone (core#141).
   const upsert = (kind: "assistant" | "expiry", value: string) =>
     env.DB.prepare(
-      `INSERT INTO item_tags (item_id, user_id, kind, value, set_by) VALUES (?, ?, ?, ?, ?)
+      `INSERT INTO item_tags (item_id, user_id, kind, value, set_by)
+       SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM items WHERE id = ?1 AND user_id = ?2)
        ON CONFLICT (item_id, kind) DO UPDATE SET value = excluded.value, set_by = excluded.set_by WHERE item_tags.set_by <> 'user'`,
     ).bind(item.id, item.user_id, kind, value, chose[kind] ? "triage" : "core");
   const out = [

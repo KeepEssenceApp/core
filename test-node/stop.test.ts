@@ -227,6 +227,34 @@ describe("a link that was just saved, on the server itself (core#141)", () => {
     expect(row()).toEqual({ fetch_state: "pending", fetch_attempts: 0 });
   });
 
+  it("a link whose save was still arriving when the signal came is saved, and its hold is not sat out either", async () => {
+    // The wait of this save begins after the stop did: nobody is left to end it, so it has to end as it begins.
+    const s = await start(); // the hold is the default: 10 s
+    const socket = connect(s.port, "127.0.0.1");
+    let got = "";
+    socket.on("data", (chunk) => (got += chunk.toString()));
+    socket.on("error", () => {});
+    const closed = new Promise<void>((done) => socket.on("close", () => done()));
+    const body = JSON.stringify({ kind: "link", url: HELD });
+    socket.write(
+      `POST /v1/items HTTP/1.1\r\nhost: 127.0.0.1\r\nauthorization: ${s.auth.authorization}\r\ncontent-type: application/json\r\n` +
+        `idempotency-key: held-arriving\r\ncontent-length: ${Buffer.byteLength(body)}\r\n\r\n${body.slice(0, 10)}`,
+    );
+    await new Promise((r) => setTimeout(r, 300));
+    s.server.kill("SIGTERM");
+    await new Promise((r) => setTimeout(r, 500));
+    const sent = Date.now();
+    socket.write(body.slice(10));
+    await closed;
+    const exit = await s.exited;
+
+    expect(got).toMatch(/^HTTP\/1\.1 201 /);
+    expect(exit).toMatchObject({ status: 0, signal: null });
+    expect(exit.at - sent).toBeLessThan(3000);
+    expect(s.out()).not.toContain("background work failed");
+    expect(row()).toEqual({ fetch_state: "pending", fetch_attempts: 0 });
+  });
+
   it("left alone, its page is asked for once the hold is over and not before", async () => {
     const s = await start({ SAVE_HOLD_SECONDS: "1" });
     const before = Date.now();

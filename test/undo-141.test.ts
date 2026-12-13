@@ -7,8 +7,8 @@ import { advance, MINUTE, now, SECOND } from "../src/clock";
 import { runMinute } from "../src/cron";
 import type { Env } from "../src/env";
 import { saveHold } from "../src/services/items";
-import { claimWork, listWork } from "../src/services/work";
-import type { AssistantActor } from "../src/types";
+import { applyTriageDefaults, claimWork, listWork, submitResults } from "../src/services/work";
+import type { AssistantActor, UserRow } from "../src/types";
 import { analysis, builtinModel, call, claim, connectAssistant, db, idem, LLM, makeEnv, PNG, saveText, sha, signIn, submit, type Outbound, type Session } from "./helpers";
 
 /** What was on the clipboard: it must be nowhere once the save is taken back. */
@@ -144,29 +144,32 @@ describe("core#141: an item that was saved and deleted is not to be found", () =
   });
 });
 
-describe("core#141: an analysis handed in as its item is deleted", () => {
-  /** The delete lands after the hand-in has read the item and before it writes: `then` runs once, right before that batch. */
-  function deletedBeforeTheWrite(env: Env, then: () => Promise<unknown>): Env {
-    let reading = false;
-    let ran = false;
-    return {
-      ...env,
-      DB: {
-        prepare: (sql: string) => {
-          if (sql.includes("INTO analyses")) reading = true;
-          return env.DB.prepare(sql);
-        },
-        batch: async (statements: any[]) => {
-          if (reading && !ran) {
-            ran = true;
-            await then();
-          }
-          return env.DB.batch(statements);
-        },
+/**
+ * The delete lands after the step has read the item and before it writes: `then` runs once, right before the batch
+ * that follows the first statement holding `write` (the analysis's own row, or the tags sorting puts on an item).
+ */
+function deletedBeforeTheWrite(env: Env, then: () => Promise<unknown>, write = "INTO analyses"): Env {
+  let reading = false;
+  let ran = false;
+  return {
+    ...env,
+    DB: {
+      prepare: (sql: string) => {
+        if (sql.includes(write)) reading = true;
+        return env.DB.prepare(sql);
       },
-    } as unknown as Env;
-  }
+      batch: async (statements: any[]) => {
+        if (reading && !ran) {
+          ran = true;
+          await then();
+        }
+        return env.DB.batch(statements);
+      },
+    },
+  } as unknown as Env;
+}
 
+describe("core#141: an analysis handed in as its item is deleted", () => {
   it("leaves no analysis of an item that is gone", async () => {
     const env = makeEnv();
     const ann = await signIn(env);
@@ -204,6 +207,81 @@ describe("core#141: an analysis handed in as its item is deleted", () => {
     expect(r.json.outcomes).toEqual([{ ref: id, accepted: true }]);
     expect((await call(env, "GET", `/v1/items/${id}`, { token: ann.token })).json.analysis.summary).toBe("A short note on brewing tea.");
     expect(await db(env, "SELECT summary, assistant_id, claim_id FROM analyses WHERE item_id = ?", id)).toEqual([{ summary: "A short note on brewing tea.", assistant_id: helper.assistantId, claim_id: c.claim_id }]);
+  });
+});
+
+describe("core#141: sorting finished as its item is deleted", () => {
+  // Sorting writes two tags on an item (who analyses it, how long it is kept). They hold no word of the item, only
+  // a number of days and an assistant's id; all the same nothing is to hang on an item that is gone.
+  const tagsOf = (env: Env, userId: string) => db(env, "SELECT item_id, kind, set_by FROM item_tags WHERE user_id = ? ORDER BY kind", userId);
+
+  /** The core's own sorting assistant, as the built-in step acts. */
+  async function sorterOf(env: Env, ann: Session): Promise<AssistantActor> {
+    const own = (await db(env, "SELECT id, name FROM assistants WHERE user_id = ? AND built_in = 'dispatch'", ann.userId))[0]!;
+    return { userId: ann.userId, assistantId: own.id as string, name: own.name as string, kind: "scheduled", steps: ["triage"], builtIn: "dispatch" };
+  }
+
+  /** Ann, a helper that analyses for her, and one saved text the sorting step has taken. */
+  async function taken(env: Env) {
+    const ann = await signIn(env);
+    const helper = await connectAssistant(env, ann, { name: "Helper", kind: "scheduled", steps: ["analysis"] });
+    expect((await call(env, "PATCH", "/v1/settings", { token: ann.token, body: { roles: { analysis: helper.assistantId } } })).status).toBe(200);
+    const sorter = await sorterOf(env, ann);
+    const id = await saveText(env, ann.token, `${COPIED} is what was copied.`);
+    const c = await claimWork(env, sorter, "triage", 10);
+    expect(c.work.map((w) => w.ref)).toEqual([id]);
+    return { ann, helper, sorter, id, claimId: c.claim_id! };
+  }
+
+  it("handed in by the sorting step: no tag is left on an item that is gone", async () => {
+    const env = makeEnv();
+    const { ann, sorter, id, claimId } = await taken(env);
+
+    let deleted = 0;
+    const racing = deletedBeforeTheWrite(env, async () => (deleted = (await call(env, "DELETE", `/v1/items/${id}`, { token: ann.token })).status), "INTO item_tags");
+    await submitResults(racing, sorter, claimId, [{ kind: "triage", item_id: id, assistant: "Helper" }], undefined, "en");
+
+    expect(deleted).toBe(204);
+    expect(await tagsOf(env, ann.userId)).toEqual([]);
+    expect(await tablesHolding(env, COPIED)).toEqual([]);
+    expect((await call(env, "GET", `/v1/items/${id}`, { token: ann.token })).status).toBe(404);
+  });
+
+  it("done by the core itself when nothing sorted in time: none is left either", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const id = await saveText(env, ann.token, `${COPIED} is what was copied.`);
+    const user = (await db(env, "SELECT * FROM users WHERE id = ?", ann.userId))[0] as unknown as UserRow;
+
+    let deleted = 0;
+    const racing = deletedBeforeTheWrite(env, async () => (deleted = (await call(env, "DELETE", `/v1/items/${id}`, { token: ann.token })).status), "INTO item_tags");
+    expect(await applyTriageDefaults(racing, user, 0)).toBe(1);
+
+    expect(deleted).toBe(204);
+    expect(await tagsOf(env, ann.userId)).toEqual([]);
+    expect((await call(env, "GET", `/v1/items/${id}`, { token: ann.token })).status).toBe(404);
+  });
+
+  it("the tags are written as before on an item that is there, and one the user set is still left alone", async () => {
+    const env = makeEnv();
+    const { ann, helper, sorter, id, claimId } = await taken(env);
+    const out = await submitResults(env, sorter, claimId, [{ kind: "triage", item_id: id, assistant: "Helper" }], undefined, "en");
+    expect(out.outcomes).toEqual([{ ref: id, accepted: true }]);
+    // (The save itself put a tag on the item, where it came from: that one is not sorting's.)
+    expect((await tagsOf(env, ann.userId)).filter((t) => t.kind !== "source")).toEqual([
+      { item_id: id, kind: "assistant", set_by: "triage" },
+      { item_id: id, kind: "expiry", set_by: "core" },
+    ]);
+    expect(await db(env, "SELECT value FROM item_tags WHERE item_id = ? AND kind = 'assistant'", id)).toEqual([{ value: helper.assistantId }]);
+    expect((await db(env, "SELECT dispatch_to, triaged_at IS NOT NULL AS sorted FROM items WHERE id = ?", id))[0]).toEqual({ dispatch_to: helper.assistantId, sorted: 1 });
+
+    // A second item: the user sets how long it is kept before sorting is handed in; sorting does not write over it.
+    const second = await saveText(env, ann.token, "A second note, about oolong.");
+    const c = await claimWork(env, sorter, "triage", 10);
+    expect(c.work.map((w) => w.ref)).toEqual([second]);
+    await db(env, "INSERT INTO item_tags (item_id, user_id, kind, value, set_by) VALUES (?, ?, 'expiry', '7', 'user')", second, ann.userId);
+    await submitResults(env, sorter, c.claim_id!, [{ kind: "triage", item_id: second }], undefined, "en");
+    expect(await db(env, "SELECT value, set_by FROM item_tags WHERE item_id = ? AND kind = 'expiry'", second)).toEqual([{ value: "7", set_by: "user" }]);
   });
 });
 
