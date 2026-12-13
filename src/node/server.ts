@@ -39,6 +39,7 @@ import { tickWork } from "./cron-claim";
 import { NodeD1Database } from "./d1";
 import { closeToOthers, unfinishedRestore } from "./data-dir";
 import { openFiles } from "./files";
+import { logEmptier } from "./log";
 import { applyMigrations, readMigrations } from "./migrate";
 import { JobRunner } from "./job-runner";
 import { incoming } from "./request";
@@ -130,6 +131,11 @@ env.WAIT = (ms) =>
     held.add(end);
     if (stopping) end();
   });
+// After a user's delete the log beside the database is emptied, so that the pages the item was first written to
+// do not stay in `-wal` (core#141, log.ts). Asked for by the handler, done after its answer; when another
+// connection is in the way it is written down, and the timer below tries at every minute until it is done.
+const log = logEmptier(db);
+env.EMPTY_LOG = log.afterDelete;
 /** The connection of this response is closed after it, and the peer told so: nothing more arrives on it. */
 function lastOnItsConnection(response: ServerResponse): void {
   if (!response.headersSent) response.setHeader("Connection", "close");
@@ -161,6 +167,8 @@ let timer: NodeJS.Timeout | undefined;
 function tick(): void {
   // The 401s and 429s of the minute that is over, in one line (services/request-log.ts).
   flushRequestCounts();
+  // A log that could not be emptied after a delete, by this process or another one on the same database.
+  log.again();
   for (const started of tickWork(env.DB, Date.now(), { minute: () => runMinute(env), hourly: () => runHourly(env) })) keep(started);
   schedule();
 }

@@ -195,7 +195,8 @@ export class NodeD1Database {
     // setting belongs to the connection and not to the file: every connection that deletes says it for itself. No
     // VACUUM is involved and nothing already in the file is rewritten: what was freed before this was set stays as
     // it is until its page is used again. The log is another matter: the pages a row was first written to stay in
-    // `-wal` until the log is next folded in and written over (see docs/pitfalls.md).
+    // `-wal` until the log is emptied, which is what emptyLog below is for (src/node/log.ts asks for it after a
+    // user's delete).
     db.exec("PRAGMA secure_delete = ON");
     this.#cache.clear();
     this.#counters = db.prepare("SELECT total_changes() AS total, last_insert_rowid() AS rowid");
@@ -223,6 +224,29 @@ export class NodeD1Database {
   /** Whether what this connection deletes is overwritten in the file as it goes (`PRAGMA secure_delete`), as SQLite reports it. */
   secureDelete(): boolean {
     return Number(Object.values(this.#db.prepare("PRAGMA secure_delete").get() ?? {})[0]) === 1;
+  }
+
+  /**
+   * Folds the log beside the file (`-wal`) into the file and cuts the log to nothing (`PRAGMA wal_checkpoint(TRUNCATE)`).
+   * True when that was done: the log is then 0 bytes long, and what it held is in the file as it is now. False when
+   * another connection was in the way (one that is reading, from this process or another, or one that is writing):
+   * the log is then as long as it was, and whoever asked asks again later.
+   *
+   * Never waits. For this one statement `busy_timeout` is 0: with the 5 s every other statement waits, a connection
+   * that is reading would hold this one, and with it everything else this process does (the driver is synchronous),
+   * for those 5 s (measured on Node 26.14.0: 5.2 s, and still not done). Not to be called inside a transaction of
+   * this connection: SQLite refuses it there ("database table is locked"), and that is thrown.
+   */
+  emptyLog(): boolean {
+    if (this.#path === ":memory:") return true;
+    this.#db.exec("PRAGMA busy_timeout = 0");
+    try {
+      // `busy` is 1 when the checkpoint could not be completed; SQLite answers that in the row, not as an error.
+      const row = this.#db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as { busy?: number | bigint } | undefined;
+      return row !== undefined && Number(row.busy) === 0;
+    } finally {
+      this.#db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
+    }
   }
 
   /**
