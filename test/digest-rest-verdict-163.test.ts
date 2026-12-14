@@ -39,8 +39,8 @@ async function withDay(env: any) {
   return { ann, worth, known, skip, unread };
 }
 
-/** The worth line as it was before core#163, every field of it. */
-const worthLine = (id: string) => ({ item_id: id, title: "Cooler water", line: "The one about water.", verdict: "worth_deep_dive", available: true, in_queue: false });
+/** The worth line as it was before core#163, every field of it. `site` came with core#166: null here, every item of this file is a text and has no source. */
+const worthLine = (id: string) => ({ item_id: id, title: "Cooler water", site: null, line: "The one about water.", verdict: "worth_deep_dive", available: true, in_queue: false });
 
 const mark = async (env: any, token: string, id: string) => expect((await call(env, "PUT", `/v1/items/${id}/signal`, { token, body: { signal: "seen" } })).status).toBe(204);
 const unmark = async (env: any, token: string, id: string) => expect((await call(env, "DELETE", `/v1/items/${id}/signal`, { token })).status).toBe(204);
@@ -53,15 +53,15 @@ describe("core#163: a line of a digest's rest carries the verdict of its item", 
     const d = await digest(env, ann.token);
     expect(d.counts).toEqual({ saved: 4, worth: 1 });
     expect(d.worth).toEqual([worthLine(worth)]);
-    expect(Object.keys(d.worth[0])).toEqual(["item_id", "title", "line", "verdict", "available", "in_queue"]);
+    expect(Object.keys(d.worth[0])).toEqual(["item_id", "title", "site", "line", "verdict", "available", "in_queue"]);
 
     const rest = byId(d.rest);
     expect(Object.keys(rest).sort()).toEqual([known, skip, unread].sort());
     // With a verdict: the line says it.
-    expect(rest[known]).toEqual({ item_id: known, title: "Oolong", signal: null, verdict: "good_to_know", in_queue: false, available: true, can_restore: false });
-    expect(rest[skip]).toEqual({ item_id: skip, title: "Teapot", signal: null, verdict: "skippable", in_queue: false, available: true, can_restore: false });
+    expect(rest[known]).toEqual({ item_id: known, title: "Oolong", site: null, signal: null, verdict: "good_to_know", in_queue: false, available: true, can_restore: false });
+    expect(rest[skip]).toEqual({ item_id: skip, title: "Teapot", site: null, signal: null, verdict: "skippable", in_queue: false, available: true, can_restore: false });
     // Without one: the field is not there (not null, not an empty string).
-    expect(rest[unread]).toEqual({ item_id: unread, title: "Would not open", signal: null, in_queue: false, available: true, can_restore: false });
+    expect(rest[unread]).toEqual({ item_id: unread, title: "Would not open", site: null, signal: null, in_queue: false, available: true, can_restore: false });
     expect(rest[unread]).not.toHaveProperty("verdict");
     // The same answer by "latest".
     expect((await call(env, "GET", "/v1/digests/latest", { token: ann.token })).json).toEqual(d);
@@ -73,7 +73,7 @@ describe("core#163: a line of a digest's rest carries the verdict of its item", 
     await mark(env, ann.token, worth);
     let d = await digest(env, ann.token);
     expect(d.worth).toEqual([]);
-    expect(byId(d.rest)[worth]).toEqual({ item_id: worth, title: "Cooler water", signal: "seen", verdict: "worth_deep_dive", in_queue: false, available: true, can_restore: true });
+    expect(byId(d.rest)[worth]).toEqual({ item_id: worth, title: "Cooler water", site: null, signal: "seen", verdict: "worth_deep_dive", in_queue: false, available: true, can_restore: true });
 
     await unmark(env, ann.token, worth);
     d = await digest(env, ann.token);
@@ -95,12 +95,12 @@ describe("core#163: a line of a digest's rest carries the verdict of its item", 
       expect(d.counts).toEqual({ saved: 4, worth: 0 });
       expect(d.worth).toEqual([]);
       const rest = byId(d.rest);
-      expect(rest[worth]).toEqual({ item_id: worth, title: "Cooler water", signal: "seen", verdict: "worth_deep_dive", in_queue: false, available: false, can_restore: false });
-      expect(rest[known]).toEqual({ item_id: known, title: "Oolong", signal: null, verdict: "good_to_know", in_queue: false, available: false, can_restore: false });
-      expect(rest[unread]).toEqual({ item_id: unread, title: "Would not open", signal: null, in_queue: false, available: false, can_restore: false });
+      expect(rest[worth]).toEqual({ item_id: worth, title: "Cooler water", site: null, signal: "seen", verdict: "worth_deep_dive", in_queue: false, available: false, can_restore: false });
+      expect(rest[known]).toEqual({ item_id: known, title: "Oolong", site: null, signal: null, verdict: "good_to_know", in_queue: false, available: false, can_restore: false });
+      expect(rest[unread]).toEqual({ item_id: unread, title: "Would not open", site: null, signal: null, in_queue: false, available: false, can_restore: false });
       expect(rest[unread]).not.toHaveProperty("verdict");
       // The one that is still there is untouched.
-      expect(rest[skip]).toEqual({ item_id: skip, title: "Teapot", signal: null, verdict: "skippable", in_queue: false, available: true, can_restore: false });
+      expect(rest[skip]).toEqual({ item_id: skip, title: "Teapot", site: null, signal: null, verdict: "skippable", in_queue: false, available: true, can_restore: false });
     });
 
     it("a worth line not dealt with whose item was deleted stays a worth line, as before", async () => {
