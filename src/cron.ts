@@ -11,6 +11,7 @@ import { keepHandledLines } from "./services/digests";
 import { loadFetchSettings } from "./services/fetchers";
 import { fetchItemContent, filesOfItem, saveHold, WAITING_STATES } from "./services/items";
 import { leaveQueueStatements } from "./services/notes";
+import { availability, closedSource } from "./services/sources";
 import { failOverdueTurns } from "./services/thread";
 import { sendDueNotifications } from "./services/notify";
 import { cancelArchivedJob, pollVideo, POLLS_PER_RUN, type WaitingItem } from "./services/video";
@@ -53,10 +54,11 @@ export async function fetchFallback(env: Env): Promise<void> {
     .all<ItemRow>();
   for (const item of rows.results) {
     if (item.fetch_attempts > 2) {
-      await env.DB.prepare(
-        "UPDATE items SET fetch_state = 'failed', content_unavailable = CASE WHEN body IS NULL OR body = '' THEN 1 ELSE 0 END WHERE id = ? AND user_id = ? AND fetch_state = 'pending'",
-      )
-        .bind(item.id, item.user_id)
+      // Given up without a read. An item of a source in the list is judged as at the end of a read (core#167): with
+      // a picture the phone added it has content, and without anything it says why.
+      const had = availability(closedSource(item.url), "body IS NULL OR body = ''");
+      await env.DB.prepare(`UPDATE items SET fetch_state = 'failed', ${had.sql} WHERE id = ? AND user_id = ? AND fetch_state = 'pending'`)
+        .bind(...had.binds, item.id, item.user_id)
         .run();
     } else {
       await fetchItemContent(env, item);

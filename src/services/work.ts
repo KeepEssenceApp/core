@@ -517,16 +517,20 @@ export async function submitResults(
   /** An analysis in this hand-in says its item could not be read. */
   let unreadable = false;
   const refuse = (ref: string, why: keyof typeof REASONS) => outcomes.push({ ref, accepted: false, reason: REASONS[why][lang] });
-  const accept = (ref: string) => {
+  /**
+   * SQL, with its three binds: the claim still names this piece as the batch runs. A picture that reaches an item
+   * while a claim holds it for analysis takes the item out of that claim (services/pictures.ts, core#167): what
+   * the claim read may not have had the picture in it. The refs were read at the start of this request, and the
+   * picture can come between that read and the batch, so the batch asks again where it writes.
+   */
+  const stillNamed = (ref: string) => ({ sql: "EXISTS (SELECT 1 FROM claims c, json_each(c.refs) j WHERE c.id = ? AND c.user_id = ? AND j.value = ?)", binds: [claim.id, user.id, ref] });
+  const accept = (ref: string, whileNamed = false) => {
     outcomes.push({ ref, accepted: true });
+    const named = stillNamed(ref);
     statements.push(
-      env.DB.prepare("INSERT OR IGNORE INTO submissions (user_id, kind, ref, claim_id, created_at) VALUES (?, ?, ?, ?, ?)").bind(
-        user.id,
-        claim.kind,
-        ref,
-        claim.id,
-        t,
-      ),
+      whileNamed
+        ? env.DB.prepare(`INSERT OR IGNORE INTO submissions (user_id, kind, ref, claim_id, created_at) SELECT ?, ?, ?, ?, ? WHERE ${named.sql}`).bind(user.id, claim.kind, ref, claim.id, t, ...named.binds)
+        : env.DB.prepare("INSERT OR IGNORE INTO submissions (user_id, kind, ref, claim_id, created_at) VALUES (?, ?, ?, ?, ?)").bind(user.id, claim.kind, ref, claim.id, t),
     );
   };
 
@@ -582,6 +586,12 @@ export async function submitResults(
         accept(r.item_id);
       }
     } else {
+      // Which of the items have an analysis already: one that is analysed again (a picture came, core#167) is not a new one.
+      const analysedBefore = new Set(
+        ids.length === 0
+          ? []
+          : (await env.DB.prepare(`SELECT item_id FROM analyses WHERE user_id = ? AND item_id IN (${ids.map(() => "?").join(",")})`).bind(user.id, ...ids).all<{ item_id: string }>()).results.map((row) => row.item_id),
+      );
       for (const r of pending) {
         const item = items.get(r.item_id);
         if (!item) {
@@ -601,16 +611,18 @@ export async function submitResults(
             `INSERT OR REPLACE INTO analyses (item_id, user_id, unavailable, summary, key_fact, points, verdict, related_hint, assistant_id, claim_id, created_at)
              SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11 WHERE EXISTS (SELECT 1 FROM items WHERE id = ?1 AND user_id = ?2)`,
           ).bind(item.id, user.id, a.unavailable ? 1 : 0, a.summary, a.key_fact, JSON.stringify(a.points), a.verdict, a.related_hint, actor.assistantId, claim.id, t),
-          env.DB.prepare("UPDATE items SET analysed_at = ?, claim_id = NULL, claim_expires_at = NULL WHERE id = ? AND user_id = ?").bind(t, item.id, user.id),
+          // The item is analysed only while this claim still names it: a picture that came a moment ago took it out
+          // of the claim, and then what is written above is shown until the analysis made with the picture replaces it.
+          env.DB.prepare(`UPDATE items SET analysed_at = ?, claim_id = NULL, claim_expires_at = NULL WHERE id = ? AND user_id = ? AND ${stillNamed(item.id).sql}`).bind(t, item.id, user.id, ...stillNamed(item.id).binds),
         );
         // The day's count is of items analysed, not of hand-ins: a second analysis of the same
-        // item (another claim replacing the first) is not counted again.
-        if (!item.analysed_at) statements.push(countStatement(env, user, "analysed"));
+        // item (another claim replacing the first, or the one made again once a picture came) is not counted again.
+        if (!item.analysed_at && !analysedBefore.has(item.id)) statements.push(countStatement(env, user, "analysed"));
         if (actor.builtIn) {
           statements.push(capStatement(env, user, "analysis"));
           if (user.notify) statements.push(notifyEventStatement(env, user.id, item.id, "analysis"));
         }
-        accept(item.id);
+        accept(item.id, true);
       }
     }
   } else if (claim.kind === "digest") {

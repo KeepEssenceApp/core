@@ -10,6 +10,8 @@ import { truncate } from "../util";
 import { fetchPage, isPublicUrl, type Page } from "./fetchpage";
 import { parseLookup, type Lookup } from "./lookup";
 import { onDomain, THIN_CHARS, XIAOHONGSHU } from "./pagerules";
+import { parseCover, type Cover } from "./pictures";
+import { closedSource } from "./sources";
 
 export type ProviderId = "direct" | "jina" | "firecrawl";
 export const PROVIDERS: ProviderId[] = ["direct", "jina", "firecrawl"];
@@ -87,13 +89,15 @@ export type VideoInfo =
   | { state: "too_long" | "unavailable"; seconds: number | null };
 
 /**
- * A page as a way of reading brought it back; `video` and `lookup` only from the runner. `lookup` is what the
- * runner looked up about a post that says little (its `related`, core#142): it is not the page's text, and nothing
- * that judges the page (`usable`, `longEnough`) looks at it.
+ * A page as a way of reading brought it back; `video`, `lookup` and `cover` only from the runner. `lookup` is what
+ * the runner looked up about a post that says little (its `related`, core#142): it is not the page's text, and
+ * nothing that judges the page (`usable`, `longEnough`) looks at it. `cover` is the post's cover picture itself
+ * (core#167): not the page's text either, and nothing that judges the page looks at it.
  */
 export interface ReadPage extends Page {
   video?: VideoInfo;
   lookup?: Lookup;
+  cover?: Cover;
 }
 
 /** Real content by length alone: what a reader service brings back, and the author's text of a video post. */
@@ -155,7 +159,7 @@ export async function runProvider(env: Env, id: ProviderId, s: FetchSettings, ur
       const res = await outbound(env, `${base}/${url}`, { signal, headers: { accept: "application/json", ...auth } });
       // res.ok holds for 202 too: a video is being read, and the body says which job.
       if (!res.ok) throw new Error(`status ${res.status}`);
-      const j = (await res.json()) as { data?: { title?: string; content?: string }; video?: unknown; related?: unknown };
+      const j = (await res.json()) as { data?: { title?: string; content?: string }; video?: unknown; related?: unknown; cover?: unknown };
       const video = parseVideo(j.video);
       if (res.status === 202 && video?.state !== "reading") throw new Error("the answer named no video job");
       const text = (j.data?.content ?? "").trim();
@@ -164,7 +168,10 @@ export async function runProvider(env: Env, id: ProviderId, s: FetchSettings, ur
       // What the runner looked up about the post stands beside `data`, and is read apart from it: the text above is
       // `data.content` as it came, never cut or added to for it (core#142).
       const lookup = parseLookup(j.related);
-      return { title: (j.data?.title ?? "").trim(), site: "", text: truncate(text, maxChars), ...(video ? { video } : {}), ...(lookup ? { lookup } : {}) };
+      // The cover picture stands beside `data` too (core#167). It is taken only for an address whose row in the list
+      // of sources says so: whether a cover is kept is the list's to say, not the answer's.
+      const cover = closedSource(url)?.cover ? parseCover(j.cover) : null;
+      return { title: (j.data?.title ?? "").trim(), site: "", text: truncate(text, maxChars), ...(video ? { video } : {}), ...(lookup ? { lookup } : {}), ...(cover ? { cover } : {}) };
     }
     const res = await outbound(env, `${base}/v1/scrape`, {
       method: "POST",
@@ -183,20 +190,19 @@ export async function runProvider(env: Env, id: ProviderId, s: FetchSettings, ur
 /** A short fixed list, so the counts never hold an address. */
 export function platformOf(url: string): string {
   let host = "";
-  let path = "";
   try {
-    const u = new URL(url);
-    host = u.hostname.toLowerCase();
-    path = u.pathname;
+    host = new URL(url).hostname.toLowerCase();
   } catch {
     return "other";
   }
-  if (host === "mp.weixin.qq.com" || host.endsWith(".weixin.qq.com")) return "wechat";
-  // A Channels share link is on the bare domain: weixin.qq.com/sph/<id>. Only that path is WeChat; the rest of
-  // the bare domain stays "other". Counted as "other", the link kept the operator's order, the direct read went
-  // first and its shell of scripts (title "视频号") was the title that was kept, while the runner's title, the
+  // An address in the list of sources a reader cannot get into is counted as its row says (services/sources.ts).
+  // That is how a Channels share link, which is on the bare domain (weixin.qq.com/sph/<id>), is WeChat while the
+  // rest of the bare domain stays "other". Counted as "other", the link kept the operator's order, the direct read
+  // went first and its shell of scripts (title "视频号") was the title that was kept, while the runner's title, the
   // author's own sentence, was dropped whenever the caption was under the floor (internal-qa#104).
-  if (host === "weixin.qq.com" && path.startsWith("/sph/")) return "wechat";
+  const closed = closedSource(url);
+  if (closed) return closed.platform;
+  if (host === "mp.weixin.qq.com" || host.endsWith(".weixin.qq.com")) return "wechat";
   if (onDomain(host, XIAOHONGSHU)) return "xiaohongshu";
   return "other";
 }
@@ -226,6 +232,8 @@ export interface Fetched {
   video?: VideoInfo;
   /** What the runner looked up about the post, when it found anything (core#142). Not part of `page`. */
   lookup?: Lookup;
+  /** The post's cover picture, when the runner gave one and the address is one a cover is kept for (core#167). Not part of `page`. */
+  cover?: Cover;
 }
 
 /**
@@ -257,11 +265,15 @@ export async function fetchContent(env: Env, url: string): Promise<Fetched> {
   // So does what was looked up about the post: it is kept whether or not the page it came with counts as content,
   // and it never makes a page count (core#142).
   let found: Lookup | undefined;
+  // And so does the post's cover picture: it is kept whether or not the text it came with counts as content, and it
+  // never makes a page count (core#167).
+  let shown: Cover | undefined;
   for (const id of orderFor(s, url)) {
     if (id !== "direct" && !s[id].enabled) continue;
     try {
-      const { lookup, ...page }: ReadPage = await runProvider(env, id, s, url);
+      const { lookup, cover, ...page }: ReadPage = await runProvider(env, id, s, url);
       found ??= lookup;
+      shown ??= cover;
       if (page.video && page.video.state !== "reading") unread ??= page.video;
       if (usable(page)) {
         // A title the page itself gave (direct) is better than none from a reader.
@@ -271,7 +283,7 @@ export async function fetchContent(env: Env, url: string): Promise<Fetched> {
         const video = page.video?.state === "reading" ? page.video : unread;
         // Counted when it is known to be over; a video still being read is counted when it ends.
         if (video && video.state !== "reading") await countVideo(env, url, false);
-        return { page, thin: false, path: id, ...(video ? { video } : {}), ...(found ? { lookup: found } : {}) };
+        return { page, thin: false, path: id, ...(video ? { video } : {}), ...(found ? { lookup: found } : {}), ...(shown ? { cover: shown } : {}) };
       }
       if (!shell && (page.title || page.text)) shell = page;
     } catch {
@@ -282,7 +294,8 @@ export async function fetchContent(env: Env, url: string): Promise<Fetched> {
   if (unread) await countVideo(env, url, false);
   const video = unread ? { video: unread } : {};
   const lookup = found ? { lookup: found } : {};
-  return shell ? { page: { ...shell, text: "" }, thin: true, path: "none", ...video, ...lookup } : { page: null, thin: false, path: "none", ...video, ...lookup };
+  const cover = shown ? { cover: shown } : {};
+  return shell ? { page: { ...shell, text: "" }, thin: true, path: "none", ...video, ...lookup, ...cover } : { page: null, thin: false, path: "none", ...video, ...lookup, ...cover };
 }
 
 // ---------------------------------------------------------------- the runner's jobs (#103)

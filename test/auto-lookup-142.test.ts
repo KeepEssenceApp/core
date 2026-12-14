@@ -23,6 +23,12 @@ const PREFIX_EN = "Found automatically (not from the video): ";
 /** What the stand-in for the model says of the item itself, and of the entry. */
 const OWN = { summary: "一条视频号帖子，说一个开源排版工具半年涨到两万多星，没有写项目名称。", key_fact: "视频号帖子，作者示例作者", points: ["帖子只有标题和话题，没有写项目名称，视频没有读到。"], verdict: "good_to_know" };
 const SAID = "这条帖子讲的可能是一个开源的排版工具，把纯文字排成可以直接印的版面。";
+/**
+ * The post of these tests is a title and topics with a cover picture, and its video is never read: its analysis is
+ * of the cover and the caption, and its summary opens with the core's own sentence saying so (core#167; held word
+ * for word in channels-cover-167.test.ts). What the model said comes after it.
+ */
+const opened = (summary: string) => `视频没读到，以下按封面和文案。${summary}`;
 
 type Answer = (input: any, n: number) => unknown;
 
@@ -157,7 +163,7 @@ describe("core#142: an answer with `related` (a post that is only a title and to
     expect(system).toContain("not the author's text and not what the video says");
     expect(system).toContain(`never says that the video, the post or the author says it`);
     const view = await detail(env, ann, id);
-    expect(view.analysis).toMatchObject({ unavailable: false, summary: OWN.summary, key_fact: OWN.key_fact, verdict: "good_to_know" });
+    expect(view.analysis).toMatchObject({ unavailable: false, summary: opened(OWN.summary), key_fact: OWN.key_fact, verdict: "good_to_know" });
     expect(view.analysis.points).toEqual([OWN.points[0], `${PREFIX_ZH}${SAID} ${REPO}`]);
     // Nothing the lookup gave is in the fields about the item.
     for (const text of [view.analysis.summary, view.analysis.key_fact, view.analysis.points[0]]) expect(text).not.toContain("example-repo");
@@ -193,7 +199,7 @@ describe("core#142: an answer with `related` (a post that is only a title and to
     expect((await detail(env, ann, id)).analysis.points).toEqual([OWN.points[0], `${PREFIX_ZH}${SAID} ${REPO}`]);
     const digestCall = modelCalls.find((c) => !c.request.system.startsWith("You analyse") && !c.request.system.startsWith("You sort"));
     expect(digestCall).toBeDefined();
-    expect(inputOf(digestCall).analyses).toMatchObject([{ item_id: id, summary: OWN.summary, points: OWN.points }]);
+    expect(inputOf(digestCall).analyses).toMatchObject([{ item_id: id, summary: opened(OWN.summary), points: OWN.points }]);
     expect(JSON.stringify(digestCall.request)).not.toContain("example-repo");
     expect(JSON.stringify(digestCall.request)).not.toContain("自动查找");
     expect((await call(env, "GET", "/v1/digests/latest", { token: ann.token })).text).not.toContain("example-repo");
@@ -460,7 +466,7 @@ describe("core#142: what the built-in assistant may do with the lookup", () => {
     const { auto_lookup: _block, ...facts } = inputOf(asked[0]);
     expect(inputOf(asked[1])).toEqual(facts);
     const view = await detail(env, ann, id);
-    expect(view.analysis.summary).toBe(OWN.summary);
+    expect(view.analysis.summary).toBe(opened(OWN.summary));
     expect(view.analysis.points).toEqual(OWN.points);
     expect(JSON.stringify(view.analysis)).not.toContain("example-repo");
     // The item still has what was found, for whoever shows it apart.
@@ -481,7 +487,7 @@ describe("core#142: what the built-in assistant may do with the lookup", () => {
     await runMinute(env);
     expect(analysisCalls(modelCalls)).toHaveLength(2);
     const view = await detail(env, ann, id);
-    expect(view.analysis).toMatchObject({ unavailable: false, summary: OWN.summary, key_fact: "", related_hint: null });
+    expect(view.analysis).toMatchObject({ unavailable: false, summary: opened(OWN.summary), key_fact: "", related_hint: null });
     expect(view.analysis.points).toEqual([OWN.points[0], `${PREFIX_ZH}${SAID} ${REPO}`]);
   });
 
@@ -499,7 +505,7 @@ describe("core#142: what the built-in assistant may do with the lookup", () => {
     expect(inputOf(asked[2])).not.toHaveProperty("auto_lookup");
     expect(asked[2].request.system).not.toContain("auto_lookup");
     const view = await detail(env, ann, id);
-    expect(view.analysis).toMatchObject({ unavailable: false, summary: OWN.summary });
+    expect(view.analysis).toMatchObject({ unavailable: false, summary: opened(OWN.summary) });
     expect(view.analysis.points).toEqual(OWN.points);
   });
 
@@ -531,7 +537,7 @@ describe("core#142: what the built-in assistant may do with the lookup", () => {
       // field about the item holds the name only the lookup gave.
       expect(await rowOf(env, id), name).toMatchObject({ analysis_attempts: 0 });
       const view = await detail(env, who, id);
-      expect(view.analysis, name).toMatchObject({ unavailable: false, summary: first.summary, key_fact: first.key_fact });
+      expect(view.analysis, name).toMatchObject({ unavailable: false, summary: opened(String(first.summary)), key_fact: first.key_fact });
       expect(view.analysis.points, name).toEqual(points);
       expect(view.analysis.summary, name).not.toContain("example-repo");
     }

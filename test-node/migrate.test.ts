@@ -9,6 +9,8 @@
 // 0107 is the wait of an item whose analysis failed because the model's side was down (core#137): two columns of
 // `items`, and no row is changed.
 // 0108 is what an automatic lookup found about a post (core#142): one nullable column of `items`, and no row is changed.
+// 0109 is why an item's content could not be had and where a picture of an item came from (core#167): one nullable
+// column of `items` and one of `item_attachments`, and no row is changed.
 import { describe, expect, it } from "vitest";
 import { NodeD1Database } from "../src/node/d1";
 import { applyMigrations, readMigrations, type Migration } from "../src/node/migrate";
@@ -20,8 +22,8 @@ const tables = (db: NodeD1Database): string[] => db.execute<{ name: string }>("S
 const later = (n: string): Migration => ({ name: `${n}_later.sql`, queries: [`CREATE TABLE later_${n} (id TEXT PRIMARY KEY)`] });
 
 describe("migrations: what has not run is every file d1_migrations does not name", () => {
-  it("the repository's own files are 0001..0009, 0013 and 0100..0108, and a new database gets them in that order", () => {
-    expect(REAL.map((m) => m.name.slice(0, 4))).toEqual(["0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009", "0013", "0100", "0101", "0102", "0103", "0104", "0105", "0106", "0107", "0108"]);
+  it("the repository's own files are 0001..0009, 0013 and 0100..0109, and a new database gets them in that order", () => {
+    expect(REAL.map((m) => m.name.slice(0, 4))).toEqual(["0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009", "0013", "0100", "0101", "0102", "0103", "0104", "0105", "0106", "0107", "0108", "0109"]);
     const db = new NodeD1Database(":memory:");
     expect(applyMigrations(db, REAL)).toEqual(REAL.map((m) => m.name));
     expect(applyMigrations(db, REAL)).toEqual([]);
@@ -175,6 +177,8 @@ describe("migrations: what has not run is every file d1_migrations does not name
 
   it("0108 on a database that holds items: one column more on `items`, empty for every item there is, and nothing else changed", () => {
     const db = new NodeD1Database(":memory:");
+    // The files as they were when 0108 was the last one.
+    const REAL = ALL.filter((m) => m.name < "0109");
     const before = REAL.filter((m) => m.name < "0108");
     expect(before).toHaveLength(REAL.length - 1);
     applyMigrations(db, before);
@@ -209,14 +213,55 @@ describe("migrations: what has not run is every file d1_migrations does not name
     db.close();
   });
 
+  it("0109 on a database that holds items and their pictures: one column more on `items` and one on `item_attachments`, empty for every row there is, and nothing else changed", () => {
+    const db = new NodeD1Database(":memory:");
+    const before = REAL.filter((m) => m.name < "0109");
+    expect(before).toHaveLength(REAL.length - 1);
+    applyMigrations(db, before);
+    const columns = (table: string) => db.execute<{ name: string; type: string; notnull: number; dflt_value: unknown }>(`SELECT name, type, "notnull", dflt_value FROM pragma_table_info('${table}') ORDER BY cid`, []).results;
+    const schema = () => db.execute<{ type: string; name: string; sql: string | null }>("SELECT type, name, sql FROM sqlite_schema WHERE name NOT IN ('items', 'item_attachments', 'd1_migrations') ORDER BY type, name", []).results;
+    const [itemsHad, picturesHad, restWas] = [columns("items"), columns("item_attachments"), schema()];
+    db.execute("INSERT INTO users (id, email, created_at) VALUES ('usr_1', 'ann@example.com', 1)", []);
+    // Rows as the version before left them: an item whose content was had, one whose content was not, and a picture a client sent.
+    const insertItem = (id: string, body: string | null, unavailable: number) =>
+      db.execute(
+        "INSERT INTO items (id, user_id, kind, url, title, opening, body, source, content_unavailable, fetch_state, expiry_days, expires_at, hard_expires_at, created_at) VALUES (?, 'usr_1', 'link', 'https://example.com/a', 't', ?, ?, 'web', ?, ?, 30, 100, 200, 1)",
+        [id, body ?? "", body, unavailable, body ? "done" : "failed"],
+      );
+    const insertPicture = (itemId: string, assetId: string) => db.execute("INSERT INTO item_attachments (item_id, user_id, asset_id, created_at) VALUES (?, 'usr_1', ?, 1)", [itemId, assetId]);
+    insertItem("itm_read", "the author's own words", 0);
+    insertItem("itm_not_read", null, 1);
+    insertPicture("itm_not_read", "fil_1");
+    // The adapter remembers a statement's columns by its text (src/node/d1.ts): after the migration the rows are read
+    // with another text, as a process started after it does.
+    const read = (table: string, when = "") => db.execute<Record<string, unknown>>(`SELECT rowid AS rowid, * FROM ${table} ORDER BY rowid${when}`, []).results;
+    const [itemsWere, picturesWere] = [read("items"), read("item_attachments")];
+
+    expect(applyMigrations(db, REAL)).toEqual(["0109_unavailable_reason.sql"]);
+    // One column more on each of the two tables, the last; the others are as they were, and so is every other table and every index.
+    expect(columns("items")).toEqual([...itemsHad, { name: "unavailable_reason", type: "TEXT", notnull: 0, dflt_value: null }]);
+    expect(columns("item_attachments")).toEqual([...picturesHad, { name: "source", type: "TEXT", notnull: 0, dflt_value: null }]);
+    expect(schema()).toEqual(restWas);
+    // No row was changed: an item that was not read has no reason, as a client was told before, and a picture is a client's.
+    expect(read("items", " -- after")).toEqual(itemsWere.map((r) => ({ ...r, unavailable_reason: null })));
+    expect(read("item_attachments", " -- after")).toEqual(picturesWere.map((r) => ({ ...r, source: null })));
+    // The version before writes an item and a picture by naming their columns: it still can, and the two columns stay empty.
+    insertItem("itm_by_old_version", null, 1);
+    insertPicture("itm_by_old_version", "fil_2");
+    expect(db.execute("SELECT content_unavailable, unavailable_reason FROM items WHERE id = 'itm_by_old_version'", []).results).toEqual([{ content_unavailable: 1, unavailable_reason: null }]);
+    expect(db.execute("SELECT asset_id, source FROM item_attachments WHERE item_id = 'itm_by_old_version'", []).results).toEqual([{ asset_id: "fil_2", source: null }]);
+    expect(applyMigrations(db, REAL)).toEqual([]);
+    db.close();
+  });
+
   it("files with a smaller number than one that ran are applied when they arrive, once, in the order of their names", () => {
     const db = new NodeD1Database(":memory:");
     applyMigrations(db, REAL);
     const merged = [...REAL, later("0012"), later("0010"), later("0011")].sort((a, b) => (a.name < b.name ? -1 : 1));
-    expect(merged.map((m) => m.name.slice(0, 4)).slice(-13)).toEqual(["0010", "0011", "0012", "0013", "0100", "0101", "0102", "0103", "0104", "0105", "0106", "0107", "0108"]);
+    expect(merged.map((m) => m.name.slice(0, 4)).slice(-14)).toEqual(["0010", "0011", "0012", "0013", "0100", "0101", "0102", "0103", "0104", "0105", "0106", "0107", "0108", "0109"]);
     expect(applyMigrations(db, merged)).toEqual(["0010_later.sql", "0011_later.sql", "0012_later.sql"]);
     expect(tables(db)).toEqual(["later_0010", "later_0011", "later_0012"]);
-    // 0013 and 0100..0108 have their one row still: they were not run again.
+    // 0013 and 0100..0109 have their one row still: they were not run again.
     expect(names(db)).toEqual([...REAL.map((m) => m.name), "0010_later.sql", "0011_later.sql", "0012_later.sql"]);
     expect(applyMigrations(db, merged)).toEqual([]);
     db.close();

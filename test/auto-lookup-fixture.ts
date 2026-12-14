@@ -8,8 +8,15 @@
 // text, and the name of the engine in `searched`. Nothing here was read from anywhere, and no request was made.
 //
 // `data.content` is the service's text for a Channels post as it is with the lookup off: the author's caption, then
-// the service's own lines (author, time, counts, why the video is not read). It does not hold the lookup's section:
-// this is the way of asking in which the service answers `related` only as a field, the one the core is built for.
+// the service's own lines (author, time, counts). It does not hold the lookup's section: this is the way of asking
+// in which the service answers `related` only as a field, the one the core is built for. Nor does it end with the
+// service's sentence on why the video is not read: the service stopped writing it for the core when it began to
+// give the post's cover picture beside `data` (`cover`, core#167), and this answer has both as the service gives
+// them now. The picture is made up as well: the first bytes of a PNG and four more, nothing anyone could look at.
+//
+// The cover matters to these tests for one reason: a post that is only a title and topics, with no picture, is one
+// of which nothing was had (core#167), and such an item is not analysed at all. With its cover it is, and what the
+// analysis may do with the lookup is what is held here.
 export const POST_URL = "https://weixin.qq.com/sph/sphExample01";
 
 export const POST_ANSWER = {
@@ -18,11 +25,19 @@ export const POST_ANSWER = {
   "data": {
     "title": "这个开源排版工具，半年涨到 2.1 万 Star",
     "url": "https://weixin.qq.com/sph/sphExample01",
-    "content": "这个开源排版工具，半年涨到 2.1 万 Star#排版工具#开源项目#github#效率工具\n\n作者：示例作者\n发布：2026-12-01 12:00（北京时间）\n点赞 128 · 转发 64 · 评论 8 · 收藏 256\n\n（微信视频号：视频本身读不到——文件要临时凭据并且加密；这里只有作者写的文案和公开数据，没有视频转写。）"
+    "content": "这个开源排版工具，半年涨到 2.1 万 Star#排版工具#开源项目#github#效率工具\n\n作者：示例作者\n发布：2026-12-01 12:00（北京时间）\n点赞 128 · 转发 64 · 评论 8 · 收藏 256"
   },
   "video": {
     "state": "unavailable",
     "seconds": null
+  },
+  "cover": {
+    "state": "ok",
+    "type": "image/png",
+    "bytes": 12,
+    "width": null,
+    "height": null,
+    "base64": "iVBORw0KGgoBAgME"
   },
   "related": {
     "state": "found",
@@ -62,4 +77,4 @@ export const POST_ANSWER = {
 } as const;
 
 /** The same answer without the lookup: what the service says while the lookup is off for the core. */
-export const POST_ANSWER_OFF = { code: POST_ANSWER.code, status: POST_ANSWER.status, data: POST_ANSWER.data, video: POST_ANSWER.video } as const;
+export const POST_ANSWER_OFF = { code: POST_ANSWER.code, status: POST_ANSWER.status, data: POST_ANSWER.data, video: POST_ANSWER.video, cover: POST_ANSWER.cover } as const;
