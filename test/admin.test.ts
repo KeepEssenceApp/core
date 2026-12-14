@@ -652,10 +652,21 @@ describe("admin: no content", () => {
     for (const path of [...gets, "/admin/users?q=ann&status=active&limit=200", "/admin/usage?days=90", "/admin/audit?limit=200"]) {
       keep(await admin(env, "GET", path), 200);
     }
+    // The ids that are in the database (usr_…, aud_…), whichever table holds them. They are random: sixteen
+    // characters of base64url, "-" and "_" among them, now and then spell "tea", so an answer is looked through
+    // without them. Only a whole run of id characters that is one of these ids is left out: anything else stays
+    // in, however much it looks like an id.
+    const ids = new Set<string>();
+    for (const { name } of await db(env, "SELECT name FROM sqlite_master WHERE type = 'table'")) {
+      if (/^(sqlite_|_cf_|d1_)/i.test(name)) continue;
+      const rows = await db(env, `SELECT id FROM "${name}"`).catch(() => []); // a table without an id column
+      for (const row of rows) if (typeof row.id === "string") ids.add(row.id);
+    }
+    expect(ids.has(ann.userId)).toBe(true);
+    const withoutIds = (text: string) => text.replace(/[\w-]+/g, (run) => (ids.has(run) ? "" : run));
     for (const text of seen) {
       expect(text).not.toContain(MARKER);
-      // Not in the random ids (usr_…, itm_…) either: sixteen random letters now and then spell "tea".
-      expect(text.toLowerCase().replace(/\b[a-z]{2,5}_[a-z0-9]{8,}\b/g, "")).not.toContain("tea");
+      expect(withoutIds(text).toLowerCase()).not.toContain("tea");
       expect(text).not.toContain("What I learnt");
     }
     // The detail does carry what it may: names of devices and assistants, and numbers.
