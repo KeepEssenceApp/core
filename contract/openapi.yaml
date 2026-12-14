@@ -2515,6 +2515,19 @@ components:
         created_at: { type: string, format: date-time }
         stage: { type: string, enum: [saved, triaged, analysed], description: How far the item got. }
         content_unavailable: { type: boolean }
+        unavailable_reason:
+          type: [string, "null"]
+          enum: [video_only, app_only, login, not_found, null]
+          description: >
+            Why the content of the item could not be had, where the core knows it; optional, and absent or null
+            where it does not (and on an older core). The core decides it by rules on the item's address, from
+            its one list of sources a reader cannot get into; no model has a say in it. `video_only`: the post
+            is a video with little or nothing written beside it, and the video could not be read. `app_only`:
+            the page opens only in the source's own app. `login`: the source asks for a login before it shows
+            the page. `not_found`: the page is gone. A client says the reason in its own words by this key,
+            wherever it says that the content was not had (`content_unavailable`) or that the item could not
+            be analysed (`Analysis.unavailable`); without a reason it says what it said before. More values
+            may come: a client takes one it does not know as no reason given.
         video_state:
           type: [string, "null"]
           enum: [reading, recognized, no_speech, too_long, unavailable, null]

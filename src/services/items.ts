@@ -10,7 +10,9 @@ import { assetText, isTextType, type AssetRow } from "./assets";
 import { cancelJob, fetchContent } from "./fetchers";
 import { lookupColumn } from "./lookup";
 import { titleWins, usableTitle, withoutSiteTag } from "./pagerules";
+import { keepCover } from "./pictures";
 import { siteOf } from "./fetchpage";
+import { availability, closedSource, saysEnough, UNAVAILABLE_REASONS, type UnavailableReason } from "./sources";
 
 export const OPENING_CHARS = 500;
 
@@ -75,7 +77,7 @@ export const WAITING_STATES = "('pending', 'video_wait')";
 // No `recognized_text` here: lists, digests and notifications never carry it. The detail view and
 // the export add it themselves.
 export const ITEM_SELECT = `
-  i.id, i.user_id, i.kind, i.url, i.title, i.site, i.opening, i.asset_id, i.source, i.content_unavailable,
+  i.id, i.user_id, i.kind, i.url, i.title, i.site, i.opening, i.asset_id, i.source, i.content_unavailable, i.unavailable_reason,
   i.fetch_state, i.video_state, i.pinned, i.expiry_days, i.expires_at, i.hard_expires_at, i.queue_holds, i.dispatch_to,
   i.triaged_at, i.analysed_at, i.digest_day, i.signal, i.created_at, i.claim_id, i.claim_expires_at,
   a.unavailable AS a_unavailable, a.summary AS a_summary, a.key_fact AS a_key_fact, a.points AS a_points,
@@ -158,7 +160,18 @@ export function claimHeld(row: { claim_id: string | null; claim_expires_at: numb
   return !!row.claim_id && (row.claim_expires_at ?? 0) > t;
 }
 
+/**
+ * Why the content of the item could not be had, as a client is told it (`Item.unavailable_reason`, core#167): one of
+ * the contract's words, and only for an item whose content was not had. Nothing otherwise, and then the key is not
+ * written at all: an item whose content was had has no reason, whatever became of its video.
+ */
+export function unavailableReason(row: Pick<ItemRow, "content_unavailable" | "unavailable_reason">): UnavailableReason | undefined {
+  if (row.content_unavailable !== 1) return undefined;
+  return UNAVAILABLE_REASONS.find((r) => r === row.unavailable_reason);
+}
+
 export function itemView(row: ItemJoined, names: Names, lang: Lang, tz?: string) {
+  const reason = unavailableReason(row);
   return {
     id: row.id,
     kind: row.kind,
@@ -168,6 +181,8 @@ export function itemView(row: ItemJoined, names: Names, lang: Lang, tz?: string)
     created_at: iso(row.created_at),
     stage: row.analysed_at ? "analysed" : row.triaged_at ? "triaged" : "saved",
     content_unavailable: row.content_unavailable === 1,
+    // Only when the content was not had and the core knows why; no key otherwise.
+    ...(reason ? { unavailable_reason: reason } : {}),
     video_state: row.video_state ?? null,
     dispatch_to: row.dispatch_to ? { id: row.dispatch_to, name: names.get(row.dispatch_to) ?? "" } : null,
     days_left: daysLeft(row, now(), tz),
@@ -266,12 +281,20 @@ export async function fetchItemContent(env: Env, item: Pick<ItemRow, "id" | "use
   // being read is not: the item waits for it (below).
   const unread = got?.video && got.video.state !== "reading" ? got.video.state : null;
   // What was looked up about the post (core#142) is stored in its own column, whatever became of the page: it is
-  // not the body, it is not counted as content, and NULL when nothing was found.
+  // not the body, it never makes a page that was not read count as read, and NULL when nothing was found.
   const lookup = lookupColumn(got?.lookup);
+  // The row of the item's address in the list of sources a reader cannot get into (core#167), or none. For such an
+  // item, whether its content was had is judged by more than whether there is text (`availability`), and the cover
+  // picture the reading service gave is kept with it. The cover goes in first, so that the statement below, which
+  // says whether anything was had, sees it; whatever became of the page, the picture is the item's.
+  const source = closedSource(item.url);
+  if (source?.cover && got?.cover) await keepCover(env, item, got.cover);
   if (page && got?.video?.state === "reading") {
     await waitForVideo(env, item, page, got.video.job, lookup);
     return;
   }
+  /** No text at all: what "not fetched" always went by. Text the client already sent is content. */
+  const noText = availability(source, "body IS NULL OR body = ''");
   if (page && got?.thin) {
     // Only a shell came back (navigation words, a verification wall). Its title is worth keeping;
     // its words are not content, and must not be analysed as if they were (QA #86).
@@ -279,32 +302,44 @@ export async function fetchItemContent(env: Env, item: Pick<ItemRow, "id" | "use
     const offered = keep ? "" : pageTitle(page, item);
     await env.DB.prepare(
       `UPDATE items SET fetch_state = 'failed', title = ?, title_from = ?, site = COALESCE(NULLIF(?, ''), site),
-         content_unavailable = CASE WHEN body IS NULL OR body = '' THEN 1 ELSE 0 END, video_state = ?, auto_lookup = ?
+         ${noText.sql}, video_state = ?, auto_lookup = ?
        WHERE id = ? AND user_id = ? AND fetch_state = 'pending'`,
     )
-      .bind(keep ? item.title : offered || item.title, keep ? "client" : offered && offered !== item.title ? "fetch" : item.title_from, page.site, unread, lookup, item.id, item.user_id)
+      .bind(keep ? item.title : offered || item.title, keep ? "client" : offered && offered !== item.title ? "fetch" : item.title_from, page.site, ...noText.binds, unread, lookup, item.id, item.user_id)
       .run();
     return;
   }
   if (!page) {
     // Text the client already sent is content; only a link with nothing at all is "unavailable".
     await env.DB.prepare(
-      `UPDATE items SET fetch_state = 'failed', content_unavailable = CASE WHEN body IS NULL OR body = '' THEN 1 ELSE 0 END, video_state = ?, auto_lookup = ?
+      `UPDATE items SET fetch_state = 'failed', ${noText.sql}, video_state = ?, auto_lookup = ?
        WHERE id = ? AND user_id = ? AND fetch_state = 'pending'`,
     )
-      .bind(unread, lookup, item.id, item.user_id)
+      .bind(...noText.binds, unread, lookup, item.id, item.user_id)
       .run();
     return;
   }
   const keepTitle = item.title_from === "client" && item.title;
   const title = keepTitle ? item.title : readTitle(page, item);
   const body = item.body ? item.body : page.text;
+  // The page was read. For a source in the list that is not yet "the content was had": the reading service's text
+  // of such a post always has its own lines in it (the author, the time, the counts), so what counts is how much
+  // the author wrote, and with too little of that the item has content only if it has a picture (core#167). Text
+  // the client sent is content, as everywhere.
+  //
+  // One more thing keeps such a post from being "nothing was had": something the lookup found about it (core#142).
+  // A post that is only a title, with no cover and no picture of the screen, was analysed before the list existed,
+  // from its few words and what was found, and it still is: what was found is real information about the post, and
+  // an item that gets an analysis today must not be left without one. Only when nothing was found either is nothing
+  // had. This is the one place where the lookup has a say: where the page was not read at all, or came back as a
+  // shell whose words are not kept, there is nothing to analyse, with or without it (as it was).
+  const read = availability(source, source && !item.body && !saysEnough(source, page.text) && !lookup ? "1 = 1" : "1 = 0");
   await env.DB.prepare(
     `UPDATE items SET fetch_state = 'done', title = ?, title_from = ?, site = COALESCE(NULLIF(?, ''), site), body = ?, opening = ?,
-       content_unavailable = 0, video_state = ?, auto_lookup = ?
+       ${read.sql}, video_state = ?, auto_lookup = ?
      WHERE id = ? AND user_id = ? AND fetch_state = 'pending'`,
   )
-    .bind(title, keepTitle ? "client" : "fetch", page.site, body, truncate(body, OPENING_CHARS), unread, lookup, item.id, item.user_id)
+    .bind(title, keepTitle ? "client" : "fetch", page.site, body, truncate(body, OPENING_CHARS), ...read.binds, unread, lookup, item.id, item.user_id)
     .run();
 }
 

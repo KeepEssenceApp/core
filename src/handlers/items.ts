@@ -1,6 +1,5 @@
 // Saving, and everything a reading client does with items.
 import { DAY, MINUTE, now } from "../clock";
-import { CONTRACT } from "../generated/contract";
 import { LIMITS, num, type Env } from "../env";
 import { err } from "../errors";
 import { NO_CONTENT, ok, type Cx, type Handler, type ItemRow, type Result } from "../types";
@@ -13,6 +12,7 @@ import { cancelJob } from "../services/fetchers";
 import { idempotent, rateLimit, type Answer } from "../services/guard";
 import { lookupView } from "../services/lookup";
 import { withoutSiteTag } from "../services/pagerules";
+import { arrivedStatements, PICTURE_TYPES, pictureStatements } from "../services/pictures";
 import {
   bodyMaxChars,
   cleanTitle,
@@ -75,9 +75,6 @@ const REFUSED = {
 const REFUSED_REASON: Record<keyof typeof REFUSED, RefusedReason> = { address: "bad_address", gone: "file_gone", pending: "file_pending" };
 const refused = (why: keyof typeof REFUSED) => because(REFUSED_REASON[why], err("bad_request", REFUSED[why].zh, REFUSED[why].en));
 const noRoom = (kind: "image" | "file") => because("no_room", err("bad_request", NO_ROOM[kind].zh, NO_ROOM[kind].en));
-
-/** The four types a picture of an item may have: the image types among those a file may have at all. */
-const PICTURE_TYPES: readonly string[] = (CONTRACT.enums.AssetType as readonly string[]).filter((type) => type.startsWith("image/"));
 
 /**
  * What is heard for a file that was sent as a picture and is not an image. Two sentences, because the two requests
@@ -181,28 +178,6 @@ async function pictureFile(env: Env, userId: string, assetId: string, sent: "add
 async function fits(env: Env, userId: string, files: AssetRow[]): Promise<boolean> {
   if (files.some((f) => f.status === "over_quota")) return false;
   return hasRoom(await storageOf(env, userId, files.map((f) => f.id)));
-}
-
-/**
- * Statements: one picture of an item, and its reference to the file. The row takes its owner from the file's row and
- * its item from the item's row as they are when the batch runs: a file that is gone, or an item that is no longer
- * living or already has all the pictures it can take, gives NULL, the column refuses it, and the batch as a whole writes nothing (as for an item's own file, above).
- */
-function pictureStatements(env: Env, userId: string, itemId: string, assetId: string, t: number, itemIsNew = false): D1PreparedStatement[] {
-  // An item saved before takes the picture only while it has fewer than it can take. That is counted here, in the
-  // statement that writes, not read beforehand: two requests at the same moment each see the other's row or do not
-  // write. An item being saved now has its pictures counted in the request.
-  const item = itemIsNew
-    ? "?"
-    : `(SELECT id FROM items WHERE id = ? AND user_id = ? AND archived_at IS NULL
-          AND (SELECT COUNT(*) FROM item_attachments WHERE item_id = items.id) < ${LIMITS.item_attachments_max})`;
-  return [
-    env.DB.prepare(
-      `INSERT INTO item_attachments (item_id, user_id, asset_id, created_at)
-       VALUES (${item}, (SELECT user_id FROM assets WHERE id = ? AND user_id = ? AND status = 'stored'), ?, ?)`,
-    ).bind(...(itemIsNew ? [itemId] : [itemId, userId]), assetId, userId, assetId, t),
-    refStatement(env, userId, assetId, 1),
-  ];
 }
 
 /** Statements: a new item's row, its source tag and its count. `owner` is SQL for the row's `user_id`, with its binds. */
@@ -366,7 +341,7 @@ async function save(cx: Cx, answer: Answer): Promise<Result> {
   ];
   if (imageStored) statements.push(refStatement(env, user.id, asset!.id, 1));
   // The pictures go in after the item, in the order of the request: that order is the order they are listed in.
-  for (const picture of pictures) statements.push(...pictureStatements(env, user.id, id, picture, t, true));
+  for (const picture of pictures) statements.push(...pictureStatements(env, user.id, id, picture, t, { itemIsNew: true }));
   if (b.kind === "text") statements.push(await rememberClip(env, user.id, b.text ?? "", id, t));
   try {
     await env.DB.batch(statements);
@@ -444,7 +419,8 @@ async function addPicture(cx: Cx, item: ItemRow, assetId: string, answer: Answer
   if (!(await fits(env, user.id, [file]))) throw noRoom("image");
   const added = ok(result("added", [...had, assetId]), 201);
   try {
-    await env.DB.batch([...pictureStatements(env, user.id, item.id, assetId, t), answer(added)]);
+    // With the picture's row, in the one batch: the item has content now and is analysed again with it (core#167).
+    await env.DB.batch([...pictureStatements(env, user.id, item.id, assetId, t), ...arrivedStatements(env, user.id, item.id), answer(added)]);
   } catch (e) {
     // The same picture sent twice at the same moment: the second one finds it there.
     if (String(e).includes("UNIQUE")) return ok(result("already", await picturesOf(env, user.id, item.id)));

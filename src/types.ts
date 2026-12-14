@@ -92,6 +92,8 @@ export interface ItemRow {
   clip_text_key: string | null;
   source: string;
   content_unavailable: number;
+  /** Why the content could not be had, where the core knows it (services/sources.ts, core#167); NULL: it was had, or the reason is not known. */
+  unavailable_reason: string | null;
   /** pending: the page is being read; video_wait: the words of its video are being read (#103); done, failed, none. */
   fetch_state: string;
   fetch_attempts: number;
