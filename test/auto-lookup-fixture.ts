@@ -14,9 +14,11 @@
 // give the post's cover picture beside `data` (`cover`, core#167), and this answer has both as the service gives
 // them now. The picture is made up as well: the first bytes of a PNG and four more, nothing anyone could look at.
 //
-// The cover matters to these tests for one reason: a post that is only a title and topics, with no picture, is one
-// of which nothing was had (core#167), and such an item is not analysed at all. With its cover it is, and what the
-// analysis may do with the lookup is what is held here.
+// The cover matters to these tests for one reason: they hold the same post with the lookup and without it side by
+// side, and a post that is only a title and topics, with no picture and nothing found about it, is one of which
+// nothing was had (core#167): it is not analysed at all. With its cover it is analysed either way, and what the
+// analysis may do with the lookup is what is held here. (Without a cover, the post of which something was found is
+// analysed as well, as it was before core#167: that is held in channels-cover-167.test.ts.)
 export const POST_URL = "https://weixin.qq.com/sph/sphExample01";
 
 export const POST_ANSWER = {

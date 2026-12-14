@@ -281,7 +281,7 @@ export async function fetchItemContent(env: Env, item: Pick<ItemRow, "id" | "use
   // being read is not: the item waits for it (below).
   const unread = got?.video && got.video.state !== "reading" ? got.video.state : null;
   // What was looked up about the post (core#142) is stored in its own column, whatever became of the page: it is
-  // not the body, it is not counted as content, and NULL when nothing was found.
+  // not the body, it never makes a page that was not read count as read, and NULL when nothing was found.
   const lookup = lookupColumn(got?.lookup);
   // The row of the item's address in the list of sources a reader cannot get into (core#167), or none. For such an
   // item, whether its content was had is judged by more than whether there is text (`availability`), and the cover
@@ -326,7 +326,14 @@ export async function fetchItemContent(env: Env, item: Pick<ItemRow, "id" | "use
   // of such a post always has its own lines in it (the author, the time, the counts), so what counts is how much
   // the author wrote, and with too little of that the item has content only if it has a picture (core#167). Text
   // the client sent is content, as everywhere.
-  const read = availability(source, source && !item.body && !saysEnough(source, page.text) ? "1 = 1" : "1 = 0");
+  //
+  // One more thing keeps such a post from being "nothing was had": something the lookup found about it (core#142).
+  // A post that is only a title, with no cover and no picture of the screen, was analysed before the list existed,
+  // from its few words and what was found, and it still is: what was found is real information about the post, and
+  // an item that gets an analysis today must not be left without one. Only when nothing was found either is nothing
+  // had. This is the one place where the lookup has a say: where the page was not read at all, or came back as a
+  // shell whose words are not kept, there is nothing to analyse, with or without it (as it was).
+  const read = availability(source, source && !item.body && !saysEnough(source, page.text) && !lookup ? "1 = 1" : "1 = 0");
   await env.DB.prepare(
     `UPDATE items SET fetch_state = 'done', title = ?, title_from = ?, site = COALESCE(NULLIF(?, ''), site), body = ?, opening = ?,
        ${read.sql}, video_state = ?, auto_lookup = ?

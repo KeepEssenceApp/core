@@ -108,7 +108,7 @@ const NO_PICTURE = "NOT EXISTS (SELECT 1 FROM item_attachments p WHERE p.item_id
 /**
  * The two columns that say whether the content of an item was had, as SQL for the SET of an UPDATE of `items`, with
  * its binds. `few` is SQL that is true when the item's words are not content (no text at all; for a post that was
- * read, too few words of the author's own).
+ * read, too few words of the author's own and nothing found about it by the lookup either, which the caller knows).
  *
  * An item of a source in the list: nothing was had when its words are too few and it has no picture either (the
  * video is never read there). Then, and only then, it is "content could not be fetched", and the row's reason says

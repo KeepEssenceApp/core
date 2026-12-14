@@ -15,8 +15,10 @@ import { fetchFallback, runMinute } from "../src/cron";
 import type { Env } from "../src/env";
 import { CONTRACT } from "../src/generated/contract";
 import { fetchContent, platformOf } from "../src/services/fetchers";
+import { composeNotification, sendDueNotifications } from "../src/services/notify";
 import { arrivedStatements, parseCover, pictureStatements } from "../src/services/pictures";
 import { channelsCaption, closedSource, saysEnough, UNAVAILABLE_REASONS, videoUnread } from "../src/services/sources";
+import { POST_ANSWER } from "./auto-lookup-fixture";
 import { ADMIN, analysis, builtinModel, call, claim, connectDevice, coreTriage, db, fillStorage, idem, LLM, makeEnv, PNG, saveText, sha, signInMine, submit, withHelper, type Outbound, type Session } from "./helpers";
 
 const RUNNER = "https://runner.example.net";
@@ -359,6 +361,74 @@ describe("core#167: nothing was had, and the item says why", () => {
     expect(analysisCalls(modelCalls)).toHaveLength(0);
   });
 
+  it("only a title, no cover and no picture of the screen, but the lookup found something about the post: it is analysed as it was before the list, from its words and what was found, and is not one of which nothing was had; with nothing found either, it is", async () => {
+    // What the service looked up about a post (core#142), in the service's shape: the made-up entry of the lookup's own tests.
+    const found = POST_ANSWER.related;
+    const entry = found.items[0];
+    const said = "这条帖子讲的可能是一个开源的排版工具，把纯文字排成可以直接印的版面。";
+    const own = { summary: "一条视频号帖子，只有一句标题，说周末做了一个小工具并且开源了。", key_fact: "视频号帖子，作者示例作者", points: ["帖子只有标题和话题，视频没有读到。"], verdict: "good_to_know" };
+    const { env, pages, modelCalls, ann } = await world((input) => (input.auto_lookup ? { ...own, from_lookup: [{ url: entry.url, text: said }] } : own));
+    // The same post four times over, each at an address of its own: something found; `related` that found nothing;
+    // an entry the service did not mark as shown (the core keeps none of those); and no `related` at all.
+    const at = (n: number) => `https://weixin.qq.com/sph/sphExample1${n}`;
+    pages.set(at(1), post(SHORT, { related: found }));
+    pages.set(at(2), post(SHORT, { related: { state: "not_found", note: "", items: [], searched: [], cached: false } }));
+    pages.set(at(3), post(SHORT, { related: { ...found, items: [{ ...entry, shown: false }] } }));
+    pages.set(at(4), post(SHORT));
+    const [withFound, ...without] = [await saved(env, ann.token, at(1)), await saved(env, ann.token, at(2)), await saved(env, ann.token, at(3)), await saved(env, ann.token, at(4))];
+    // Two rounds of the minute job: a round of the built-in analysis takes two items.
+    await runMinute(env);
+    advance(MINUTE);
+    await runMinute(env);
+
+    // Something was found: the content was had, there is no reason and no key for one, and no picture.
+    const row = await rowOf(env, withFound);
+    expect(row).toMatchObject({ fetch_state: "done", content_unavailable: 0, unavailable_reason: null, body: SHORT + LINES, video_state: "unavailable" });
+    expect(JSON.parse(row.auto_lookup).items.map((i: any) => i.url)).toEqual([entry.url]);
+    expect(await picturesOf(env, withFound)).toEqual([]);
+    // Asked of the model once, and only about this one, in the words it always was for such a post: one text, no
+    // picture and no word about pictures, the lookup as its own block.
+    const asked = analysisCalls(modelCalls);
+    expect(asked).toHaveLength(1);
+    expect(typeof contentOf(asked[0])).toBe("string");
+    expect(asked[0].request.system).not.toContain("picture");
+    expect(asked[0].request.system).toContain(`"auto_lookup" is not the item`);
+    expect(inputOf(asked[0])).toMatchObject({ title: "一个周末做的小工具，开源了", content: SHORT + LINES, auto_lookup: [{ url: entry.url, title: entry.title }] });
+    const view = await detail(env, ann, withFound);
+    expect(view).toMatchObject({ content_unavailable: false, stage: "analysed", auto_lookup: { items: [{ url: entry.url }] } });
+    expect(view).not.toHaveProperty("unavailable_reason");
+    // The analysis is the model's own, with nothing of the core's put before it (it looked at no picture), and what
+    // it took from the lookup is a point with the mark and the link.
+    expect(view.analysis).toMatchObject({ unavailable: false, summary: own.summary, key_fact: own.key_fact, verdict: "good_to_know" });
+    expect(view.analysis.points).toEqual([own.points[0], `自动查找（不是视频内容）：${said} ${entry.url}`]);
+
+    // Nothing found either: nothing was had, the reason is the row's, and the model is not asked.
+    for (const id of without) {
+      expect(await rowOf(env, id), id).toMatchObject({ fetch_state: "done", content_unavailable: 1, unavailable_reason: "video_only", auto_lookup: null, body: SHORT + LINES });
+      expect(await detail(env, ann, id), id).toMatchObject({ content_unavailable: true, unavailable_reason: "video_only", analysis: { unavailable: true } });
+    }
+    const byId = new Map((await listed(env, ann)).map((i) => [i.id, i]));
+    expect(byId.get(withFound)).toMatchObject({ content_unavailable: false });
+    expect(byId.get(withFound)).not.toHaveProperty("unavailable_reason");
+    for (const id of without) expect(byId.get(id), id).toMatchObject({ content_unavailable: true, unavailable_reason: "video_only" });
+  });
+
+  it("what was found does not make a post count whose page was too short to keep, or was not read at all: nothing is there to analyse, as it was, and the item says why", async () => {
+    const { env, pages, modelCalls, ann } = await world();
+    const [tiny, failed] = ["https://weixin.qq.com/sph/sphExample15", "https://weixin.qq.com/sph/sphExample16"];
+    // So little that the page is a shell: its words are not kept, its title is. The lookup came with it.
+    pages.set(tiny, { code: 200, status: 20000, data: { title: "周末小工具", url: tiny, content: "周末小工具\n\n作者：示例作者" }, video: { state: "unavailable", seconds: null }, related: POST_ANSWER.related });
+    // `failed` is not answered at all (the stand-in says 502).
+    const [a, b] = [await saved(env, ann.token, tiny), await saved(env, ann.token, failed)];
+    await runMinute(env);
+    const shell = await rowOf(env, a);
+    expect(shell).toMatchObject({ fetch_state: "failed", body: null, title: "周末小工具", content_unavailable: 1, unavailable_reason: "video_only" });
+    // What was found is kept with the item all the same, for whoever shows it apart.
+    expect(JSON.parse(shell.auto_lookup).items).toHaveLength(1);
+    expect(await rowOf(env, b)).toMatchObject({ fetch_state: "failed", body: null, content_unavailable: 1, unavailable_reason: "video_only", auto_lookup: null });
+    expect(analysisCalls(modelCalls)).toHaveLength(0);
+  });
+
   it("the author wrote enough: the content was had without any picture, there is no reason and no key for one, and the analysis is asked for in the words it always was", async () => {
     const { env, pages, modelCalls, ann } = await world();
     pages.set(SPH, post(LONG));
@@ -681,6 +751,65 @@ describe("core#167: a picture that comes later, and the analysis made again", ()
     await runMinute(env);
     expect(analysisCalls(modelCalls)).toHaveLength(1);
     expect((await detail(env, ann, id)).analysis.summary).toBe(PHONE_ZH + OWN.summary);
+  });
+
+  it("the analysis made again because a picture came takes none of the owner's analyses for the day, and the owner is told once that it is ready", async () => {
+    const { env, pages, modelCalls, ann, phone } = await world();
+    /** How many of the day's analyses the account has used (`daily_caps`), over every day there is a row for. */
+    const used = async () => (await db(env, "SELECT SUM(n) AS n FROM daily_caps WHERE user_id = ? AND kind = 'analysis'", ann.userId))[0].n;
+    /** The events waiting to be told to the account. */
+    const waiting = async () => (await db(env, "SELECT events FROM notify_batches WHERE user_id = ?", ann.userId)).flatMap((b) => JSON.parse(b.events));
+    pages.set(SPH, post(SHORT, { cover: coverOf(COVER_BYTES) }));
+    const id = await saved(env, phone.token, SPH);
+    await runMinute(env);
+    // The first analysis, of what the owner saved: one of the day's, and one event.
+    expect(analysisCalls(modelCalls)).toHaveLength(1);
+    expect(await used()).toBe(1);
+    expect(await waiting()).toEqual([{ item_id: id, step: "analysis" }]);
+    // Its wait is over and it goes out: nothing waits.
+    advance(MINUTE);
+    await sendDueNotifications(env);
+    expect(await waiting()).toEqual([]);
+
+    // A picture comes from the phone, and the core makes the analysis again by itself.
+    await pressAgain(env, phone, SPH, PNG([0x46]));
+    advance(MINUTE);
+    await runMinute(env);
+    expect(analysisCalls(modelCalls)).toHaveLength(2);
+    expect((await rowOf(env, id)).analysed_at).not.toBeNull();
+    // The model was asked a second time; the owner's number for the day is what it was.
+    expect(await used()).toBe(1);
+    // Told once more, once: one event, and what it is put together as is the one sentence about this item.
+    expect(await waiting()).toEqual([{ item_id: id, step: "analysis" }]);
+    const [user] = await db(env, "SELECT * FROM users WHERE id = ?", ann.userId);
+    expect(await composeNotification(env, user, await waiting())).toMatchObject({ title: "解读好了", body: "一个周末做的小工具，开源了", count: 1, item_id: id, kind: "analysis" });
+
+    // An item analysed for the first time still takes one, as ever.
+    const other = "https://weixin.qq.com/sph/sphExample17";
+    pages.set(other, post(LONG));
+    await saved(env, phone.token, other);
+    advance(MINUTE);
+    await runMinute(env);
+    expect(analysisCalls(modelCalls)).toHaveLength(3);
+    expect(await used()).toBe(2);
+  });
+
+  it("an item handed in as not fetched, then analysed once a picture came, has taken one of the day's analyses, not two", async () => {
+    const { env, pages, modelCalls, ann, phone } = await world();
+    pages.set(SPH, post(SHORT));
+    const id = await saved(env, phone.token, SPH);
+    await runMinute(env);
+    expect(await rowOf(env, id)).toMatchObject({ content_unavailable: 1, unavailable_reason: "video_only" });
+    expect(analysisCalls(modelCalls)).toHaveLength(0);
+    const used = async () => (await db(env, "SELECT SUM(n) AS n FROM daily_caps WHERE user_id = ? AND kind = 'analysis'", ann.userId))[0].n;
+    // Handing it in as not fetched took one, as it does for any item (unchanged).
+    expect(await used()).toBe(1);
+    await pressAgain(env, phone, SPH, PNG([0x47]));
+    advance(MINUTE);
+    await runMinute(env);
+    expect(analysisCalls(modelCalls)).toHaveLength(1);
+    expect((await detail(env, ann, id)).analysis.summary).toBe(PHONE_ZH + OWN.summary);
+    expect(await used()).toBe(1);
   });
 });
 

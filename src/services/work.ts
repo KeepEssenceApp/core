@@ -619,7 +619,10 @@ export async function submitResults(
         // item (another claim replacing the first, or the one made again once a picture came) is not counted again.
         if (!item.analysed_at && !analysedBefore.has(item.id)) statements.push(countStatement(env, user, "analysed"));
         if (actor.builtIn) {
-          statements.push(capStatement(env, user, "analysis"));
+          // The owner's number of analyses for the day is taken once per item, by its first analysis. One the core
+          // makes again because a picture came later (core#167) was asked for by nobody and takes none of it. The
+          // owner is still told that it is ready, once, as of any analysis.
+          if (!analysedBefore.has(item.id)) statements.push(capStatement(env, user, "analysis"));
           if (user.notify) statements.push(notifyEventStatement(env, user.id, item.id, "analysis"));
         }
         accept(item.id, true);
