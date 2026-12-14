@@ -681,6 +681,112 @@ describe("SIGTERM and a response that is not written out yet (core#159)", () => 
   });
 });
 
+// core#161: the HTTP adapter answers some requests itself, 400, and never hands them to the application (it cannot
+// make a request of them: a backslash in the path, a Host header that is no host, `OPTIONS *`). The stop's account
+// was kept where the application is handed a request, so such a request was never known to have arrived whole and
+// been answered: its connection, kept open, looked as if a request were arriving on it. A stop did not tell it
+// that it ends, and waited until Node closed it, 6 s after that answer, without a line: 5.3 s after a signal that
+// came 0.7 s after the answer. The account is now kept where a request arrives (the server's `request` event).
+describe("SIGTERM and a request the HTTP adapter answers by itself (core#161)", () => {
+  // In ms after the signal: by when a connection nobody is using has been told that it ends. The stop tells it
+  // while it handles the signal, before anything is written to the disk, so this is not a measure of a slow
+  // machine (see WELL_BEFORE_THE_CUT); a stop that left the connection to Node tells nothing, and the caller sees
+  // the end when Node closes the connection, 6 s after the answer: more than 5 s after the signal in these cases.
+  const TOLD_AT_ONCE = 2000;
+  /** A caller on a connection of its own that closes its side when the server has closed the other, as a proxy, a browser and `fetch` do. */
+  const direct = (port: number) => {
+    const socket = connect(port, "127.0.0.1");
+    let got = "";
+    let told = 0;
+    socket.on("data", (chunk) => (got += chunk.toString()));
+    socket.on("error", () => {});
+    socket.on("end", () => (told = Date.now()));
+    const closed = new Promise<void>((done) => socket.on("close", () => done()));
+    /** The head of the answer is here (or the connection is gone, and what follows fails on what was received). */
+    const answered = async () => {
+      for (let waited = 0; !got.includes("\r\n\r\n") && !told && waited < 10_000; waited += 10) await sleep(10);
+    };
+    return { socket, got: () => got, told: () => told, closed, answered };
+  };
+
+  for (const [what, request] of [
+    ["a backslash in its path", "GET /a\\b HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n"],
+    ["a Host header that is no host", "GET /v1/meta HTTP/1.1\r\nhost: a@b\r\n\r\n"],
+    ["`OPTIONS *`", "OPTIONS * HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n"],
+  ] as const)
+    it(`a request with ${what} is answered 400 on a connection that stays open; a stop right after it tells that connection at once that it ends, and does not wait for Node to close it`, async () => {
+      const s = await start();
+      const c = direct(s.port);
+      c.socket.write(request);
+      await c.answered();
+      expect(c.got()).toMatch(/^HTTP\/1\.1 400 /);
+      expect(c.got().toLowerCase()).not.toContain("\r\nconnection: close");
+      await sleep(200);
+      expect(c.told()).toBe(0); // the connection is kept
+
+      const signalled = Date.now();
+      s.server.kill("SIGTERM");
+      await c.closed;
+      const exit = await s.exited;
+      expect(c.told() - signalled).toBeLessThan(TOLD_AT_ONCE);
+      expect(exit).toMatchObject({ status: 0, signal: null });
+      expect(exit.at - signalled).toBeLessThan(WELL_BEFORE_THE_CUT);
+      expect(s.out()).not.toContain("still being answered");
+      expect(s.out()).not.toContain("still open");
+    });
+
+  // The same request on a connection where the stop finds something arriving: like every request answered after
+  // the signal, it is the last one on its connection and its answer says so.
+  it("such a request whose head was still arriving when the signal came is answered 400, told `Connection: close`, and the process exits right after it", async () => {
+    const s = await start();
+    const c = direct(s.port);
+    const request = "GET /a\\b HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n";
+    c.socket.write(request.slice(0, 20));
+    await sleep(300);
+    s.server.kill("SIGTERM");
+    for (let waited = 0; !s.out().includes("SIGTERM: stopping") && waited < 10_000; waited += 10) await sleep(10);
+    expect(s.out()).toContain("SIGTERM: stopping");
+    await sleep(500);
+    expect(c.told()).toBe(0); // a request is arriving on it: it was not told that it ends
+    const sent = Date.now();
+    c.socket.write(request.slice(20));
+    await c.closed;
+    const exit = await s.exited;
+
+    expect(c.got()).toMatch(/^HTTP\/1\.1 400 /);
+    expect(c.got().toLowerCase()).toContain("\r\nconnection: close\r\n");
+    expect(c.told() - sent).toBeLessThan(TOLD_AT_ONCE);
+    expect(exit).toMatchObject({ status: 0, signal: null });
+    expect(s.out()).not.toContain("still being answered");
+    expect(s.out()).not.toContain("still open");
+  });
+
+  // What is left (docs/pitfalls.md): Node answers this one by itself, without the event the account is kept at.
+  // The case says how it is now, so that whoever changes it sees this: the connection is not told, and is closed
+  // by Node some 6 s after the answer.
+  it("left as it is: after Node's own 417 (an `Expect` header that does not say `100-continue`) the connection is not told that it ends; Node closes it, 6 s after the answer", async () => {
+    const s = await start();
+    const c = direct(s.port);
+    c.socket.write("GET /v1/meta HTTP/1.1\r\nhost: 127.0.0.1\r\nexpect: something-else\r\n\r\n");
+    await c.answered();
+    const answeredAt = Date.now();
+    expect(c.got()).toMatch(/^HTTP\/1\.1 417 /);
+    expect(c.got().toLowerCase()).not.toContain("\r\nconnection: close");
+    await sleep(200);
+
+    const signalled = Date.now();
+    s.server.kill("SIGTERM");
+    await c.closed;
+    const exit = await s.exited;
+    expect(c.told() - signalled).toBeGreaterThanOrEqual(TOLD_AT_ONCE);
+    expect(c.told() - answeredAt).toBeGreaterThanOrEqual(4500);
+    expect(exit).toMatchObject({ status: 0, signal: null });
+    expect(exit.at - signalled).toBeLessThan(WELL_BEFORE_THE_CUT);
+    expect(s.out()).not.toContain("still being answered");
+    expect(s.out()).not.toContain("still open");
+  });
+});
+
 // What the stop takes from Node without Node's documentation saying it. A Node that does it differently fails here,
 // by name, and not only in the cases above.
 describe("what the stop takes from Node (core#159)", () => {
