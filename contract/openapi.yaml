@@ -2686,6 +2686,7 @@ components:
               item_id: { type: string }
               title: { type: string }
               signal: { type: [string, "null"] }
+              verdict: { $ref: "#/components/schemas/Verdict" }
               in_queue: { type: boolean }
               available: { type: boolean }
               can_restore: { type: boolean }
