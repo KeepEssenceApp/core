@@ -89,6 +89,8 @@ export const getDigest: Handler = async (cx) => {
         item_id: e.item_id,
         title: e.title,
         signal: state?.signal ?? before?.signal ?? null,
+        // As on a worth line: what the digest wrote down then, so it stays when the item is gone.
+        verdict: e.verdict ?? undefined,
         in_queue: state?.in_queue ?? false,
         available: state !== undefined,
         // A line a note keeps here would not move when the mark or the queue place is taken back.
