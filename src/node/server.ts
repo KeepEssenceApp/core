@@ -207,18 +207,12 @@ function endUnused(): void {
 const server = role === "worker" ? undefined : (serve(
   {
     fetch: (request, bindings) => {
-      const { incoming: message, outgoing } = bindings as Partial<HttpBindings>;
-      const connection = message && connections.get(message.socket);
-      if (message && connection?.ended) {
+      const { incoming: message } = bindings as Partial<HttpBindings>;
+      if (message && connections.get(message.socket)?.ended) {
         // It was sent on a connection that had been told it ends: there is nothing left to answer it on. It is not
         // looked at, and the connection is gone at once: to its caller, a request that was not taken.
         message.socket.destroy();
         return new Response(null, { status: 503 });
-      }
-      if (message && outgoing) {
-        owe(message, outgoing, connection);
-        // A request that came in on an open connection after the stop began is answered, and is the last one there.
-        if (stopping) lastOnItsConnection(outgoing);
       }
       return handle(incoming(request, { peer: message?.socket?.remoteAddress, trustedProxy }), env, ctx);
     },
@@ -232,6 +226,19 @@ if (server) {
   server.on("connection", (socket: Socket) => {
     connections.set(socket, { unfinished: 0, read: 0, ended: false });
     socket.once("close", () => connections.delete(socket));
+  });
+  // Every request is put on the account here, as it arrives and before the HTTP adapter has it, and not in `fetch`
+  // above: the adapter answers some requests itself and never calls `fetch` for them (400: a backslash in the
+  // path, a Host header that is no host, `OPTIONS *`). Counted in `fetch`, such a request was never known to have
+  // arrived whole and been answered: its connection looked as if a request were arriving on it for as long as it
+  // was open, and a stop waited until Node closed it, 6 s after that answer, and printed nothing (core#161).
+  // First of the listeners (`prependListener`), so that `Connection: close` is set before anything is written.
+  // What Node answers without this event is not on the account: 417, to an `Expect` header that does not say
+  // `100-continue` (docs/pitfalls.md). The other answers of Node's own close their connection.
+  server.prependListener("request", (message: IncomingMessage, response: ServerResponse) => {
+    owe(message, response, connections.get(message.socket));
+    // A request that came in on an open connection after the stop began is answered, and is the last one there.
+    if (stopping) lastOnItsConnection(response);
   });
   // Node's `close()` closes the idle connections itself, and does it by calling this method of the server: now it
   // gets ours. Nothing in Node's documentation says that it goes through the method; a case of
