@@ -578,6 +578,25 @@ const digestLanguageCorrection = (target: Target): string =>
  */
 const DIGEST_ASKS = 2;
 
+/**
+ * The five ways an answer to the digest's request cannot be used (core#169). The log names the kind, with the day and the
+ * account's internal id, and nothing else: never a word of what the model wrote or of what was saved, never an address.
+ */
+type UnusableAnswer = "refused" | "no text" | "not JSON" | "no summary" | "no question";
+
+/**
+ * Which of the five an answer is. Null when it can be used, and when there was no answer at all (the model's side was down,
+ * no credential, no reply in time): that is none of the five, and nothing is said about an answer that did not come.
+ * `refused` and `no text` are the model client's own findings, by its own words (services/model.ts): the answer came and
+ * had nothing to read. The other three are found in the text, in this order: no JSON value in it; no `summary` that is
+ * words; no `question` that is words. An answer with neither a summary nor a question is `no summary`.
+ */
+function unusableAnswer(failure: string | undefined, replied: boolean, parsed: unknown, summary: string | undefined, question: string | undefined): UnusableAnswer | null {
+  if (!replied) return failure === "model refused" ? "refused" : failure === "reply has no content" || failure === "reply is empty" ? "no text" : null;
+  if (parsed === null || parsed === undefined) return "not JSON";
+  return !summary ? "no summary" : !question ? "no question" : null;
+}
+
 /** Writes the daily digest for one user if it is due (after 21:00 in their time zone) and theirs to write. */
 export async function digestForUser(env: Env, user: UserRow): Promise<boolean> {
   const actor = await builtinActor(env, user.id, "worker");
@@ -587,29 +606,54 @@ export async function digestForUser(env: Env, user: UserRow): Promise<boolean> {
   // writing: a digest written after midnight used up the next day's one, that day's digest then waited for midnight
   // and used up the day after's, and so on for good.
   if ((await setting(env, "digest_per_user_per_day")) === 0) return false;
-  if (!(await digestDue(env, user))) return false;
+  const due = await digestDue(env, user);
+  if (!due) return false;
+  // The budget is looked at before anything is claimed (core#169). When the day's answers are spent there is nothing for
+  // this run to do, every minute until it is another day: no claim (so no row in `claims`, and the day's row in `digests`
+  // is not touched), the assistant is not marked as seen, and nothing is logged. That they are spent was said once, by the
+  // run that spent the last one (below).
+  if ((await digestCallsSpent(env, user.id, due.day)) >= DIGEST_ASKS) return false;
   const claim = await claimWork(env, actor, "digest", 1);
   if (!claim.claim_id) return false;
   await seen(env, actor);
+  const day = claim.work[0].ref;
+  /** The start of every line the log gets about this digest: the day, and whose it is by the account's internal id. */
+  const which = `digest of ${day} (${user.id})`;
   let paid = false; // the cost of the model's answers is on record: with the hand-in, or on its own
   let inputTokens = 0;
   let outputTokens = 0;
   let calls = 0;
   let model: string | undefined;
+  /** How many of the digest's answers the runs before this one spent. */
+  let spentBefore = 0;
   /** Every request sent for this digest in this run, with which ask of the digest's it was. */
   const sent: (SentRequest & { ask: number })[] = [];
   /** What the answers cost, when no hand-in carries it. */
   const recordSpent = async () => {
     if (paid || calls === 0) return;
     paid = true;
-    await recordUnusedUsage(env, actor, claim.claim_id!, { model, input_tokens: inputTokens, output_tokens: outputTokens, calls, ...answeredMs(sent) }).catch((e) => console.error("digest usage not recorded", e));
+    await recordUnusedUsage(env, actor, claim.claim_id!, { model, input_tokens: inputTokens, output_tokens: outputTokens, calls, ...answeredMs(sent) }).catch((e) => console.error(`${which}: usage not recorded`, e));
+  };
+  /**
+   * This run ends with no digest: what its answers cost goes on record and the day goes back. When that was the last of
+   * the digest's answers it is said here, once, whichever way the run ended: the runs that follow find the budget spent
+   * before they claim anything and say nothing, so this line is the only one there will be (core#169).
+   */
+  const gaveUp = async (): Promise<false> => {
+    await recordSpent();
+    await releaseClaim(env, actor, claim.claim_id!).catch((e) => console.error(`${which}: claim not given back`, e));
+    if (calls > 0 && spentBefore + calls >= DIGEST_ASKS) {
+      console.warn(`${which} not written: the model has already answered ${DIGEST_ASKS} times for it; said once, it is not asked again for this day`);
+    }
+    return false;
   };
   try {
-    const day = claim.work[0].ref;
     // The budget of this digest, whatever earlier runs spent: when it is gone the model is not asked again today.
-    const asksLeft = DIGEST_ASKS - (await digestCallsSpent(env, user.id, day));
+    spentBefore = await digestCallsSpent(env, user.id, day);
+    const asksLeft = DIGEST_ASKS - spentBefore;
     if (asksLeft <= 0) {
-      console.warn(`digest of ${day} not written: the model has already answered ${DIGEST_ASKS} times for it`);
+      // Only when the last answer was spent between the look above and the claim (another process had the day), or the
+      // day turned in between. Whoever spent it said so.
       await releaseClaim(env, actor, claim.claim_id);
       return false;
     }
@@ -649,12 +693,19 @@ export async function digestForUser(env: Env, user: UserRow): Promise<boolean> {
       const said = str(x?.summary, 600);
       const asked = str(x?.question, 160);
       if (!reply || !said || !asked) {
-        // The first answer unusable: nothing to go on, the next round tries again (within what is left of the budget). A later one: the first answer's question and worth stand.
-        if (!first) {
-          await recordSpent();
-          await releaseClaim(env, actor, claim.claim_id);
-          return false;
+        // Which of the five kinds it was is said, and only that (core#169): until then the reason was kept nowhere, and
+        // nobody could tell afterwards why a day had no digest. An answer that says nothing of what it used was not paid
+        // for and is not one of the digest's two; its line says so, and has no number.
+        const kind = unusableAnswer(answer.failure, reply !== null, x, said, asked);
+        if (kind) {
+          console.warn(
+            answer.cost
+              ? `${which}: answer ${spentBefore + ask} of ${DIGEST_ASKS} not usable: ${kind}`
+              : `${which}: answer not usable: ${kind}; it gave no usage, so it is not one of the ${DIGEST_ASKS}`,
+          );
         }
+        // The first answer unusable: nothing to go on, the next round tries again (within what is left of the budget). A later one: the first answer's question and worth stand.
+        if (!first) return await gaveUp();
         break;
       }
       summary = said;
@@ -687,11 +738,7 @@ export async function digestForUser(env: Env, user: UserRow): Promise<boolean> {
       correction = fix;
       summary = undefined;
     }
-    if (!first) {
-      await recordSpent();
-      await releaseClaim(env, actor, claim.claim_id);
-      return false;
-    }
+    if (!first) return await gaveUp();
     if (languageAsk) {
       // Which of the two answers stands, settled in this order (core#42 comments 7382292226 and 7382416143). The set can have
       // grown while the model wrote the second time too, and with it the language most of the day is in, so the snapshot is read
@@ -740,10 +787,8 @@ export async function digestForUser(env: Env, user: UserRow): Promise<boolean> {
     paid = true; // the hand-in recorded it
     return outcomes[0]?.accepted === true;
   } catch (e) {
-    console.error("digest failed", e);
-    await recordSpent();
-    await releaseClaim(env, actor, claim.claim_id).catch(() => {});
-    return false;
+    console.error(`${which} failed`, e);
+    return await gaveUp();
   } finally {
     // A request that got no answer is a row of its own, however this run ended. A digest is asked for again by a later
     // run, and no failure takes it to a limit: always "retry".
