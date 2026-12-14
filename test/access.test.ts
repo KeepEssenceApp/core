@@ -53,8 +53,11 @@ describe("K4 tiers and isolation", () => {
     const env = makeEnv();
     const ann = await signIn(env, "ann@example.com");
     const bob = await signIn(env, "bob@example.com");
-    const itemId = await saveText(env, ann.token, "Ann's private thought about tea.", "Tea");
-    const note = await call(env, "POST", "/v1/notes", { token: ann.token, body: { title: "Ann's note", body: "Tea is good." }, idem: idem() });
+    // Everything Ann writes holds "Tea time" or "Ann's": a space and an apostrophe are in no id (newId gives letters,
+    // digits, "-" and "_"), so Bob's own device id in /v1/devices cannot spell them. It did spell the bare word "Tea"
+    // once (dev_bI8284VrwTeaV9AQ), which was looked for below.
+    const itemId = await saveText(env, ann.token, "Ann's private thought about tea.", "Tea time");
+    const note = await call(env, "POST", "/v1/notes", { token: ann.token, body: { title: "Ann's note", body: "Tea time is good." }, idem: idem() });
     const annReader = await connectDevice(env, ann, "read");
     await call(env, "PUT", `/v1/deep-read-queue/${itemId}`, { token: ann.token });
 
@@ -76,7 +79,8 @@ describe("K4 tiers and isolation", () => {
     for (const path of ["/v1/items?state=today", "/v1/items/search?q=tea", "/v1/notes", "/v1/notes?q=Tea", "/v1/deep-read-queue", "/v1/devices", "/v1/digests", "/v1/stats"]) {
       const r = await call(env, "GET", path, { token: bob.token });
       expect(r.status).toBe(200);
-      expect(r.text).not.toContain("Tea");
+      expect(r.text).not.toContain("Tea time");
+      expect(r.text).not.toContain("Ann's");
       expect(r.text).not.toContain(itemId);
       expect(r.text).not.toContain(annReader.deviceId);
     }
