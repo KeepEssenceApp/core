@@ -3,9 +3,16 @@
 // The reader service (the runner, in the `jina` slot) may answer with `related` beside `data`: a repository, an
 // article of the author's, whatever it looked up from the post's caption, author and topics. None of it is the
 // item's content. It is not the author's words and not what the video says, so it never goes into `body`,
-// `opening` or `recognized_text`, and takes no part in whether the item counts as read (`usable`, `longEnough`,
-// `content_unavailable`). It is read here, kept in its own column (`items.auto_lookup`), and handed on apart from
-// everything else: to the analysis as a block of its own, to a client as a field of its own.
+// `opening` or `recognized_text`, and nothing that judges the page (`usable`, `longEnough`) looks at it. It is read
+// here, kept in its own column (`items.auto_lookup`), and handed on apart from everything else: to the analysis as
+// a block of its own, to a client as a field of its own.
+//
+// Whether the content of an item was had (`content_unavailable`) is decided without it as well, with one exception
+// (core#167; `fetchItemContent` in `items.ts`, at `read`, where the comment says why). A post of a source in the
+// list of sources a reader cannot get into (`sources.ts`), whose page was read, for which the client sent no text,
+// whose author wrote too little (`saysEnough`) and which has no picture: with an entry kept here it is not "nothing
+// was had"; it is that only when none was kept either. A page that was not read, or that came back as a shell, does
+// not count as read because of a lookup, and an item whose address is not in the list is judged without it.
 //
 // The answer is read as an open structure. Every field is optional, a field of the wrong type is as good as
 // absent, and an answer that cannot be understood is no answer: the item is then exactly what it would have been
