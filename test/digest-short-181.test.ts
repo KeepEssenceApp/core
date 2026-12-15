@@ -13,6 +13,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { advance, MINUTE, now } from "../src/clock";
 import { runMinute } from "../src/cron";
 import { CONTRACT } from "../src/generated/contract";
+import { releaseAllClaimsStatements } from "../src/services/accounts";
 import { digestDay, digestShortAt, writeShortDigest } from "../src/services/digests";
 import { localParts, localToUtc } from "../src/time";
 import type { UserRow } from "../src/types";
@@ -143,6 +144,33 @@ const digestOf = async (env: any, token: string, day = "latest") => (await call(
 const reason = async (env: any, token: string) => (await call(env, "GET", "/v1/status", { token })).json.no_digest_reason;
 const claims = async (env: any) => (await db(env, "SELECT COUNT(*) AS n FROM claims WHERE kind = 'digest'"))[0].n as number;
 const userRow = async (env: any, id: string) => (await db(env, "SELECT * FROM users WHERE id = ?", id))[0] as UserRow;
+
+/**
+ * The same database, except that `before` runs first each time the batch that stores a short version is about to:
+ * between the two steps of `writeShortDigest`, when the day is held and nothing is written yet.
+ */
+function beforeShortWrite(real: any, before: () => void | Promise<void>): any {
+  const sqlOf = new WeakMap<object, string>();
+  const tagged = (stmt: any, sql: string): any => {
+    sqlOf.set(stmt, sql);
+    const bind = stmt.bind.bind(stmt);
+    stmt.bind = (...values: unknown[]) => tagged(bind(...values), sql);
+    return stmt;
+  };
+  const DB = new Proxy(real.DB as any, {
+    get(target, key) {
+      if (key === "prepare") return (sql: string) => tagged(target.prepare(sql), sql);
+      if (key === "batch")
+        return async (stmts: any[]) => {
+          if (stmts.some((x) => sqlOf.get(x)?.includes("question = ''"))) await before();
+          return target.batch(stmts);
+        };
+      const value = target[key];
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  return { ...real, DB };
+}
 
 describe("core#181: the contract's words and numbers for the short version", () => {
   it("the sentence, the label and 23:30 are the contract's, and the sentence is the one that was decided, to the letter", () => {
@@ -503,6 +531,27 @@ describe("core#181: it is 23:30 of the digest's day and it is still not written"
       expect(await digestOf(env, ann.token)).toMatchObject({ day: DAY, short: false });
     });
   });
+
+  it("analyses before 23:30 and one more after it: the earliest one decides, so past 23:30 the model is not asked, though it is well, and the short version has them all", async () => {
+    const a = await dayOf(THREE);
+    clockTo(23, 29);
+    const more = await analyse(a.off, a.ann, a.helper, [{ title: `${SAVED} at night`, summary: `A late thought about ${SAVED}.`, keyFact: "Text, 6 words", verdict: "worth_deep_dive" }]);
+    // Three analysed at noon, one after 23:30, all of the same day; it is still that day.
+    const shortAt = digestShortAt(await userRow(a.off, a.ann.userId), DAY);
+    expect((await db(a.off, "SELECT analysed_at FROM items ORDER BY analysed_at")).map((r: any) => r.analysed_at < shortAt)).toEqual([true, true, true, false]);
+    expect(localParts(now(), "Asia/Shanghai")).toMatchObject({ day: DAY, hour: 23 });
+    expect(now()).toBeGreaterThan(shortAt);
+    const lines = logged();
+    const model = digestModel(() => null);
+    const env = makeEnv({ ...LLM, OUTBOUND: model.out });
+    await runMinute(env);
+    expect(model.asked()).toBe(0);
+    expect(await claims(env)).toBe(0);
+    const d = await digestOf(env, a.ann.token);
+    expect(d).toMatchObject({ day: DAY, short: true, summary: SHORT_SUMMARY.en, question: "", counts: { saved: 4, worth: 1 } });
+    expect(d.worth.map((w: any) => [w.item_id, w.line])).toEqual([[more[0], "Text, 6 words"]]);
+    expect(about(lines)).toEqual([shortLine(DAY, a.ann.userId, "late", 4, 1)]);
+  });
 });
 
 describe("core#181: where the core does not write one", () => {
@@ -672,22 +721,9 @@ describe("core#181: the short version and whatever else has the day", () => {
     const real = makeEnv({ ...LLM, OUTBOUND: model.out });
     // The same database, except that the batch that stores a short version is refused while `refuse` is on.
     let refuse = true;
-    const sqlOf = new WeakMap<object, string>();
-    const tagged = (stmt: any, sql: string): any => {
-      sqlOf.set(stmt, sql);
-      const bind = stmt.bind.bind(stmt);
-      stmt.bind = (...values: unknown[]) => tagged(bind(...values), sql);
-      return stmt;
-    };
-    const DB = new Proxy(real.DB as any, {
-      get(target, key) {
-        if (key === "prepare") return (sql: string) => tagged(target.prepare(sql), sql);
-        if (key === "batch") return (stmts: any[]) => (refuse && stmts.some((x) => sqlOf.get(x)?.includes("question = ''")) ? Promise.reject(new Error("the disk is full")) : target.batch(stmts));
-        const value = target[key];
-        return typeof value === "function" ? value.bind(target) : value;
-      },
+    const env = beforeShortWrite(real, () => {
+      if (refuse) throw new Error("the disk is full");
     });
-    const env = { ...real, DB };
     clockTo(23, 30);
     await runMinute(env);
     expect(model.asked()).toBe(0);
@@ -702,6 +738,71 @@ describe("core#181: the short version and whatever else has the day", () => {
     await runMinute(env);
     expect(await digestOf(real, ann.token)).toMatchObject({ day: DAY, short: true, question: "" });
     expect(about(lines).slice(1)).toEqual([shortLine(DAY, ann.userId, "late", 3, 0)]);
+  });
+
+  // Review F1 of core#183. The day is held in one step and written in the next; between the two the hold can go.
+  const LOST: [string, (env: any, userId: string) => Promise<unknown>, string | null][] = [
+    // What suspending an account does to everything its assistants hold (handlers/admin.ts).
+    ["every claim of the account is put back", (env, userId) => env.DB.batch(releaseAllClaimsStatements(env, userId)), null],
+    // A hold that ran out is anyone's: here a run that asks the model has the day now, for five minutes.
+    ["the hold ran out and something else has taken the day", (env, userId) => db(env, "UPDATE digests SET claim_id = 'clm_other', claim_expires_at = ? WHERE user_id = ?", now() + 5 * MINUTE, userId), "clm_other"],
+  ];
+  for (const [what, lose, holder] of LOST) {
+    it(`the hold is gone between taking the day and writing it (${what}): no digest is written, the day is not counted, no item is put into a digest and nothing is said; the day gets its digest later, with every item`, async () => {
+      const { ann, ids } = await dayOf(THREE);
+      const lines = logged();
+      const model = digestModel(() => down());
+      const real = makeEnv({ ...LLM, OUTBOUND: model.out });
+      let writes = 0;
+      const env = beforeShortWrite(real, async () => {
+        if (++writes === 1) await lose(real, ann.userId);
+      });
+      clockTo(23, 30);
+      await runMinute(env);
+      expect(writes).toBe(1);
+      // The day is as it was before the run, but for whoever holds it now: no digest, and nothing that goes with one.
+      expect(await stored(real)).toEqual([{ day: DAY, status: "due", summary: null, question: null, worth: null, assistant_id: null, claim_id: holder, read_at: null }]);
+      expect(await db(real, "SELECT COUNT(*) AS n FROM items WHERE digest_day IS NOT NULL")).toEqual([{ n: 0 }]);
+      expect(await db(real, "SELECT COALESCE(SUM(digests), 0) AS n FROM daily_counts")).toEqual([{ n: 0 }]);
+      expect((await call(real, "GET", "/v1/digests/latest", { token: ann.token })).status).toBe(404);
+      // The run does not say it wrote one, and the call itself says it wrote nothing.
+      expect(about(lines)).toEqual([]);
+      if (holder) expect(await writeShortDigest(real, await userRow(real, ann.userId), DAY, () => "en")).toBeNull();
+      // Once the day is free it is written, by the next run, and the three items are all in it.
+      advance(6 * MINUTE);
+      await runMinute(env);
+      expect(writes).toBe(2);
+      expect(model.asked()).toBe(0);
+      const d = await digestOf(real, ann.token);
+      expect(d).toMatchObject({ day: DAY, short: true, summary: SHORT_SUMMARY.en, question: "", counts: { saved: 3, worth: 0 } });
+      expect(d.rest.map((r: any) => r.item_id).sort()).toEqual([...ids].sort());
+      expect(about(lines)).toEqual([shortLine(DAY, ann.userId, "late", 3, 0)]);
+      expect(await stored(real)).toMatchObject([{ day: DAY, status: "done", assistant_id: null, claim_id: null }]);
+      expect(await db(real, "SELECT COUNT(*) AS n FROM items WHERE digest_day = ?", DAY)).toEqual([{ n: 3 }]);
+      expect(await db(real, "SELECT SUM(digests) AS n FROM daily_counts")).toEqual([{ n: 1 }]);
+    });
+  }
+
+  it("the hold ran out and another process wrote the day's short version meanwhile: this one writes nothing over it and says nothing, and the day is counted once", async () => {
+    const { ann } = await dayOf(THREE);
+    const lines = logged();
+    const model = digestModel(() => down());
+    const real = makeEnv({ ...LLM, OUTBOUND: model.out });
+    let writes = 0;
+    let other: unknown;
+    const env = beforeShortWrite(real, async () => {
+      if (++writes !== 1) return;
+      await db(real, "UPDATE digests SET claim_expires_at = ? WHERE user_id = ?", now() - 1, ann.userId);
+      other = await writeShortDigest(real, await userRow(real, ann.userId), DAY, () => "en");
+    });
+    clockTo(23, 30);
+    await runMinute(env);
+    expect([writes, other]).toEqual([1, { items: 3, worth: 0 }]);
+    // The digest is the other one's, whole; this run added nothing to it: not a second count, and not a line.
+    expect(about(lines)).toEqual([]);
+    expect(await stored(real)).toMatchObject([{ day: DAY, status: "done", summary: SHORT_SUMMARY.en, question: "", assistant_id: null, claim_id: null }]);
+    expect(await db(real, "SELECT SUM(digests) AS n FROM daily_counts")).toEqual([{ n: 1 }]);
+    expect(await db(real, "SELECT COUNT(*) AS n FROM items WHERE digest_day = ?", DAY)).toEqual([{ n: 3 }]);
   });
 
   it("days that were missed before go into it like into any digest: it covers them, and says which days", async () => {

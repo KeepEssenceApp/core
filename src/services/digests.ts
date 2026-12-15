@@ -152,6 +152,12 @@ const SHORT_HOLD_MS = 2 * MINUTE;
  * The day is held while this writes, the way a claim holds it, with an id of its own and no row in `claims`: a run
  * that is asking the model for this day at this moment keeps it, and two of these cannot both write. Null when
  * nothing was written: nothing is waiting to be covered, the day has a digest, or something else holds it.
+ *
+ * The hold can be gone by the time the digest is written: every claim of an account is put back when it is suspended
+ * (`releaseAllClaimsStatements`), and a hold that ran out is anyone's to take. Then the digest is not written, and
+ * nothing else of the batch is done either: the day is not counted and no item is put into a digest that is not there
+ * (such an item would never be in any digest again). So the hold stays on the row until the end of the batch, and
+ * the count and the items go only by a row that is written and still has this very hold; null then, as above.
  */
 export async function writeShortDigest(env: Env, user: UserRow, day: string, langOf: (covered: CoveredRow[]) => Lang): Promise<{ items: number; worth: number } | null> {
   const t = now();
@@ -172,20 +178,28 @@ export async function writeShortDigest(env: Env, user: UserRow, day: string, lan
     const worth = covered
       .filter((c) => c.unavailable === 0 && c.verdict === "worth_deep_dive" && c.signal === null && c.in_queue === 0)
       .map((c) => ({ item_id: c.id, line: (c.key_fact ?? "").trim() }));
+    // One batch, so all of it or none. The first statement writes the digest only while the day is still held by this
+    // call; the ones after it go by `written`, which is true only of a row that statement has just written (the hold
+    // is this call's alone, and stays on the row until the last statement lets go of it).
+    const written = { sql: "EXISTS (SELECT 1 FROM digests d WHERE d.user_id = ? AND d.day = ? AND d.status = 'done' AND d.claim_id = ?)", binds: [user.id, day, hold] };
     const statements: D1PreparedStatement[] = [
       env.DB.prepare(
-        `UPDATE digests SET status = 'done', summary = ?, question = '', worth = ?, entries = ?, covers = ?, assistant_id = NULL, created_at = ?,
-           claim_id = NULL, claim_expires_at = NULL
-         WHERE user_id = ? AND day = ? AND status = 'due' AND claim_id = ?`,
+        `UPDATE digests SET status = 'done', summary = ?, question = '', worth = ?, entries = ?, covers = ?, assistant_id = NULL, created_at = ?
+         WHERE user_id = ? AND day = ? AND status = 'due' AND claim_id = ? RETURNING day`,
       ).bind(sharedText("digest_short.summary", langOf(covered)), JSON.stringify(worth), JSON.stringify(digestEntries(covered, user.lang)), JSON.stringify(coversOf(covered, user, day)), t, user.id, day, hold),
-      countStatement(env, user, "digests"),
+      countStatement(env, user, "digests", "", now(), written),
     ];
     const ids = covered.map((c) => c.id);
     for (let i = 0; i < ids.length; i += 80) {
       const chunk = ids.slice(i, i + 80);
-      statements.push(env.DB.prepare(`UPDATE items SET digest_day = ? WHERE user_id = ? AND digest_day IS NULL AND id IN (${chunk.map(() => "?").join(",")})`).bind(day, user.id, ...chunk));
+      statements.push(
+        env.DB.prepare(`UPDATE items SET digest_day = ? WHERE user_id = ? AND digest_day IS NULL AND id IN (${chunk.map(() => "?").join(",")}) AND ${written.sql}`).bind(day, user.id, ...chunk, ...written.binds),
+      );
     }
-    await env.DB.batch(statements);
+    statements.push(env.DB.prepare("UPDATE digests SET claim_id = NULL, claim_expires_at = NULL WHERE user_id = ? AND day = ? AND claim_id = ?").bind(user.id, day, hold));
+    const [wrote] = await env.DB.batch<{ day: string }>(statements);
+    // The hold was gone: nothing was written, counted or put into a digest. The day is as it was, for the next run.
+    if (wrote.results.length === 0) return null;
     return { items: covered.length, worth: worth.length };
   } catch (e) {
     // Whatever stopped it, the day is not left held: the next run tries again.
