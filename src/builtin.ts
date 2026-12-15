@@ -773,13 +773,15 @@ export async function digestForUser(env: Env, user: UserRow): Promise<boolean> {
       }
       const reply = answer.reply;
       // The answer's object: as it was written, or, when that is not JSON, with its strings put right (core#180). Null when
-      // neither gives an object: a list inside the answer that parses on its own is not taken for the answer any more.
-      const read = reply ? readObject(reply.text) : null;
+      // neither gives an object: a list inside the answer that parses on its own is not taken for the answer any more. Null
+      // too when the text put right shows that it says less than the answer did (words after its end, a property named
+      // twice, a property the form does not have: core#182's F1): half a sentence is not stored.
+      const read = reply ? readObject(reply.text, DIGEST_FORMAT) : null;
       const x = (read?.value ?? null) as any;
       const said = str(x?.summary, 600);
       const asked = str(x?.question, 160);
       /** What the text of this answer was like, without a word of it: for the two lines below that are about its JSON. */
-      const shape = () => (reply ? `${replyShape(reply.text, reply.stopReason)}; the answer's form was ${reply.formatRefused ? "refused by the model's side (400), so the model wrote the JSON itself" : "asked for"}` : "");
+      const shape = () => (reply ? `${replyShape(reply.text, reply.stopReason, DIGEST_FORMAT)}; the answer's form was ${reply.formatRefused ? "refused by the model's side (400), so the model wrote the JSON itself" : "asked for"}` : "");
       if (!reply || !said || !asked) {
         // Which of the five kinds it was is said, and only that (core#169): until then the reason was kept nowhere, and
         // nobody could tell afterwards why a day had no digest. An answer that says nothing of what it used was not paid
