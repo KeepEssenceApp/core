@@ -8,6 +8,8 @@
 //  - The line of an answer that is still not JSON says what its text was like, without a word of it (`replyShape`).
 //  - A text put right that shows it says less than the answer did is not used (core#182, the review's F1): words after
 //    the place where its object closes, a property named twice, a property the form does not have.
+//  - No text put right is used when the answer stopped at `max_tokens` (core#184): cut just after a quotation mark and
+//    a brace in its words, it parses and says half a sentence with none of those signs.
 // The three days cto asked for (core#180 comment 7731920444): two items, both marked, nothing worth listing, in Chinese;
 // fifteen items or more; a Chinese answer that quotes a title in plain quotation marks. Every item, sentence, title and
 // address here is made up, and every answer is the stand-in's: none was recorded from a model.
@@ -576,7 +578,7 @@ describe("core#180: the digest asks for the form of its answer, and reads an ans
     await runMinute(env);
     expect(about(lines)).toEqual([
       `digest of ${day} (${ann.userId}): answer 1 of 2 not usable: not JSON (${words.length} characters; begins with a CJK character, ends with punctuation; no code fence; stop_reason end_turn; no brace in it; the answer's form was asked for)`,
-      `digest of ${day} (${ann.userId}): answer 2 of 2 not usable: not JSON (${cut.length} characters; begins with a brace, ends with a CJK character; no code fence; stop_reason max_tokens; reading it as JSON stops at ${Math.round((100 * cut.indexOf("长")) / cut.length)}%; in its strings 2 bare quotation marks, 0 stray backslashes, 0 raw control characters; the answer's form was asked for)`,
+      `digest of ${day} (${ann.userId}): answer 2 of 2 not usable: not JSON (${cut.length} characters; begins with a brace, ends with a CJK character; no code fence; stop_reason max_tokens; reading it as JSON stops at ${Math.round((100 * cut.indexOf("长")) / cut.length)}%; in its strings 2 bare quotation marks, 0 stray backslashes, 0 raw control characters; put right it is not used: the answer stopped at max_tokens; the answer's form was asked for)`,
       `digest of ${day} (${ann.userId}) not written: the model has already answered 2 times for it; said once, it is not asked again for this day`,
     ]);
     expect(await stored(env, ann.userId)).toMatchObject({ day, status: "due", summary: null });
@@ -641,4 +643,75 @@ describe("core#180: the digest asks for the form of its answer, and reads an ans
       expect(about(lines)).toEqual([]);
     });
   }
+});
+
+// ---------------------------------------------------------------- an answer that was cut short
+
+describe("core#184: an answer that stopped at max_tokens is never read from a text put right", () => {
+  /** An answer that breaks off just after a quotation mark and a brace in the words of its last field. Made up. */
+  const CUT = `{"summary": "这份每日摘要汇总了 2 条解读。", "worth": [], "question": "为什么${SAID}写成 {"a": "b"}`;
+  /** What putting its strings right makes of it: an object that closes where the text ends, its question cut short. */
+  const HALF_SAID = { summary: "这份每日摘要汇总了 2 条解读。", worth: [], question: `为什么${SAID}写成 {"a": "b` };
+  const WHY = "put right it is not used: the answer stopped at max_tokens";
+
+  it("cut just after a quotation mark and a brace: put right it parses with half a sentence and none of the three signs, and it is not used: not JSON, with why, and the next answer is the digest", async () => {
+    // The text alone: it parses once put right, and nothing in it speaks against using it.
+    expect(mendJson(CUT)).toMatchObject({ quotes: 3, escapes: 0, controls: 0, trailing: false, repeated: false });
+    expect(JSON.parse(mendJson(CUT)!.text)).toEqual(HALF_SAID);
+    // So with any other stop, or none given, it is an answer that ends there and is read; stopped at the limit it is not.
+    expect(readObject(CUT, FORM, "end_turn").value).toEqual(HALF_SAID);
+    expect(readObject(CUT, FORM).value).toEqual(HALF_SAID);
+    expect(readObject(CUT, FORM, "max_tokens")).toEqual({ value: null, mended: null });
+    expect(readObject(CUT, undefined, "max_tokens")).toEqual({ value: null, mended: null });
+    expect(replyShape(CUT, "max_tokens", FORM).endsWith(`raw control characters; ${WHY}`)).toBe(true);
+    expect(replyShape(CUT, "end_turn", FORM)).not.toContain("put right it is not used");
+
+    const { ann, day } = await dayOf(TWO_MARKED, "zh");
+    const lines = logged();
+    const model = digestModel((n) => (n === 1 ? message(CUT, { stop_reason: "max_tokens" }) : message(JSON.stringify(TWO_SAID))));
+    const env = makeEnv({ ...LLM, OUTBOUND: model.out });
+    await runMinute(env);
+    // Nothing of the cut answer is kept: the day still has no digest.
+    expect(await stored(env, ann.userId)).toMatchObject({ day, status: "due", summary: null, question: null, worth: [] });
+    advance(60_000);
+    await runMinute(env);
+    expect(model.asked).toHaveLength(2);
+    expect(await stored(env, ann.userId)).toEqual({ day, status: "done", ...TWO_SAID });
+    expect(await usage(env)).toEqual([{ calls: 1, outcome: "retry" }, { calls: 1, outcome: "ok" }]);
+    expect(about(lines)).toEqual([`digest of ${day} (${ann.userId}): answer 1 of 2 not usable: not JSON (${replyShape(CUT, "max_tokens", FORM)}; the answer's form was asked for)`]);
+    expect(about(lines)[0]).toContain("; stop_reason max_tokens; ");
+    expect(about(lines)[0]).toContain(`; in its strings 3 bare quotation marks, 0 stray backslashes, 0 raw control characters; ${WHY}; the answer's form was asked for)`);
+    saysNothing(lines);
+  });
+
+  it("every text put right, not only one that ends that way: a whole answer written by hand that stopped at the limit is not used either, and is read as before with any other stop", () => {
+    const text = byHand(TWO_SAID);
+    for (const stop of ["end_turn", "stop_sequence", undefined]) expect(readObject(text, FORM, stop)).toMatchObject({ value: TWO_SAID, mended: { quotes: 6 } });
+    expect(readObject(text, FORM, "max_tokens")).toEqual({ value: null, mended: null });
+    // Whatever the text ends with: here a list closes it, not a quotation mark.
+    const listLast = `{"summary": "${TWO_SAID.summary}", "question": "${TWO_SAID.question}", "worth": []}`;
+    expect(readObject(listLast, FORM, "end_turn").value).toEqual(TWO_SAID);
+    expect(readObject(listLast, FORM, "max_tokens")).toEqual({ value: null, mended: null });
+    // Said beside the sign the text shows, when it has one.
+    const trailing = `${text}\n以上是今天的摘要。`;
+    expect(replyShape(trailing, "max_tokens", FORM).endsWith(`; ${WHY} and there is text after the object's end`)).toBe(true);
+    // A text with nothing to put right says nothing of it: nothing was tried (the stop is in the line as it always was).
+    const plainCut = `{"summary": "这份每日摘要汇总了 2 条解读，${SAID}`;
+    expect(readObject(plainCut, FORM, "max_tokens")).toEqual({ value: null, mended: null });
+    expect(replyShape(plainCut, "max_tokens", FORM)).not.toContain("put right");
+  });
+
+  it("an answer that is JSON as written is read as it was, whatever its stop: the digest is written and nothing is logged", async () => {
+    const text = JSON.stringify(TWO_SAID);
+    expect(readObject(text, FORM, "max_tokens")).toEqual({ value: TWO_SAID, mended: null });
+    expect(readObject(`${text}\n以上是今天的摘要。`, FORM, "max_tokens")).toEqual({ value: TWO_SAID, mended: null });
+    const { ann, day } = await dayOf(TWO_MARKED, "zh");
+    const lines = logged();
+    const model = digestModel(() => message(text, { stop_reason: "max_tokens" }));
+    const env = makeEnv({ ...LLM, OUTBOUND: model.out });
+    await runMinute(env);
+    expect(await stored(env, ann.userId)).toEqual({ day, status: "done", ...TWO_SAID });
+    expect(model.asked).toHaveLength(1);
+    expect(about(lines)).toEqual([]);
+  });
 });

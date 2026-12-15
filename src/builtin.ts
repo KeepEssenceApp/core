@@ -775,8 +775,10 @@ export async function digestForUser(env: Env, user: UserRow): Promise<boolean> {
       // The answer's object: as it was written, or, when that is not JSON, with its strings put right (core#180). Null when
       // neither gives an object: a list inside the answer that parses on its own is not taken for the answer any more. Null
       // too when the text put right shows that it says less than the answer did (words after its end, a property named
-      // twice, a property the form does not have: core#182's F1): half a sentence is not stored.
-      const read = reply ? readObject(reply.text, DIGEST_FORMAT) : null;
+      // twice, a property the form does not have: core#182's F1): half a sentence is not stored. And an answer that
+      // stopped at `max_tokens` is never read from a text put right (core#184): cut just after a quotation mark and a
+      // brace in its words, it would parse and say half a sentence with none of those signs.
+      const read = reply ? readObject(reply.text, DIGEST_FORMAT, reply.stopReason) : null;
       const x = (read?.value ?? null) as any;
       const said = str(x?.summary, 600);
       const asked = str(x?.question, 160);
