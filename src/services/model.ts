@@ -514,12 +514,19 @@ export function mendJson(text: string): Mended | null {
  * answer did (a sentence cut short, a line under another item's id), and half a sentence stored is worse than an
  * answer not used: it is null, like any text that cannot be read. This is only for a text that was put right: an
  * answer that is JSON as written is read as it always was, whatever its properties.
+ *
+ * And no text put right is used when the answer was cut short (core#184): `stopReason`, the API's word for why the
+ * model stopped, is `max_tokens`. The text shows none of the three signs then: an answer that breaks off just after a
+ * quotation mark and a brace in its words (`"question": "why {"a": "b"}`) closes there once put right, parses, and
+ * says half a sentence, with nothing after it. An answer that was cut is not whole whatever it parses as, so it is
+ * null and the next answer is waited for. This too is only for a text that was put right: an answer that is JSON as
+ * written is read whatever its stop.
  */
-export function readObject(text: string, form?: Record<string, unknown>): { value: Record<string, unknown> | null; mended: Mended | null } {
+export function readObject(text: string, form?: Record<string, unknown>, stopReason?: string): { value: Record<string, unknown> | null; mended: Mended | null } {
   const written = extractJson(text);
   if (isObject(written)) return { value: written, mended: null };
   const mended = mendJson(text);
-  if (mended && mended.quotes + mended.escapes + mended.controls > 0 && against(mended, form).length === 0) {
+  if (mended && mended.quotes + mended.escapes + mended.controls > 0 && against(mended, form, stopReason).length === 0) {
     try {
       const value: unknown = JSON.parse(mended.text);
       if (isObject(value)) return { value, mended };
@@ -538,10 +545,13 @@ function onlyNamed(value: unknown, form: unknown): boolean {
 
 /**
  * What speaks against using a text that was put right, in words for the log (they say nothing of the text); empty when
- * nothing does. See `readObject`. The third is asked only of a text that parses, and only when the form is known.
+ * nothing does. See `readObject`. The first is not a sign in the text: the answer was cut short, so no text made of it
+ * is the answer (core#184). Of the three signs, the third is asked only of a text that parses, and only when the form
+ * is known.
  */
-function against(mended: Mended, form?: Record<string, unknown>): string[] {
+function against(mended: Mended, form?: Record<string, unknown>, stopReason?: string): string[] {
   const why: string[] = [];
+  if (stopReason === "max_tokens") why.push("the answer stopped at max_tokens");
   if (mended.trailing) why.push("there is text after the object's end");
   if (mended.repeated) why.push("a property is named twice");
   if (form) {
@@ -570,10 +580,11 @@ function kindOf(c: string | undefined): string {
  * What can be said about a reply's text without a word of it (core#180), for the log line of an answer that was not
  * JSON: how long it is, what kind of character it begins and ends with, whether it has a code fence, why the model
  * stopped, how far into the text reading it as JSON gets, and how many of the three faults `mendJson` knows are in its
- * strings; and, when putting those right gives a text that is not used, what speaks against it (`against`: words
- * after the object's end, a property named twice, a property the form does not have; `form` is the form the request
- * asked for, when it asked for one). Sizes, kinds and counts only: no character of the text is in it, and neither is
- * the parser's own message (which quotes the text); only the place that message names is taken from it.
+ * strings; and, when putting those right gives a text that is not used, what speaks against it (`against`: the
+ * answer stopped at `max_tokens`, words after the object's end, a property named twice, a property the form does not
+ * have; `form` is the form the request asked for, when it asked for one). Sizes, kinds and counts only: no character
+ * of the text is in it, and neither is the parser's own message (which quotes the text); only the place that message
+ * names is taken from it.
  */
 export function replyShape(text: string, stopReason?: string, form?: Record<string, unknown>): string {
   const letters = [...text.trim()];
@@ -599,7 +610,7 @@ export function replyShape(text: string, stopReason?: string, form?: Record<stri
   }
   const mended = mendJson(text);
   // Only of a text that had something to put right: of any other, nothing was tried.
-  const why = mended && mended.quotes + mended.escapes + mended.controls > 0 ? against(mended, form) : [];
+  const why = mended && mended.quotes + mended.escapes + mended.controls > 0 ? against(mended, form, stopReason) : [];
   return [
     `${text.length} characters`,
     `begins with ${kindOf(letters[0])}, ends with ${kindOf(letters[letters.length - 1])}`,
