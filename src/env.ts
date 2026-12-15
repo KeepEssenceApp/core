@@ -117,6 +117,8 @@ export const LIMITS = CONTRACT.limits as {
   analysis_key_fact_max_chars: number;
   analysis_point_max_chars: number;
   analysis_points_max: number;
+  digest_short_hour: number;
+  digest_short_minute: number;
   notify_wait_seconds: number;
   notify_max_wait_seconds: number;
   text_max_chars: number;

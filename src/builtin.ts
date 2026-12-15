@@ -6,7 +6,7 @@ import { LIMITS, type Env } from "./env";
 import type { Lang } from "./errors";
 import { builtinActor, getUser } from "./services/accounts";
 import { askModel, callModel, extractJson, modelConfigured, readObject, replyShape, ROLE_TIMEOUT_MS, type ContentBlock, type ModelBudget, type SentRequest } from "./services/model";
-import { digestDue } from "./services/digests";
+import { digestDue, digestShortAt, writeShortDigest, type CoveredRow } from "./services/digests";
 import { signedFileUrl } from "./services/assets";
 import { sharedText } from "./services/items";
 import { isLookupPoint, LOOKUP_POINTS_MAX, LOOKUP_SAID_CHARS, lookupNames, lookupPoints, mentions } from "./services/lookup";
@@ -660,6 +660,15 @@ const digestLanguageCorrection = (target: Target): string =>
 const DIGEST_ASKS = 2;
 
 /**
+ * Why the core wrote a digest itself, for the one line the log gets about it (core#181). The reason is for whoever
+ * reads the log: nothing the owner sees says why (the digest's own sentence says what is missing, and that is all).
+ */
+const SHORT_WHY = {
+  spent: `the model's ${DIGEST_ASKS} answers for it are spent`,
+  late: `not written by ${String(LIMITS.digest_short_hour).padStart(2, "0")}:${String(LIMITS.digest_short_minute).padStart(2, "0")} of its day`,
+};
+
+/**
  * The five ways an answer to the digest's request cannot be used (core#169). The log names the kind, with the day and the
  * account's internal id, and nothing else: never a word of what the model wrote or of what was saved, never an address.
  */
@@ -690,11 +699,36 @@ export async function digestForUser(env: Env, user: UserRow): Promise<boolean> {
   if ((await setting(env, "digest_per_user_per_day")) === 0) return false;
   const due = await digestDue(env, user);
   if (!due) return false;
-  // The budget is looked at before anything is claimed (core#169). When the day's answers are spent there is nothing for
-  // this run to do, every minute until it is another day: no claim (so no row in `claims`, and the day's row in `digests`
-  // is not touched), the assistant is not marked as seen, and nothing is logged. That they are spent was said once, by the
-  // run that spent the last one (below).
-  if ((await digestCallsSpent(env, user.id, due.day)) >= DIGEST_ASKS) return false;
+  /**
+   * The core writes the digest of `day` itself, as a short version, and asks nobody (core#181). In the language the
+   * digest would have been written in: the same target as the prompt's, from the analyses it covers at this moment.
+   * One line says that it was written and why, with two counts and nothing of what was saved. False when nothing was
+   * written (a run is asking the model for this day at this moment, or the day got its digest meanwhile): the next run
+   * looks again.
+   */
+  const writeShort = async (day: string, why: string): Promise<boolean> => {
+    const which = `digest of ${day} (${user.id})`;
+    try {
+      const langOf = (covered: CoveredRow[]) => digestTarget(user.lang, user.always_my_language === 1, covered.filter((c) => !c.unavailable).map((c) => c.summary)).check;
+      const wrote = await writeShortDigest(env, user, day, langOf);
+      if (wrote) console.warn(`${which}: the core wrote the short version itself (${why}): ${wrote.items} ${wrote.items === 1 ? "item" : "items"}, ${wrote.worth} of them worth a deep dive`);
+      return wrote !== null;
+    } catch (e) {
+      console.error(`${which}: short version not written`, e);
+      return false;
+    }
+  };
+  // The budget is looked at before anything is claimed (core#169). When the day's answers are spent the model is not
+  // asked again: no claim (so no row in `claims`), and the assistant is not marked as seen. Since core#181 the run that
+  // spent the last answer writes the short version at once (below), so a day is found here with its answers spent and
+  // no digest only when that did not happen: they were spent before this version ran, or that write did not go through.
+  // Then it is written here.
+  if ((await digestCallsSpent(env, user.id, due.day)) >= DIGEST_ASKS) return await writeShort(due.day, SHORT_WHY.spent);
+  // 23:30 of the digest's day has passed and it is still not written, whatever the reason (the model's side was down,
+  // it did not answer in time, the core was not running): the model is not asked for it any more (core#181). Only a
+  // digest that had something to cover before 23:30: one whose first analysis came after 23:30 had nothing to write
+  // until then, and is asked for as on any evening, in this one run (when the run gives no digest, `gaveUp` writes it).
+  if (now() >= due.shortAt && due.firstAnalysedAt < due.shortAt) return await writeShort(due.day, SHORT_WHY.late);
   const claim = await claimWork(env, actor, "digest", 1);
   if (!claim.claim_id) return false;
   await seen(env, actor);
@@ -717,16 +751,19 @@ export async function digestForUser(env: Env, user: UserRow): Promise<boolean> {
     await recordUnusedUsage(env, actor, claim.claim_id!, { model, input_tokens: inputTokens, output_tokens: outputTokens, calls, ...answeredMs(sent) }).catch((e) => console.error(`${which}: usage not recorded`, e));
   };
   /**
-   * This run ends with no digest: what its answers cost goes on record and the day goes back. When that was the last of
-   * the digest's answers it is said here, once, whichever way the run ended: the runs that follow find the budget spent
-   * before they claim anything and say nothing, so this line is the only one there will be (core#169).
+   * This run ends with no digest from the model: what its answers cost goes on record and the day goes back. When that
+   * was the last of the digest's answers it is said here, once, whichever way the run ended (core#169).
+   * Then, in two cases, the core writes the digest itself at once, as a short version (core#181): the answers are
+   * spent, so the model will not be asked again; or it is past 23:30 of the digest's day, from when it is not asked
+   * either. Otherwise the day waits for the next run, as before. True when the short version was written.
    */
-  const gaveUp = async (): Promise<false> => {
+  const gaveUp = async (): Promise<boolean> => {
     await recordSpent();
     await releaseClaim(env, actor, claim.claim_id!).catch((e) => console.error(`${which}: claim not given back`, e));
-    if (calls > 0 && spentBefore + calls >= DIGEST_ASKS) {
-      console.warn(`${which} not written: the model has already answered ${DIGEST_ASKS} times for it; said once, it is not asked again for this day`);
-    }
+    const spent = calls > 0 && spentBefore + calls >= DIGEST_ASKS;
+    if (spent) console.warn(`${which} not written: the model has already answered ${DIGEST_ASKS} times for it; said once, it is not asked again for this day`);
+    if (spent) return await writeShort(day, SHORT_WHY.spent);
+    if (now() >= digestShortAt(user, day)) return await writeShort(day, SHORT_WHY.late);
     return false;
   };
   try {

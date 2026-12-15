@@ -349,7 +349,7 @@ npm run typecheck   # 类型检查
 | `TRIAGE_BATCH`、`TRIAGE_USERS_PER_RUN` | 5、2 | 分派助手每分钟每个用户初筛几条、一次照顾几个用户 |
 | `ANALYSIS_BATCH`、`ANALYSIS_USERS_PER_RUN` | 3、1 | 工作助手每分钟每个用户解读几条、一次照顾几个用户 |
 | `ANALYSIS_BUDGET_MS` | 40000 | 解读一条用到的所有模型请求合在一起最多多久（第一次最多 25 秒，再问一次拿剩下的；请求最多 3 个） |
-| `ANALYSIS_PER_USER_PER_DAY`、`DIGEST_PER_USER_PER_DAY` | 200、1 | 工作助手每个用户每天的上限。摘要这一项只分 0（内置助手不写摘要）和非 0：一天本来就只有一份 |
+| `ANALYSIS_PER_USER_PER_DAY`、`DIGEST_PER_USER_PER_DAY` | 200、1 | 工作助手每个用户每天的上限。摘要这一项只分 0（内置助手不写摘要，核心也不替它写简版）和非 0：一天本来就只有一份。非 0 时，模型为这一份答过两次都没写成，或到账户所在时区 23:30 还没写成，核心自己写一份简版（`Digest.short`，不问模型） |
 | `ASK_PER_USER_PER_DAY` | 0 | 条目上的对话（用户在条目页上问内置助手，`/v1/items/{id}/thread`）：每个账户每天几问，每问调一次模型。**0 是关**：条目详情的 `can_chat` 是假，提问回 409。这一行不写的话是代码里的缺省 50（开着）。开的时候不用重启：`PUT /admin/assistants/settings` 给 `{"ask_per_user_per_day": 50}` |
 | `ASK_RATE_PER_MINUTE`、`ASK_TIMEOUT_MS`、`ASK_CONTENT_CHARS` | 样例里没有；缺省 10、45000、60000 | 每台设备每分钟几问；一问最多等模型多久（毫秒）；一问最多给模型看这一条原文的多少字 |
 | `BODY_MAX_CHARS` | 100000 | 抓来的网页正文最多存多少字 |

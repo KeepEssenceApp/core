@@ -13,7 +13,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { advance } from "../src/clock";
 import { runMinute } from "../src/cron";
 import { askModel, extractJson, mendJson, readObject, replyShape } from "../src/services/model";
-import { analysis, builtinModel, call, claim, coreTriage, db, HOUR_MS, LLM, makeEnv, saveText, signIn, submit, withHelper, type Outbound, type Session } from "./helpers";
+import { analysis, builtinModel, call, claim, coreTriage, db, HOUR_MS, LLM, makeEnv, saveText, shortLine, SHORT_SUMMARY, signIn, submit, withHelper, type Outbound, type Session } from "./helpers";
 
 /** A word in every answer the stand-in gives here: it must never reach the log. */
 const SAID = "紫袋鼠";
@@ -476,8 +476,11 @@ describe("core#180: the digest asks for the form of its answer, and reads an ans
       `digest of ${day} (${ann.userId}): answer 1 of 2 not usable: not JSON (${words.length} characters; begins with a CJK character, ends with punctuation; no code fence; stop_reason end_turn; no brace in it; the answer's form was asked for)`,
       `digest of ${day} (${ann.userId}): answer 2 of 2 not usable: not JSON (${cut.length} characters; begins with a brace, ends with a CJK character; no code fence; stop_reason max_tokens; reading it as JSON stops at ${Math.round((100 * cut.indexOf("长")) / cut.length)}%; in its strings 2 bare quotation marks, 0 stray backslashes, 0 raw control characters; the answer's form was asked for)`,
       `digest of ${day} (${ann.userId}) not written: the model has already answered 2 times for it; said once, it is not asked again for this day`,
+      // core#181: the two are spent, so the core wrote the digest itself. Both items are marked: nothing is listed as worth a deep dive.
+      shortLine(day, ann.userId, "spent", 2, 0),
     ]);
-    expect(await stored(env, ann.userId)).toMatchObject({ day, status: "due", summary: null });
+    // Nothing of either answer is in what is stored: the summary is the short version's own sentence, in the day's language.
+    expect(await stored(env, ann.userId)).toMatchObject({ day, status: "done", summary: SHORT_SUMMARY.zh, question: "", worth: [] });
     expect(await usage(env)).toEqual([{ calls: 1, outcome: "retry" }, { calls: 1, outcome: "retry" }]);
     saysNothing(lines);
   });
@@ -498,8 +501,10 @@ describe("core#180: the digest asks for the form of its answer, and reads an ans
       `digest of ${day} (${ann.userId}): answer 1 of 2 not usable: not JSON (${cut.length} characters; begins with a brace, ends with a CJK character; no code fence; stop_reason max_tokens; reading it as JSON stops at 100%; in its strings 0 bare quotation marks, 0 stray backslashes, 0 raw control characters; the answer's form was asked for)`,
       `digest of ${day} (${ann.userId}): answer 2 of 2 not usable: not JSON (${list.length} characters; begins with a bracket, ends with a bracket; no code fence; stop_reason end_turn; it is JSON as written, a list; in its strings 0 bare quotation marks, 0 stray backslashes, 0 raw control characters; the answer's form was asked for)`,
       `digest of ${day} (${ann.userId}) not written: the model has already answered 2 times for it; said once, it is not asked again for this day`,
+      shortLine(day, ann.userId, "spent", 2, 0),
     ]);
-    expect(await stored(env, ann.userId)).toMatchObject({ day, status: "due", summary: null });
+    // The list the second answer was is not taken for the digest's worth lines either: the short version is the core's own (core#181).
+    expect(await stored(env, ann.userId)).toMatchObject({ day, status: "done", summary: SHORT_SUMMARY.zh, question: "", worth: [] });
     saysNothing(lines);
   });
 

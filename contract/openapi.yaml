@@ -85,6 +85,8 @@ x-limits:
   analysis_point_max_chars: 300
   analysis_points_max: 3
   digest_hour: 21
+  digest_short_hour: 23
+  digest_short_minute: 30
   notify_wait_seconds: 30
   notify_max_wait_seconds: 600
   text_max_chars: 200000
@@ -178,6 +180,14 @@ x-shared-rules:
     good_to_know: { zh: "知道就行", en: "Good to know" }
     skippable: { zh: "可以略过", en: "Skippable" }
   content_unavailable: { zh: "没取到内容", en: "Content could not be fetched" }
+  digest_short:
+    description: >
+      The short version of a daily digest (`Digest.short`): the one the core writes itself, without an
+      assistant. `summary` is the sentence the core stores as that digest's `summary`, in the language the
+      digest would have been written in. `label` is what a client shows on the digest's own page in the place
+      of the line that names the assistant: no assistant wrote this one.
+    summary: { zh: "这一份没能写出总结和睡前一问。条目都在下面，一条没少。", en: "The summary and the question to sleep on couldn't be written for this one. Every item is still listed below." }
+    label: { zh: "简版", en: "Short version" }
   video:
     description: >
       What an item says about its video, which is read apart from the item's text (`video_state`). The core
@@ -1099,7 +1109,7 @@ paths:
     get:
       tags: [read]
       operationId: getDigest
-      summary: One daily digest in its four fixed parts.
+      summary: One daily digest in its four fixed parts. A short version (`Digest.short`) has no summary of the day and no question.
       x-tier: read
       responses:
         "200":
@@ -2520,7 +2530,9 @@ components:
           enum: [video_only, app_only, login, not_found, null]
           description: >
             Why the content of the item could not be had, where the core knows it; optional, and absent or null
-            where it does not (and on an older core). The core decides it by rules on the item's address, from
+            where it does not (and on an older core). Only an item whose content was not had carries one
+            (`content_unavailable` true): where the content was had there is no reason, whatever became of the
+            item's video (`video_state`). The core decides it by rules on the item's address, from
             its one list of sources a reader cannot get into; no model has a say in it. `video_only`: the post
             is a video with little or nothing written beside it, and the video could not be read. `app_only`:
             the page opens only in the source's own app. `login`: the source asks for a login before it shows
@@ -2552,7 +2564,21 @@ components:
             whether or not anyone is reading) or from the assistants' `working` in `GET /v1/status` (that is about an
             assistant, which holds a few items at a time, not about an item).
         analysis: { oneOf: [{ $ref: "#/components/schemas/Analysis" }, { type: "null" }] }
-        attachment_ids: { type: array, items: { type: string }, description: "The pictures of the item: those saved with it (`SaveRequest.attachment_ids`, in the order of the request) and then those added after it was saved (`POST /v1/items/{id}/attachments`), the first added first; `[]` when there is none. Each is downloaded with `GET /v1/assets/{id}`. Not the item's own file (`asset_id`)." }
+        attachment_ids:
+          type: array
+          items: { type: string }
+          description: >
+            The pictures of the item, in the order they came to it: those saved with it
+            (`SaveRequest.attachment_ids`, in the order of the request) and then those that came after it was
+            saved, the first to come first; `[]` when there is none. Two kinds come after the save: a picture a
+            client adds (`POST /v1/items/{id}/attachments`), and the cover picture of the post, which the core
+            keeps with the item when it reads the item's page. Which sources' posts have their cover kept is in
+            the core's one list of sources a reader cannot get into (the list `unavailable_reason` is decided
+            from); an item has at most one cover. A cover is a picture of the item like the others: it takes one
+            of the item's `item_attachments_max` places and counts towards the storage quota, and it is not kept
+            when the item has no place left or the account has no room for it. Nothing says which of an item's
+            pictures is the cover. Each is downloaded with `GET /v1/assets/{id}`. Not the item's own file
+            (`asset_id`).
 
     ItemDetail:
       allOf:
@@ -2578,8 +2604,13 @@ components:
         is little more than a title). Optional: absent when nothing was found, when the item is not such a post,
         and on an older core. It is not the item's content, neither the author's words nor what the video says,
         and it may be about something else: it is never part of `body`, `opening` or `recognized_text`, it does
-        not make an item count as read (`content_unavailable` is decided without it), the lookup by keyword does
-        not look in it, and lists and notifications do not carry it. Show it apart from `body` and
+        not make an item count as read (with the one exception that follows), the lookup by keyword does
+        not look in it, and lists and notifications do not carry it. The exception is a post of a source in the
+        core's one list of sources a reader cannot get into (the list `unavailable_reason` is decided from)
+        whose page was read, with no text of the client's saved beside it (`SaveRequest.text`), but whose
+        author wrote too little and which has no picture (`attachment_ids`): when the lookup found something
+        about it, it is not an item whose content could not be had (`content_unavailable`); it is one only
+        when the lookup found nothing either. Show it apart from `body` and
         `recognized_text`, under `shared_rules.auto_lookup.label` and with `shared_rules.auto_lookup.note`. An
         analysis may say something from an entry only in a point that begins with
         `shared_rules.auto_lookup.point_prefix` and holds the entry's `url`; the daily digest is written without
@@ -2674,12 +2705,32 @@ components:
       properties:
         day: { $ref: "#/components/schemas/Day" }
         read: { type: boolean }
+        short:
+          type: boolean
+          description: >
+            True for a short version: a digest the core wrote itself, without an assistant. False, or absent on
+            an older core, for a digest an assistant wrote. Only a digest that is the built-in assistant's to
+            write can become one, in two cases. One: the model has answered twice for the digest and no digest
+            came of it; it is not asked a third time and the short version is written at once. Two: the digest
+            is still not written at `x-limits.digest_short_hour`:`digest_short_minute` of its day in the user's
+            time zone, whatever the reason; from then on the model is not asked for it and the short version is
+            written. A digest that had nothing to cover before that time (its first analysis came later) is
+            still asked for, in one run; when that run gives no digest, the short version is written at once. A
+            digest another assistant is to write is never written by the core. A short version is a digest like
+            any other (one a day, it covers the same items, it can be marked read) with these differences:
+            `summary` is the sentence `x-shared-rules.digest_short.summary`; `worth` has every item whose
+            analysis judged it worth a deep dive and that the user had neither marked nor queued, with the
+            analysis's key fact as its `line`; `question` is `""`; `assistant` has an empty `id` and `name`.
+            `rest` is as in any digest. On the digest's own page a client shows
+            `x-shared-rules.digest_short.label` in the place of the line that names the assistant, and nothing
+            in the place of the question; lists of digests, the calendar and counts do not tell a short version
+            apart.
         counts:
           type: object
           properties:
             saved: { type: integer }
             worth: { type: integer }
-        summary: { type: string }
+        summary: { type: string, description: "A few sentences on what was saved. In a short version (`short`), the sentence `x-shared-rules.digest_short.summary`." }
         worth:
           type: array
           description: Items judged worth a deep dive that the user has not dealt with.
@@ -2690,7 +2741,7 @@ components:
               item_id: { type: string }
               title: { type: string }
               site: { type: [string, "null"], description: "Name of the source site, the same value as the item's `site`. Never the raw address. Null when the item has no source or was deleted." }
-              line: { type: string }
+              line: { type: string, description: "One sentence with the conclusion. In a short version (`short`) it is the key fact of the item's analysis, whole, and `\"\"` when the analysis has none: then show the title alone, with no empty line and no placeholder." }
               verdict: { $ref: "#/components/schemas/Verdict" }
               available: { type: boolean, description: False once the item was deleted; the line stays. }
               in_queue: { type: boolean }
@@ -2708,8 +2759,8 @@ components:
               in_queue: { type: boolean }
               available: { type: boolean }
               can_restore: { type: boolean }
-        question: { type: string }
-        assistant: { $ref: "#/components/schemas/Signature" }
+        question: { type: string, description: "One question to sleep on. `\"\"` in a short version (`short`): then show nothing in its place, not its heading either." }
+        assistant: { $ref: "#/components/schemas/Signature", description: "The assistant that wrote the digest. In a short version (`short`) `id` and `name` are `\"\"`: no assistant wrote it." }
         previous_day: { type: [string, "null"] }
         next_day: { type: [string, "null"] }
 
@@ -2933,6 +2984,7 @@ components:
               read: { type: boolean }
               created_at: { type: [string, "null"], format: date-time }
               covers: { type: array, items: { $ref: "#/components/schemas/Day" }, description: The days this digest covers. }
+              short: { type: boolean, description: "True for a short version (`Digest.short`): the core wrote it itself, `summary` is its fixed sentence, `question` is `\"\"` and `assistant` has an empty `id` and `name`." }
               summary: { type: string }
               question: { type: string }
               worth:
@@ -3078,7 +3130,7 @@ components:
                   items: { $ref: "#/components/schemas/AutoLookupEntry" }
             attachments:
               type: array
-              description: "The pictures of the item, those saved with it and then those the user added after saving it, in the order of `Item.attachment_ids`. Empty when there is none."
+              description: "The pictures of the item, those of `Item.attachment_ids` and in its order: those saved with it, then those that came after, a picture the user added or the cover picture the core kept for the post. Nothing says which one is the cover. Empty when there is none."
               items:
                 type: object
                 required: [asset_type, asset_url]
