@@ -286,8 +286,8 @@ export const HOUR_MS = 60 * 60 * 1000;
  * from the contract: a change of a word in it is a change to this.
  */
 export const SHORT_SUMMARY = {
-  zh: "这一份没能写出总结和睡前一问。条目都在下面，一条没少。",
-  en: "The summary and the question to sleep on couldn't be written for this one. Every item is still listed below.",
+  zh: "这一份没能写出总结和睡前一问。条目都在，一条没少。",
+  en: "The summary and the question to sleep on couldn't be written for this one. Every item is still here.",
 };
 
 /** The one line the log gets when the core writes a digest itself (core#181): why, and two counts. */

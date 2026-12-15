@@ -177,8 +177,8 @@ export const CONTRACT: Contract = {
     "digest_short": {
       "description": "The short version of a daily digest (`Digest.short`): the one the core writes itself, without an assistant. `summary` is the sentence the core stores as that digest's `summary`, in the language the digest would have been written in. `label` is what a client shows on the digest's own page in the place of the line that names the assistant: no assistant wrote this one.\n",
       "summary": {
-        "zh": "这一份没能写出总结和睡前一问。条目都在下面，一条没少。",
-        "en": "The summary and the question to sleep on couldn't be written for this one. Every item is still listed below."
+        "zh": "这一份没能写出总结和睡前一问。条目都在，一条没少。",
+        "en": "The summary and the question to sleep on couldn't be written for this one. Every item is still here."
       },
       "label": {
         "zh": "简版",
