@@ -34,8 +34,12 @@ function logged(): string[] {
 }
 afterEach(() => vi.restoreAllMocks());
 
-/** The lines about a digest. */
-const about = (lines: string[]) => lines.filter((l) => l.startsWith("digest "));
+/**
+ * The lines about a digest. The line of an answer that is not JSON goes on, in brackets, to say what its text was like
+ * (core#180; test/digest-not-json-180.test.ts has it to the letter): here the line is read without that. The lines
+ * themselves, brackets and all, are still looked through for what must not be in them.
+ */
+const about = (lines: string[]) => lines.filter((l) => l.startsWith("digest ")).map((l) => l.replace(/(not usable: not JSON) \(.*?\)(?=$|; it gave no usage)/, "$1"));
 
 /** The request for a digest is answered by `answer` (given which request for a digest this is, from 1); every other request by the usual stand-in. */
 function digestAnswers(answer: (n: number) => Response | null, good: Parameters<typeof builtinModel>[1] = {}): { out: Outbound; asked: () => number } {
