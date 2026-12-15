@@ -5,7 +5,7 @@ import { now } from "./clock";
 import { LIMITS, type Env } from "./env";
 import type { Lang } from "./errors";
 import { builtinActor, getUser } from "./services/accounts";
-import { askModel, callModel, extractJson, modelConfigured, ROLE_TIMEOUT_MS, type ContentBlock, type ModelBudget, type SentRequest } from "./services/model";
+import { askModel, callModel, extractJson, modelConfigured, readObject, replyShape, ROLE_TIMEOUT_MS, type ContentBlock, type ModelBudget, type SentRequest } from "./services/model";
 import { digestDue } from "./services/digests";
 import { signedFileUrl } from "./services/assets";
 import { sharedText } from "./services/items";
@@ -622,6 +622,27 @@ const DIGEST_SYSTEM = (target: Target) =>
   ` "question": one question to sleep on, at most 160 characters}`;
 
 /**
+ * The form of the digest's answer, which the API is asked to keep to (core#180): the three fields the instructions
+ * above describe, and nothing else. With it the JSON is written by the API, not by the model by hand, so a quotation
+ * mark, a backslash or a line break in a sentence cannot make it unreadable. It says only what the API can hold an
+ * answer to: the lengths stay in the instructions and are kept by the core, as before. Every field is required, so
+ * they come in the order they are listed in (the API puts required fields first, in this order).
+ */
+const DIGEST_FORMAT = {
+  type: "object",
+  properties: {
+    summary: { type: "string" },
+    worth: {
+      type: "array",
+      items: { type: "object", properties: { item_id: { type: "string" }, line: { type: "string" } }, required: ["item_id", "line"], additionalProperties: false },
+    },
+    question: { type: "string" },
+  },
+  required: ["summary", "worth", "question"],
+  additionalProperties: false,
+};
+
+/**
  * What the model is told when its digest agrees with the snapshot and only the language of its summary is wrong (core#42, K26):
  * the one correction the language gets. It says the language the way the prompt did, so the two never disagree.
  */
@@ -648,8 +669,9 @@ type UnusableAnswer = "refused" | "no text" | "not JSON" | "no summary" | "no qu
  * Which of the five an answer is. Null when it can be used, and when there was no answer at all (the model's side was down,
  * no credential, no reply in time): that is none of the five, and nothing is said about an answer that did not come.
  * `refused` and `no text` are the model client's own findings, by its own words (services/model.ts): the answer came and
- * had nothing to read. The other three are found in the text, in this order: no JSON value in it; no `summary` that is
- * words; no `question` that is words. An answer with neither a summary nor a question is `no summary`.
+ * had nothing to read. The other three are found in the text, in this order: no JSON object in it (a list or a bare value
+ * is not the answer: core#180); no `summary` that is words; no `question` that is words. An answer with neither a summary
+ * nor a question is `no summary`.
  */
 function unusableAnswer(failure: string | undefined, replied: boolean, parsed: unknown, summary: string | undefined, question: string | undefined): UnusableAnswer | null {
   if (!replied) return failure === "model refused" ? "refused" : failure === "reply has no content" || failure === "reply is empty" ? "no text" : null;
@@ -734,6 +756,7 @@ export async function digestForUser(env: Env, user: UserRow): Promise<boolean> {
         role: "worker",
         timeoutMs: ROLE_TIMEOUT_MS.worker,
         maxTokens: 4000,
+        format: DIGEST_FORMAT,
         system: DIGEST_SYSTEM(targetOf(ctx)),
         content: JSON.stringify({ ...ctx, total: ctx.analyses.length, ...(correction ? { correction } : {}) }),
         // Which ask of the digest's two this is, over every run: the ones already answered, plus this run's.
@@ -749,25 +772,38 @@ export async function digestForUser(env: Env, user: UserRow): Promise<boolean> {
         outputTokens += answer.cost.outputTokens;
       }
       const reply = answer.reply;
-      const x = reply ? (extractJson(reply.text) as any) : null;
+      // The answer's object: as it was written, or, when that is not JSON, with its strings put right (core#180). Null when
+      // neither gives an object: a list inside the answer that parses on its own is not taken for the answer any more. Null
+      // too when the text put right shows that it says less than the answer did (words after its end, a property named
+      // twice, a property the form does not have: core#182's F1): half a sentence is not stored.
+      const read = reply ? readObject(reply.text, DIGEST_FORMAT) : null;
+      const x = (read?.value ?? null) as any;
       const said = str(x?.summary, 600);
       const asked = str(x?.question, 160);
+      /** What the text of this answer was like, without a word of it: for the two lines below that are about its JSON. */
+      const shape = () => (reply ? `${replyShape(reply.text, reply.stopReason, DIGEST_FORMAT)}; the answer's form was ${reply.formatRefused ? "refused by the model's side (400), so the model wrote the JSON itself" : "asked for"}` : "");
       if (!reply || !said || !asked) {
         // Which of the five kinds it was is said, and only that (core#169): until then the reason was kept nowhere, and
         // nobody could tell afterwards why a day had no digest. An answer that says nothing of what it used was not paid
         // for and is not one of the digest's two; its line says so, and has no number.
         const kind = unusableAnswer(answer.failure, reply !== null, x, said, asked);
         if (kind) {
+          // An answer that is not JSON also says what its text was like (core#180): until then nobody could tell a text that
+          // broke off from one with a fault in a string or one that was words, and the text itself is kept nowhere.
+          const what = kind === "not JSON" ? `${kind} (${shape()})` : kind;
           console.warn(
             answer.cost
-              ? `${which}: answer ${spentBefore + ask} of ${DIGEST_ASKS} not usable: ${kind}`
-              : `${which}: answer not usable: ${kind}; it gave no usage, so it is not one of the ${DIGEST_ASKS}`,
+              ? `${which}: answer ${spentBefore + ask} of ${DIGEST_ASKS} not usable: ${what}`
+              : `${which}: answer not usable: ${what}; it gave no usage, so it is not one of the ${DIGEST_ASKS}`,
           );
         }
         // The first answer unusable: nothing to go on, the next round tries again (within what is left of the budget). A later one: the first answer's question and worth stand.
         if (!first) return await gaveUp();
         break;
       }
+      // An answer that was read only after its strings were put right is used like any other, and is said: it tells whether
+      // the model's side keeps to the form that was asked for, and which fault there was (core#180).
+      if (read?.mended) console.warn(`${which}: an answer was not JSON as it was written and was read with its strings put right (${shape()})`);
       summary = said;
       question = asked;
       worthRaw = x.worth;

@@ -48,7 +48,8 @@ describe("the model client keeps the cost of an answer apart from whether it can
 
   it("a usable answer is a reply and a cost, as before; one that is not JSON is still a usable reply with its usage", async () => {
     const a = await askModel(makeEnv({ ...LLM, OUTBOUND: answering(text("not json", { usage: USAGE })) }), REQ);
-    expect(a).toEqual({ reply: { text: "not json", model: "m-test", inputTokens: 120, outputTokens: 40 }, cost: { model: "m-test", inputTokens: 120, outputTokens: 40 } });
+    // With why the model stopped, in the API's word, since core#180.
+    expect(a).toEqual({ reply: { text: "not json", model: "m-test", inputTokens: 120, outputTokens: 40, stopReason: "end_turn" }, cost: { model: "m-test", inputTokens: 120, outputTokens: 40 } });
     // Cached prompt parts count as input; counts written as strings are counts.
     const cached = await askModel(makeEnv({ ...LLM, OUTBOUND: answering(text("x", { usage: { input_tokens: 100, cache_creation_input_tokens: 10, cache_read_input_tokens: 5, output_tokens: "7" } })) }), REQ);
     expect(cached.reply).toMatchObject({ inputTokens: 115, outputTokens: 7 });
