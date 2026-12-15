@@ -376,6 +376,18 @@ export interface Mended {
   escapes: number;
   /** Line breaks, tabs and other control characters written as they are. */
   controls: number;
+  /**
+   * There is something other than white space after the place where the object closes. An answer's own object ends
+   * where the answer does, so the object was closed early: a quotation mark in the words, with a brace after it, was
+   * taken for the end of the last string (`"question": "why {"a": "b"} and not ..."}`).
+   */
+  trailing: boolean;
+  /**
+   * A property is named twice in one object. A model does not write that; it is what is left when a quotation mark in
+   * the words, with a comma and something like a property after it, was taken for the end of a string
+   * (`"summary": "read "one", "question": "two" ...", ... "question": "..."`): the words after it became a property.
+   */
+  repeated: boolean;
 }
 
 /**
@@ -397,6 +409,11 @@ const ENDS: Record<"name" | "value" | "entry", RegExp> = {
  * touched: not the structure, and no word is added or left out. Whether a quotation mark ends its string is told by what
  * follows it (`ENDS`). Null when the text has no brace. The result is still only text: the caller parses it, and a text
  * that breaks off, or is words and no JSON, parses no better than before.
+ *
+ * What follows a quotation mark is a guess, and a wrong one does not always leave a text that cannot be parsed: words
+ * that look like the end of a string, or like the next property, give an object that parses and says half a sentence.
+ * The two signs of that which the text itself shows are told (`trailing`, `repeated`); such a text is not used
+ * (`readObject`, which knows a third sign when it is told the form that was asked for).
  */
 export function mendJson(text: string): Mended | null {
   const cleaned = text.replace(/```(?:json)?/gi, "").trim();
@@ -413,15 +430,30 @@ export function mendJson(text: string): Mended | null {
   let last = "";
   /** What the string being read is; null outside a string. */
   let role: "name" | "value" | "entry" | null = null;
+  /** The names of the properties of each object that is open, beside `open` (a list has none). */
+  const names: Set<string>[] = [];
+  /** Where in `out` the string being read begins, after its quotation mark. */
+  let begun = 0;
+  /** Where in the text the object closes; -1 when it does not. */
+  let closed = -1;
+  let repeated = false;
   for (let i = 0; i < s.length; i++) {
     const c = s[i];
     if (role === null) {
       out += c;
-      if (c === '"') role = open[open.length - 1] === "[" ? "entry" : last === ":" ? "value" : "name";
-      else if (c === "{" || c === "[") open.push(c);
-      else if (c === "}" || c === "]") {
+      if (c === '"') {
+        role = open[open.length - 1] === "[" ? "entry" : last === ":" ? "value" : "name";
+        begun = out.length;
+      } else if (c === "{" || c === "[") {
+        open.push(c);
+        names.push(new Set());
+      } else if (c === "}" || c === "]") {
         open.pop();
-        if (open.length === 0) break; // the object is closed: what follows it is not part of it
+        names.pop();
+        if (open.length === 0) {
+          closed = i; // the object is closed: what follows it is not part of it
+          break;
+        }
       }
       if (c.trim()) last = c;
     } else if (c === "\\") {
@@ -442,6 +474,12 @@ export function mendJson(text: string): Mended | null {
       const ends = ENDS[role];
       ends.lastIndex = i + 1;
       if (ends.test(s)) {
+        if (role === "name") {
+          const name = out.slice(begun);
+          const known = names[names.length - 1];
+          if (known?.has(name)) repeated = true;
+          known?.add(name);
+        }
         out += c;
         role = null;
         last = c;
@@ -456,7 +494,7 @@ export function mendJson(text: string): Mended | null {
       out += c;
     }
   }
-  return { text: out, quotes, escapes, controls };
+  return { text: out, quotes, escapes, controls, trailing: closed >= 0 && s.slice(closed + 1).trim() !== "", repeated };
 }
 
 /**
@@ -468,18 +506,50 @@ export function mendJson(text: string): Mended | null {
  * not parse, `extractJson` goes on to the first list in the text, and a list that parses on its own (`"worth": []`) is
  * what it returns. That is not the answer, so it is not returned here: an answer whose object cannot be read either
  * way is null, whether it broke off before its list or after it.
+ *
+ * A text put right is used only when nothing shows that a quotation mark in the words was taken for the end of a
+ * string (core#182, the review's F1). Three things show it (`against`): something other than white space after the
+ * object closes; a property named twice in one object; and, when the caller gives the form it asked for (`form`, what
+ * went out as `ModelRequest.format`), a property that form does not have. Each means the object says less than the
+ * answer did (a sentence cut short, a line under another item's id), and half a sentence stored is worse than an
+ * answer not used: it is null, like any text that cannot be read. This is only for a text that was put right: an
+ * answer that is JSON as written is read as it always was, whatever its properties.
  */
-export function readObject(text: string): { value: Record<string, unknown> | null; mended: Mended | null } {
+export function readObject(text: string, form?: Record<string, unknown>): { value: Record<string, unknown> | null; mended: Mended | null } {
   const written = extractJson(text);
   if (isObject(written)) return { value: written, mended: null };
   const mended = mendJson(text);
-  if (mended && mended.quotes + mended.escapes + mended.controls > 0) {
+  if (mended && mended.quotes + mended.escapes + mended.controls > 0 && against(mended, form).length === 0) {
     try {
       const value: unknown = JSON.parse(mended.text);
       if (isObject(value)) return { value, mended };
     } catch {}
   }
   return { value: null, mended: null };
+}
+
+/** Whether every object in a value has only the properties its form lists (a JSON Schema, as `ModelRequest.format`), all the way down. */
+function onlyNamed(value: unknown, form: unknown): boolean {
+  if (Array.isArray(value)) return value.every((entry) => onlyNamed(entry, isObject(form) ? form.items : undefined));
+  if (!isObject(value)) return true;
+  const named = isObject(form) && isObject(form.properties) ? form.properties : null;
+  return named !== null && Object.entries(value).every(([name, inner]) => Object.hasOwn(named, name) && onlyNamed(inner, named[name]));
+}
+
+/**
+ * What speaks against using a text that was put right, in words for the log (they say nothing of the text); empty when
+ * nothing does. See `readObject`. The third is asked only of a text that parses, and only when the form is known.
+ */
+function against(mended: Mended, form?: Record<string, unknown>): string[] {
+  const why: string[] = [];
+  if (mended.trailing) why.push("there is text after the object's end");
+  if (mended.repeated) why.push("a property is named twice");
+  if (form) {
+    try {
+      if (!onlyNamed(JSON.parse(mended.text), form)) why.push("it has a property the form does not have");
+    } catch {}
+  }
+  return why;
 }
 
 /** What kind of character this is, in a word: the kind is said in the log, the character never. */
@@ -500,10 +570,12 @@ function kindOf(c: string | undefined): string {
  * What can be said about a reply's text without a word of it (core#180), for the log line of an answer that was not
  * JSON: how long it is, what kind of character it begins and ends with, whether it has a code fence, why the model
  * stopped, how far into the text reading it as JSON gets, and how many of the three faults `mendJson` knows are in its
- * strings. Sizes, kinds and counts only: no character of the text is in it, and neither is the parser's own message
- * (which quotes the text); only the place that message names is taken from it.
+ * strings; and, when putting those right gives a text that is not used, what speaks against it (`against`: words
+ * after the object's end, a property named twice, a property the form does not have; `form` is the form the request
+ * asked for, when it asked for one). Sizes, kinds and counts only: no character of the text is in it, and neither is
+ * the parser's own message (which quotes the text); only the place that message names is taken from it.
  */
-export function replyShape(text: string, stopReason?: string): string {
+export function replyShape(text: string, stopReason?: string, form?: Record<string, unknown>): string {
   const letters = [...text.trim()];
   const cleaned = text.replace(/```(?:json)?/gi, "").trim();
   const from = cleaned.indexOf("{");
@@ -526,6 +598,8 @@ export function replyShape(text: string, stopReason?: string): string {
     }
   }
   const mended = mendJson(text);
+  // Only of a text that had something to put right: of any other, nothing was tried.
+  const why = mended && mended.quotes + mended.escapes + mended.controls > 0 ? against(mended, form) : [];
   return [
     `${text.length} characters`,
     `begins with ${kindOf(letters[0])}, ends with ${kindOf(letters[letters.length - 1])}`,
@@ -533,5 +607,6 @@ export function replyShape(text: string, stopReason?: string): string {
     `stop_reason ${stopReason ?? "not given"}`,
     reading,
     ...(mended ? [`in its strings ${mended.quotes} bare quotation marks, ${mended.escapes} stray backslashes, ${mended.controls} raw control characters`] : []),
+    ...(why.length > 0 ? [`put right it is not used: ${why.join(" and ")}`] : []),
   ].join("; ");
 }

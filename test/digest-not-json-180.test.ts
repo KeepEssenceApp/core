@@ -6,6 +6,8 @@
 //  - An answer the model wrote by hand is read as before; when that gives no object, it is read again with the three
 //    faults such writing has inside a string put right (`mendJson`), and the log says so.
 //  - The line of an answer that is still not JSON says what its text was like, without a word of it (`replyShape`).
+//  - A text put right that shows it says less than the answer did is not used (core#182, the review's F1): words after
+//    the place where its object closes, a property named twice, a property the form does not have.
 // The three days cto asked for (core#180 comment 7731920444): two items, both marked, nothing worth listing, in Chinese;
 // fifteen items or more; a Chinese answer that quotes a title in plain quotation marks. Every item, sentence, title and
 // address here is made up, and every answer is the stand-in's: none was recorded from a model.
@@ -198,9 +200,13 @@ describe("core#180: an answer that is not JSON as written is read with its strin
     expect(readObject(text)).toMatchObject({ value: { summary: `他说"好"，路径 C:\\dir，换行\n之后是中，还有"长期主义"`, worth: [], question: "q" }, mended: { quotes: 2, escapes: 0, controls: 0 } });
   });
 
-  it("words before and after the answer, and a code fence around it, are still left out", () => {
+  it("words before the answer, and a code fence around it, are still left out; words after an answer that had to be put right are not, and it is not used", () => {
     const d = { ...plain, summary: `都在讲"长期主义"。` };
-    expect(readObject(`好的，摘要如下：\n\`\`\`json\n${byHand(d)}\n\`\`\`\n以上是今天的摘要 {完}。`).value).toEqual(d);
+    expect(readObject(`好的，摘要如下：\n\`\`\`json\n${byHand(d)}\n\`\`\``).value).toEqual(d);
+    // Where the object of such a text closes is a guess, and words after that place are the sign of a wrong one (F1, below).
+    expect(readObject(`好的，摘要如下：\n\`\`\`json\n${byHand(d)}\n\`\`\`\n以上是今天的摘要 {完}。`)).toEqual({ value: null, mended: null });
+    // An answer that is JSON as written needs no guess: words after it are left out as they always were.
+    expect(readObject(`\`\`\`json\n${JSON.stringify(d)}\n\`\`\`\n以上是今天的摘要。`).value).toEqual(d);
   });
 
   it("what cannot be put right is no object: a text that breaks off, words and no JSON, a list or a bare value and no object", () => {
@@ -215,6 +221,102 @@ describe("core#180: an answer that is not JSON as written is read with its strin
     // As written, the only JSON value in it is the empty list.
     expect(extractJson(text)).toEqual([]);
     expect(readObject(text)).toEqual({ value: null, mended: null });
+  });
+});
+
+// ---------------------------------------------------------------- a text put right that says less than the answer did
+
+/**
+ * core#182, the review's F1. Whether a quotation mark ends its string is a guess, and a wrong guess can leave a text
+ * that parses and says half a sentence. Each of these did: `stored` is what the digest kept of it, and `sign` is what
+ * now speaks against using it. The first four are the review's; the last two are the same fault with a name that is
+ * not one of the form's (no property is named twice then). All of them made up.
+ */
+const HALF: { name: string; text: string; sign: string; stored: (o: any) => unknown; half: unknown }[] = [
+  {
+    name: "a quotation mark with a brace after it in the last field",
+    text: `{"summary": "这份每日摘要汇总了 2 条解读。", "worth": [], "question": "为什么${SAID}写成 {"a": "b"} 而不是别的？"}`,
+    sign: "there is text after the object's end",
+    stored: (o) => o.question,
+    half: `为什么${SAID}写成 {"a": "b`,
+  },
+  {
+    name: "the same in a summary that comes last",
+    text: `{"worth": [], "question": "明天想先读哪一篇？", "summary": "${SAID}把配置写成 {"a": "b"} 这样，讲得很细。"}`,
+    sign: "there is text after the object's end",
+    stored: (o) => o.summary,
+    half: `${SAID}把配置写成 {"a": "b`,
+  },
+  {
+    name: "a quoted title that looks like the next property",
+    text: `{"summary": "读了"${SAID}", "question": "乙"这篇，讲得好。", "worth": [], "question": "明天读什么？"}`,
+    sign: "a property is named twice",
+    stored: (o) => [o.summary, o.question],
+    half: [`读了"${SAID}`, "明天读什么？"],
+  },
+  {
+    name: "a line of what is worth reading whose quoted title carries another item's id",
+    text: `{"summary": "这份每日摘要汇总了 2 条解读。", "worth": [{"item_id": "itm_1", "line": "值得细读："${SAID}", "item_id": "itm_9"}], "question": "明天读什么？"}`,
+    sign: "a property is named twice",
+    stored: (o) => o.worth,
+    half: [{ item_id: "itm_9", line: `值得细读："${SAID}` }],
+  },
+  {
+    name: "a quoted word that looks like a property the form does not have",
+    text: `{"summary": "${SAID}提到"配置", "模式": "严格"这两个词。", "worth": [], "question": "明天读什么？"}`,
+    sign: "it has a property the form does not have",
+    stored: (o) => o.summary,
+    half: `${SAID}提到"配置`,
+  },
+  {
+    name: "the same in a line of what is worth reading",
+    text: `{"summary": "这份每日摘要汇总了 2 条解读。", "worth": [{"item_id": "itm_1", "line": "${SAID}提到"配置", "模式": "严格"两个词"}], "question": "明天读什么？"}`,
+    sign: "it has a property the form does not have",
+    stored: (o) => o.worth[0].line,
+    half: `${SAID}提到"配置`,
+  },
+];
+
+describe("core#182 F1: a text put right that says less than the answer did is not used", () => {
+  for (const { name, text, sign, stored, half } of HALF) {
+    it(`${name}: it parses once put right, with half a sentence in it, and is not read`, () => {
+      // What putting its strings right gives: an object, and what the digest would keep of it is cut short.
+      expect(stored(JSON.parse(mendJson(text)!.text))).toEqual(half);
+      expect(readObject(text, FORM)).toEqual({ value: null, mended: null });
+      // The line of such an answer says which sign it had, after the counts, and nothing of the text.
+      const shape = replyShape(text, "end_turn", FORM);
+      expect(shape.endsWith(`raw control characters; put right it is not used: ${sign}`)).toBe(true);
+      saysNothing([shape]);
+    });
+  }
+
+  it("the two signs the text itself shows need no form; the third is asked only when the form is given", () => {
+    expect(HALF.map((h) => readObject(h.text).value === null)).toEqual([true, true, true, true, false, false]);
+    expect(HALF.map((h) => [mendJson(h.text)!.trailing, mendJson(h.text)!.repeated])).toEqual([[true, false], [true, false], [false, true], [false, true], [false, false], [false, false]]);
+    // A name every object answers to (`constructor`) is not a property of the form for that.
+    const inherited = `{"summary": "读了"甲"", "worth": [], "question": "q", "constructor": "x"}`;
+    expect(readObject(inherited).value).toMatchObject({ summary: `读了"甲"`, constructor: "x" });
+    expect(readObject(inherited, FORM)).toEqual({ value: null, mended: null });
+  });
+
+  it("a text put right with none of the signs is read as before, with the form or without it", () => {
+    const d = { summary: `都在讲"长期主义"和${SAID}的"慢思考"。`, worth: [{ item_id: "itm_1", line: `值得细读："${SAVED}与水温"这一篇。` }, { item_id: "itm_2", line: `"慢思考"值得再读。` }], question: `明天想先重读哪一篇"旧文"？` };
+    for (const text of [byHand(d), `\`\`\`json\n${byHand(d)}\n\`\`\``, `好的：\n${byHand(d)}\n`]) {
+      expect(readObject(text, FORM)).toMatchObject({ value: d, mended: { quotes: 10, trailing: false, repeated: false } });
+      expect(readObject(text).value).toEqual(d);
+      expect(replyShape(text, "end_turn", FORM)).not.toContain("put right it is not used");
+    }
+  });
+
+  it("an answer that is JSON as written is not asked any of this: a property twice, one the form does not have, words after it", () => {
+    expect(readObject(`{"summary": "a", "summary": "b", "worth": [], "question": "q", "note": "n"}\n以上。`, FORM)).toEqual({ value: { summary: "b", worth: [], question: "q", note: "n" }, mended: null });
+  });
+
+  it("a text with nothing to put right says nothing of the signs: nothing was tried", () => {
+    // A comma too many is not one of the three faults: the object closes, words follow, and the line only says where reading stops.
+    const text = `{"summary": "Notes on tea",}\nThat is all.`;
+    expect(readObject(text, FORM)).toEqual({ value: null, mended: null });
+    expect(replyShape(text, "end_turn", FORM)).not.toContain("put right");
   });
 });
 
@@ -507,6 +609,26 @@ describe("core#180: the digest asks for the form of its answer, and reads an ans
     expect(await stored(env, ann.userId)).toMatchObject({ day, status: "done", summary: SHORT_SUMMARY.zh, question: "", worth: [] });
     saysNothing(lines);
   });
+
+  for (const { name, text, sign } of HALF) {
+    it(`an answer that would be stored with half a sentence is not used (${name}): it is not JSON, with the sign it had, and the next answer is the digest`, async () => {
+      const { ann, day } = await dayOf(TWO_MARKED, "zh");
+      const lines = logged();
+      const model = digestModel((n) => message(n === 1 ? text : JSON.stringify(TWO_SAID)));
+      const env = makeEnv({ ...LLM, OUTBOUND: model.out });
+      await runMinute(env);
+      // Nothing of the first answer is kept: the day still has no digest.
+      expect(await stored(env, ann.userId)).toMatchObject({ day, status: "due", summary: null, question: null, worth: [] });
+      advance(60_000);
+      await runMinute(env);
+      expect(model.asked).toHaveLength(2);
+      expect(await stored(env, ann.userId)).toEqual({ day, status: "done", ...TWO_SAID });
+      expect(await usage(env)).toEqual([{ calls: 1, outcome: "retry" }, { calls: 1, outcome: "ok" }]);
+      expect(about(lines)).toEqual([`digest of ${day} (${ann.userId}): answer 1 of 2 not usable: not JSON (${replyShape(text, "end_turn", FORM)}; the answer's form was asked for)`]);
+      expect(about(lines)[0]).toContain(`; put right it is not used: ${sign}; the answer's form was asked for)`);
+      saysNothing(lines);
+    });
+  }
 
   // The same literal for both: what is stored does not depend on whether the gateway knows the form.
   for (const knowsForm of [true, false]) {
