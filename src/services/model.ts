@@ -11,6 +11,10 @@ export interface ModelReply {
   outputTokens: number;
   /** The gateway answered 400 to the `effort` field and the request was sent again without it: do not ask for it again. */
   effortRefused?: boolean;
+  /** Why the model stopped, in the API's own word (`end_turn`, `max_tokens` ...), when the answer says. Never content. */
+  stopReason?: string;
+  /** The request asked for an answer of a given form (`format`), the gateway answered 400 to that and the request was sent again without it: the text is JSON as the model wrote it, not as the API would have. */
+  formatRefused?: boolean;
 }
 
 /**
@@ -67,6 +71,15 @@ export interface ModelRequest {
   use?: { model: string; effort: Effort };
   /** Do not send the `effort` field (an earlier request found that the gateway refuses it). */
   noEffort?: boolean;
+  /**
+   * The form the answer must have: a JSON Schema, sent as `output_config.format` (core#180). The API then writes the
+   * JSON itself and the text of the answer is JSON of that form, whatever is in the words (a quotation mark, a
+   * backslash, a line break), unless the answer stopped early (`stopReason` is `max_tokens`) or was refused. Only what
+   * the API takes may be in it: every object lists its properties and has `additionalProperties: false`, and there are
+   * no length limits (`maxLength`, `minimum`, `minItems` above 1 are answered with 400). A gateway that does not know
+   * the field answers 400 and the request is sent again without it, as for the effort (`formatRefused`).
+   */
+  format?: Record<string, unknown>;
   /** Told why there is no reply (for the log). Never contains content or the key. */
   onFailure?: (reason: string) => void;
   /**
@@ -224,16 +237,30 @@ export async function askModel(env: Env, req: ModelRequest): Promise<ModelAnswer
   try {
     // Ask for the job's effort (low for the sort, medium for what the owner reads). A gateway that does
     // not know the field answers 400; then ask once more without it.
-    let effortRefused = false;
-    if (!take()) return none("request budget spent");
-    let response = await send(req.noEffort ? {} : { output_config: { effort } });
-    if (response.status === 400 && !req.noEffort) {
+    //
+    // A request that asks for an answer of a given form (`format`, core#180) has two such fields, and a 400 does not
+    // say which one it was for. So it is sent with less each time, and what is given up first is the form: with both,
+    // with the effort alone, with the form alone, with neither. The first that is not answered 400 is the request; a
+    // gateway that knows both gets one request, as before. Without `format` this is the one resend there always was.
+    const tries: { effort: boolean; format: boolean }[] = [
+      { effort: true, format: true },
+      { effort: true, format: false },
+      { effort: false, format: true },
+      { effort: false, format: false },
+    ].filter((t) => (!t.effort || !req.noEffort) && (!t.format || req.format !== undefined));
+    let sentWith = tries[0];
+    let response: Response;
+    for (let i = 0; ; i++) {
+      sentWith = tries[i];
+      if (!take()) return none("request budget spent");
+      const config = { ...(sentWith.effort ? { effort } : {}), ...(sentWith.format ? { format: { type: "json_schema", schema: req.format } } : {}) };
+      response = await send(sentWith.effort || sentWith.format ? { output_config: config } : {});
+      if (response.status !== 400 || i === tries.length - 1) break;
       await response.body?.cancel().catch(() => {});
       over(false);
-      if (!take()) return none("request budget spent");
-      effortRefused = true;
-      response = await send({});
     }
+    const effortRefused = !req.noEffort && !sentWith.effort;
+    const formatRefused = req.format !== undefined && !sentWith.format;
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
       over(false);
@@ -257,8 +284,18 @@ export async function askModel(env: Env, req: ModelRequest): Promise<ModelAnswer
     if (!text.trim()) return unused("reply is empty");
     over(true);
     const used = cost ?? { model: typeof data.model === "string" ? data.model : model, inputTokens: 0, outputTokens: 0 };
+    // The API's word for why the answer ended, and only when it is such a word: a gateway's own text is not passed on.
+    const stopReason = typeof data.stop_reason === "string" && /^[a-z_]{1,32}$/.test(data.stop_reason) ? data.stop_reason : undefined;
     return {
-      reply: { text, model: used.model, inputTokens: used.inputTokens, outputTokens: used.outputTokens, ...(effortRefused ? { effortRefused } : {}) },
+      reply: {
+        text,
+        model: used.model,
+        inputTokens: used.inputTokens,
+        outputTokens: used.outputTokens,
+        ...(effortRefused ? { effortRefused } : {}),
+        ...(stopReason ? { stopReason } : {}),
+        ...(formatRefused ? { formatRefused } : {}),
+      },
       cost: used,
     };
   } catch (e) {
@@ -325,4 +362,176 @@ export function extractJson(text: string): unknown {
     }
   }
   return null;
+}
+
+const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** What it took to put the strings of a reply's JSON right (core#180). Counts, and the text they were made on: the counts may be logged, the text never. */
+export interface Mended {
+  /** The reply from its first brace to where that object closes, with its strings put right. */
+  text: string;
+  /** Quotation marks inside a string that were not escaped. */
+  quotes: number;
+  /** Backslashes that begin no escape JSON knows. */
+  escapes: number;
+  /** Line breaks, tabs and other control characters written as they are. */
+  controls: number;
+}
+
+/**
+ * What follows the quotation mark that ends a string, by what the string is: a property's name is followed by a colon;
+ * a property's value by the end of its object, or by a comma and the next name with its colon; an entry of a list by
+ * the end of the list, or by a comma and the next entry. (A comma and then the end counts too: a comma too many is a
+ * fault of its own, not a quotation mark in the words.) A quotation mark followed by anything else is part of the words.
+ */
+const ENDS: Record<"name" | "value" | "entry", RegExp> = {
+  name: /\s*:/y,
+  value: /\s*(?:\}|$|,\s*(?:\}|"(?:[^"\\\n]|\\.){1,64}"\s*:))/y,
+  entry: /\s*(?:\]|$|,\s*["{[\]\-\dtfn])/y,
+};
+
+/**
+ * The JSON object a model wrote by hand, with the three faults such writing has inside a string put right (core#180):
+ * a quotation mark that was not escaped (a title quoted in a sentence: `"summary": "… the "long view" essay …"`), a
+ * backslash that begins no escape (`C:\dir`, `\alpha`), and a line break or tab written as it is. Nothing else is
+ * touched: not the structure, and no word is added or left out. Whether a quotation mark ends its string is told by what
+ * follows it (`ENDS`). Null when the text has no brace. The result is still only text: the caller parses it, and a text
+ * that breaks off, or is words and no JSON, parses no better than before.
+ */
+export function mendJson(text: string): Mended | null {
+  const cleaned = text.replace(/```(?:json)?/gi, "").trim();
+  const from = cleaned.indexOf("{");
+  if (from < 0) return null;
+  const s = cleaned.slice(from);
+  let out = "";
+  let quotes = 0;
+  let escapes = 0;
+  let controls = 0;
+  /** The objects and lists that are open, innermost last. */
+  const open: string[] = [];
+  /** The last character outside a string that is not white space. */
+  let last = "";
+  /** What the string being read is; null outside a string. */
+  let role: "name" | "value" | "entry" | null = null;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (role === null) {
+      out += c;
+      if (c === '"') role = open[open.length - 1] === "[" ? "entry" : last === ":" ? "value" : "name";
+      else if (c === "{" || c === "[") open.push(c);
+      else if (c === "}" || c === "]") {
+        open.pop();
+        if (open.length === 0) break; // the object is closed: what follows it is not part of it
+      }
+      if (c.trim()) last = c;
+    } else if (c === "\\") {
+      const next = s[i + 1];
+      if (next !== undefined && '"\\/bfnrt'.includes(next)) {
+        out += c + next;
+        i++;
+      } else if (next === "u" && /^[0-9a-fA-F]{4}$/.test(s.slice(i + 2, i + 6))) {
+        out += s.slice(i, i + 6);
+        i += 5;
+      } else {
+        // `\'` is an apostrophe; any other backslash stands for itself.
+        if (next === "'") i++;
+        out += next === "'" ? "'" : "\\\\";
+        escapes++;
+      }
+    } else if (c === '"') {
+      const ends = ENDS[role];
+      ends.lastIndex = i + 1;
+      if (ends.test(s)) {
+        out += c;
+        role = null;
+        last = c;
+      } else {
+        out += '\\"';
+        quotes++;
+      }
+    } else if (c < " ") {
+      out += c === "\n" ? "\\n" : c === "\r" ? "\\r" : c === "\t" ? "\\t" : `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`;
+      controls++;
+    } else {
+      out += c;
+    }
+  }
+  return { text: out, quotes, escapes, controls };
+}
+
+/**
+ * The JSON object in a model reply, read in two steps (core#180), or null when it has none. First as it was written
+ * (`extractJson`): a reply that is JSON as written is read exactly as before, and `mended` is null. When that gives no
+ * object, the object is read again with its strings put right (`mendJson`), and `mended` says what that took.
+ *
+ * "No object" is nothing at all, and also a piece of the answer taken for the whole: when the object around it does
+ * not parse, `extractJson` goes on to the first list in the text, and a list that parses on its own (`"worth": []`) is
+ * what it returns. That is not the answer, so it is not returned here: an answer whose object cannot be read either
+ * way is null, whether it broke off before its list or after it.
+ */
+export function readObject(text: string): { value: Record<string, unknown> | null; mended: Mended | null } {
+  const written = extractJson(text);
+  if (isObject(written)) return { value: written, mended: null };
+  const mended = mendJson(text);
+  if (mended && mended.quotes + mended.escapes + mended.controls > 0) {
+    try {
+      const value: unknown = JSON.parse(mended.text);
+      if (isObject(value)) return { value, mended };
+    } catch {}
+  }
+  return { value: null, mended: null };
+}
+
+/** What kind of character this is, in a word: the kind is said in the log, the character never. */
+function kindOf(c: string | undefined): string {
+  if (c === undefined) return "nothing";
+  if (c === "{" || c === "}") return "a brace";
+  if (c === "[" || c === "]") return "a bracket";
+  if (c === '"') return "a quotation mark";
+  if (c === "`") return "a backtick";
+  if (/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(c)) return "a CJK character";
+  if (/\p{L}/u.test(c)) return "a letter";
+  if (/\p{N}/u.test(c)) return "a digit";
+  if (/[\p{P}\p{S}]/u.test(c)) return "punctuation";
+  return "something else";
+}
+
+/**
+ * What can be said about a reply's text without a word of it (core#180), for the log line of an answer that was not
+ * JSON: how long it is, what kind of character it begins and ends with, whether it has a code fence, why the model
+ * stopped, how far into the text reading it as JSON gets, and how many of the three faults `mendJson` knows are in its
+ * strings. Sizes, kinds and counts only: no character of the text is in it, and neither is the parser's own message
+ * (which quotes the text); only the place that message names is taken from it.
+ */
+export function replyShape(text: string, stopReason?: string): string {
+  const letters = [...text.trim()];
+  const cleaned = text.replace(/```(?:json)?/gi, "").trim();
+  const from = cleaned.indexOf("{");
+  let reading = "no brace in it";
+  try {
+    // All of it is one JSON value, and not the object that was asked for: a list, or a bare string, number or word.
+    const value: unknown = JSON.parse(cleaned);
+    reading = `it is JSON as written, ${isObject(value) ? "an object" : Array.isArray(value) ? "a list" : value === null ? "null" : `a bare ${typeof value}`}`;
+  } catch {
+    if (from >= 0) {
+      try {
+        JSON.parse(cleaned.slice(from));
+        reading = "it reads as JSON from its first brace";
+      } catch (e) {
+        const message = e instanceof Error ? e.message : "";
+        const at = / at position (\d+)/.exec(message);
+        const place = at ? from + Number(at[1]) : /^Unexpected end/.test(message) ? cleaned.length : null;
+        reading = place === null ? "reading it as JSON stops, the parser does not say where" : `reading it as JSON stops at ${Math.round((100 * place) / cleaned.length)}%`;
+      }
+    }
+  }
+  const mended = mendJson(text);
+  return [
+    `${text.length} characters`,
+    `begins with ${kindOf(letters[0])}, ends with ${kindOf(letters[letters.length - 1])}`,
+    `${text.includes("```") ? "a" : "no"} code fence`,
+    `stop_reason ${stopReason ?? "not given"}`,
+    reading,
+    ...(mended ? [`in its strings ${mended.quotes} bare quotation marks, ${mended.escapes} stray backslashes, ${mended.controls} raw control characters`] : []),
+  ].join("; ");
 }

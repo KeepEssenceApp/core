@@ -190,7 +190,10 @@ describe("a request that got no answer leaves a row of its own", () => {
     expect(countedOnce(all, "triage")).toBe(1);
   });
 
-  it("a gateway that refuses the effort field: the refused request is a row, the one sent again is the call, for each of the three jobs", async () => {
+  // The digest's request has a second such field since core#180, the form of its answer, and a 400 does not say which of
+  // the two it was for: it is sent with both, with the effort alone, with the form alone, and then with neither. A gateway
+  // that refuses the whole of `output_config` so refuses three of the digest's requests, and each is a row.
+  it("a gateway that refuses the effort field: each refused request is a row, the one sent again is the call, for each of the three jobs", async () => {
     const g = gateway((_job, _n, request) => (request.output_config ? status(400) : "answer"));
     const env = makeEnv({ ...LLM, OUTBOUND: g.out });
     const ann = await signIn(env);
@@ -199,16 +202,16 @@ describe("a request that got no answer leaves a row of its own", () => {
     evening();
     await runMinute(env);
     const all = await rows(env);
-    for (const [kind, model] of [["triage", HAIKU], ["analysis", SONNET], ["digest", SONNET]] as [Job, string][]) {
+    for (const [kind, model, refused] of [["triage", HAIKU, 1], ["analysis", SONNET, 1], ["digest", SONNET, 3]] as [Job, string, number][]) {
       const of = all.filter((r) => r.kind === kind);
       expect(of.map((r) => [r.kind, r.calls, r.items, r.outcome, r.attempt]).sort()).toEqual([
-        [kind, 0, 0, "retry", 1],
+        ...Array.from({ length: refused }, () => [kind, 0, 0, "retry", 1]),
         [kind, 1, 1, "ok", 1],
       ]);
-      expect(of.find((r) => r.calls === 0)).toMatchObject(unanswered(kind, model, "retry", 1));
+      for (const r of of.filter((r) => r.calls === 0)) expect(r).toMatchObject(unanswered(kind, model, "retry", 1));
       of.forEach(measured);
-      expect(g.of(kind)).toBe(2);
-      expect(countedOnce(all, kind)).toBe(2);
+      expect(g.of(kind)).toBe(refused + 1);
+      expect(countedOnce(all, kind)).toBe(refused + 1);
     }
   });
 
@@ -348,9 +351,9 @@ describe("what the operator and the owner are shown does not move", () => {
     expect(shown).toEqual(SHOWN);
   });
 
-  it("the same answered requests and three more that got no answer: six rows, and all four show the same, value for value", async () => {
+  it("the same answered requests and five more that got no answer (one for the sort, one for the analysis, three for the digest: core#180): eight rows, and all four show the same, value for value", async () => {
     const { rows: all, shown } = await shownAfter((_job, _n, request) => (request.output_config ? status(400) : "answer"));
-    expect(all).toHaveLength(6);
+    expect(all).toHaveLength(8);
     expect(shown).toEqual(SHOWN);
   });
 
