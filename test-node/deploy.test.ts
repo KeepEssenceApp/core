@@ -142,7 +142,7 @@ describe("deploy/docker-compose.yml", () => {
     expect(readFileSync("deploy/README.md", "utf8")).toContain("COMPOSE_PROJECT_NAME=keepessence-drill");
   });
 
-  it("the service the tunnel points at, app, is the proxy: one pinned image, the uid of the others, nothing writable", () => {
+  it("the service the tunnel points at, app, is the proxy: one pinned image, the uid of the others, nothing writable but the directory of its access log", () => {
     const proxy = service("app");
     expect(proxy).toMatch(/\n?    image: caddy:\d+\.\d+\.\d+-alpine\n/);
     expect(proxy).toContain('user: "${KE_UID:?set KE_UID in deploy/.env}:${KE_GID:?set KE_GID in deploy/.env}"');
@@ -194,6 +194,133 @@ describe("deploy/proxy/Caddyfile", () => {
     const directives = caddyfile.split("\n").filter((line) => !line.trim().startsWith("#")).join("\n");
     expect(directives).not.toMatch(/\b(encode|cache|rewrite|redir|tls)\b/);
   });
+});
+
+describe("the proxy's access log (deploy/proxy/Caddyfile, deploy/docker-compose.yml, deploy/proxy-log-check.sh)", () => {
+  const FROM = "\t# The access log: from here";
+  const TO = "\t# The access log: to here.\n";
+  const from = caddyfile.indexOf(FROM);
+  const to = caddyfile.indexOf(TO);
+  /** The lines between the two markers: everything the access log is, and what switching it off takes out. */
+  const block = caddyfile.slice(from, to);
+  /** What a text of the Caddyfile says to Caddy: its lines that are not comments. */
+  const said = (text: string) => text.split("\n").filter((line) => !line.trim().startsWith("#")).join("\n");
+
+  it("a line is six things named one by one, and what Caddy writes of a request by itself is deleted whole", () => {
+    expect(from).toBeGreaterThan(0);
+    expect(to).toBeGreaterThan(from);
+    const appended = [...said(block).matchAll(/^\tlog_append (\S+) (\S+)$/gm)].map((m) => [m[1], m[2]]);
+    expect(appended).toEqual([
+      ["path", "{http.request.uri.path}"],
+      ["user_agent", "{http.request.header.User-Agent}"],
+      ["cf_connecting_ip", "{http.request.header.Cf-Connecting-IP}"],
+      ["peer", "{http.request.remote.host}"],
+    ]);
+    expect(said(caddyfile).match(/log_append/g)).toHaveLength(4);
+    // With the time and the status code that makes six. Caddy's own fields go, `request` first: the address with
+    // its query string and every request header are inside it.
+    const deleted = /\n\t\t\tfields \{\n((?:\t\t\t\t\S+ delete\n)+)\t\t\t\}\n/.exec(block)![1]!.trim().split("\n").map((line) => line.trim().split(" ")[0]);
+    expect(deleted).toEqual(["request", "resp_headers", "user_id", "bytes_read", "size", "duration", "err_id", "err_trace"]);
+    // No level, logger name or message of Caddy's in the line; the time written out, in UTC.
+    expect(block).toMatch(/\n\t\t\twrap json \{\n\t\t\t\ttime_format iso8601\n\t\t\t\tmessage_key ""\n\t\t\t\tlevel_key ""\n\t\t\t\tname_key ""\n\t\t\t\}\n/);
+    // Nothing asks Caddy to write the whole address, the query string, another header, or what it masks by itself.
+    expect(said(caddyfile)).not.toMatch(/\{(http\.request\.)?(orig_)?uri\}|uri\.query|\{\??query\}|header\.(?!User-Agent\}|Cf-Connecting-IP\})|log_credentials|time_local/i);
+  });
+
+  it("goes to one file in a directory of the host that only the proxy mounts, never to the container's output; the file is the proxy's user's alone", () => {
+    expect([...said(caddyfile).matchAll(/^\s*output (.*)$/gm)].map((m) => m[1])).toEqual(["file /var/log/caddy/access.log {"]);
+    expect(block).toMatch(/\n\t\t\tmode 0600\n/);
+    const proxy = service("app");
+    expect(proxy).toContain(
+      "      - type: bind\n        source: ${KE_PROXY_LOG_DIR:?set KE_PROXY_LOG_DIR in deploy/.env}\n        target: /var/log/caddy\n        bind:\n          create_host_path: false\n",
+    );
+    // Its two mounts: the configuration, read-only, and this one. The root of the container stays read-only.
+    expect(proxy.match(/- type: bind\n/g)).toHaveLength(2);
+    expect(proxy.match(/^ {8}read_only: true$/gm)).toHaveLength(1);
+    expect(proxy.match(/^ {4}read_only: true$/gm)).toHaveLength(1);
+    // Not a directory of the application's containers, so not one the backup command (a one-off `core`) can see.
+    expect(compose.match(/KE_PROXY_LOG_DIR/g)).toHaveLength(2);
+    expect(service("x-core")).not.toContain("KE_PROXY_LOG_DIR");
+    expect(linesOf(readFileSync("deploy/compose.env.example", "utf8")).find((l) => l.name === "KE_PROXY_LOG_DIR")).toEqual({ name: "KE_PROXY_LOG_DIR", value: "", active: true });
+    // A directory the proxy's user cannot write to keeps the proxy from starting: the steps look at it, as deploy/.env
+    // names it, before the proxy's container is made again.
+    const live = steps.slice(steps.indexOf("### 在已经在跑的部署上打开"), steps.indexOf("### 确认它在工作"));
+    const looks = live.indexOf(`sudo stat -c '%a %u:%g %n' "$(sed -n 's/^KE_PROXY_LOG_DIR=//p' deploy/.env | tail -n 1)"`);
+    expect(looks).toBeGreaterThan(0);
+    expect(live.indexOf("$C up -d --no-deps app")).toBeGreaterThan(looks);
+    expect(live).toContain("sudo install -d -o 10001 -g 10001 -m 700 /srv/keepessence/proxy-logs");
+  });
+
+  it("a new file at 00:00 every day and at 100 MiB; a rolled-off file goes after 14 days and at most 30 are kept: the numbers the steps give", () => {
+    const writer = /\n\t\toutput file \/var\/log\/caddy\/access\.log \{\n([\s\S]*?)\n\t\t\}\n/.exec(block)![1]!;
+    expect(said(writer).split("\n").map((line) => line.trim()).filter(Boolean)).toEqual(["mode 0600", "roll_at 00:00", "roll_size 100MiB", "roll_keep_for 14d", "roll_keep 30", "roll_uncompressed"]);
+    for (const told of ["每天 00:00 UTC", "满 100 MiB", "已经满 14 天", "最多留 30 个", "约 3 GiB"]) expect(steps, told).toContain(told);
+  });
+
+  it("the health check of the proxy's own container is the one request that is not written", () => {
+    expect(block).toMatch(/\n\t@own_check \{\n\t\tpath \/v1\/meta\n\t\tremote_ip 127\.0\.0\.1 ::1\n\t\}\n\tlog_skip @own_check\n/);
+    expect(said(caddyfile).match(/log_skip/g)).toHaveLength(1);
+    // What is left out is what the health check and the upgrade ask, from where they ask it.
+    expect(service("app")).toContain('"http://127.0.0.1:8801/v1/meta"]');
+    expect(upgrade).toContain("--header 'x-forwarded-proto: https' http://127.0.0.1:8801/v1/meta");
+  });
+
+  it("Caddy's own log, the one docker keeps, leaves the request out of what it says about one that failed", () => {
+    const globals = caddyfile.slice(caddyfile.indexOf("\n{\n"), caddyfile.indexOf("\n:8801 {"));
+    expect(globals).toMatch(/\n\tlog default \{\n\t\tformat filter \{\n\t\t\twrap json\n\t\t\tfields \{\n\t\t\t\trequest delete\n\t\t\t\}\n\t\t\}\n\t\}\n/);
+    // It stays when the access log is switched off, and nothing turns Caddy's debug lines on (they carry requests).
+    expect(block).not.toContain("log default");
+    expect(said(caddyfile)).not.toMatch(/\bdebug\b/);
+  });
+
+  it("switching it off is taking out the lines between the two markers: what is left is the proxy as it is without an access log", () => {
+    expect(caddyfile.match(/# The access log: from here/g)).toHaveLength(1);
+    expect(caddyfile.match(/# The access log: to here/g)).toHaveLength(1);
+    const without = caddyfile.slice(0, from) + caddyfile.slice(to + TO.length);
+    expect(said(without)).not.toMatch(/log_append|log_skip|@own_check|output file|\/var\/log/);
+    expect(without).toMatch(/\n\treverse_proxy \{\n\t\t# One line/);
+    expect(without).toContain("import /etc/caddy/upstream");
+    // The steps give the command that takes exactly those lines out, and the one that makes the proxy read the file.
+    expect(steps).toContain("sed -i '/# The access log: from here/,/# The access log: to here/d' deploy/proxy/Caddyfile");
+    expect(steps).toContain("$C exec -T app caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile");
+  });
+
+  const check = readFileSync("deploy/proxy-log-check.sh", "utf8");
+  it("deploy/proxy-log-check.sh can be run, takes the image and the two files from the deployment's, and writes nothing into the checkout", () => {
+    expect(statSync("deploy/proxy-log-check.sh").mode & 0o111).toBe(0o111);
+    expect(check).toContain(`image=$(sed -n 's/^    image: \\(caddy:[^ ]*\\)$/\\1/p' "$here/docker-compose.yml" | head -n 1)`);
+    expect(check).toContain('cp "$here/docker-compose.yml" "$work/deploy/docker-compose.yml"');
+    expect(check).toContain(`sed 's/^\\(\\t\\tlb_try_duration\\) 90s$/\\1 2s/' "$here/proxy/Caddyfile" > "$work/deploy/proxy/Caddyfile"`);
+    // The one line of the Caddyfile its copy changes is there to be changed.
+    expect(caddyfile.match(/^\t\tlb_try_duration 90s$/gm)).toHaveLength(1);
+    // $here is read from, never written to: not deploy/.env, not proxy/upstream. A project and a port of its own.
+    expect(check).not.toMatch(/>{1,2} ?"?\$here|\$here\/\.env|\$here\/proxy\/upstream|\$here\/app\.env/);
+    expect(check).toContain("COMPOSE_PROJECT_NAME=$project");
+    expect(check).toContain("KE_PORT=0");
+    expect(check).toContain("trap clean EXIT");
+    // The line the steps give for counting, on the server, the lines that are not those six things is this script's.
+    const shape = /^shape='(.*)'$/m.exec(check)![1]!;
+    expect(steps).toContain(`sudo grep -c -v -E '${shape}' /srv/keepessence/proxy-logs/access.log`);
+    // The steps say on which image this was last seen to hold: whoever pins another image changes that sentence too.
+    const image = /^ {4}image: (caddy:\S+)$/m.exec(service("app"))![1]!;
+    expect(steps).toContain(`代理的访问日志（“代理的访问日志”）在本机核对过（macOS 上的 Docker，linux/arm64，\`${image}\``);
+  });
+
+  // With a real docker, on the pinned image. Where there is no docker with the compose plugin this is skipped; in
+  // CI there is one, and without it the test fails instead.
+  const hasCompose = spawnSync("docker", ["compose", "version"]).status === 0 && spawnSync("docker", ["info"]).status === 0;
+  it.skipIf(!hasCompose && !process.env.CI)(
+    "run for real with made-up requests: every line of the log is those six things, and nothing of a query string, a header or a body is in the log or in the container's output",
+    () => {
+      const r = spawnSync("bash", ["deploy/proxy-log-check.sh"], { encoding: "utf8", timeout: 170_000 });
+      const told = `${r.stdout}${r.stderr}`;
+      expect(told).toContain("proxy-log-check: all hold, on caddy:");
+      expect(told).not.toContain("FAIL");
+      expect(r.status, told).toBe(0);
+      expect(r.stdout.match(/^ok {4}/gm)).toHaveLength(19);
+    },
+    180_000,
+  );
 });
 
 describe("deploy/upgrade.sh", () => {
