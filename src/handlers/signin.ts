@@ -54,9 +54,11 @@ export async function mintLoginCode(env: Env, email: string, lang: Lang | null =
   return { code, expiresAt };
 }
 
+// The subject never carries the code: it shows in notifications, on the lock screen and in the mail list. Its words are
+// the spec's (product/mail.md). The code is in the text only.
 const MAIL_TEXT: Record<Lang, (code: string, minutes: number) => { subject: string; text: string }> = {
-  zh: (code, minutes) => ({ subject: `登录验证码 ${code}`, text: `你的登录验证码是 ${code}，${minutes} 分钟内有效，只能用一次。\n如果不是你本人在登录，忽略这封邮件即可。` }),
-  en: (code, minutes) => ({ subject: `Sign-in code ${code}`, text: `Your sign-in code is ${code}. It is valid for ${minutes} minutes and can be used once.\nIf you did not try to sign in, ignore this email.` }),
+  zh: (code, minutes) => ({ subject: "你的 KeepEssence 登录验证码", text: `你的登录验证码是 ${code}，${minutes} 分钟内有效，只能用一次。\n如果不是你本人在登录，忽略这封邮件即可。` }),
+  en: (code, minutes) => ({ subject: "Your KeepEssence sign-in code", text: `Your sign-in code is ${code}. It is valid for ${minutes} minutes and can be used once.\nIf you did not try to sign in, ignore this email.` }),
 };
 
 /** True when sign-in codes can be emailed: a sender address plus either the platform's mail binding or a Resend key. */

@@ -34,9 +34,40 @@ describe("K1 sign-in", () => {
     expect(sent[0].url).toBe("https://api.resend.com/emails");
     expect(sent[0].auth).toBe("Bearer re_test");
     expect(sent[0].body.to).toEqual(["ann@example.com"]);
-    const code = sent[0].body.subject.match(/\d{6}/)[0];
+    const code = sent[0].body.text.match(/\b\d{6}\b/)[0];
     const r = await call(mail, "POST", "/v1/auth/sessions", session("ann@example.com", code));
     expect(r.status).toBe(201);
+  });
+
+  // spec product/mail.md, 「登录验证码的内容」: the subject shows in notifications, on the lock screen and in the mail list.
+  const SUBJECT = { zh: "你的 KeepEssence 登录验证码", en: "Your KeepEssence sign-in code" } as const;
+
+  it.each(["zh", "en"] as const)("K1 sign-in: the mail's subject is the spec's words and does not carry the code, by either way of sending (%s, core#187)", async (lang) => {
+    const mails: { subject: string; text: string }[] = [];
+    const from = "Sign in <login@example.com>";
+    const senders = {
+      api: makeEnv({
+        OUTBOUND: async (_url, init) => {
+          mails.push(JSON.parse(String(init?.body)));
+          return Response.json({ id: "1" });
+        },
+        RESEND_API_KEY: "re_test",
+        EMAIL_FROM: from,
+      }),
+      binding: makeEnv({ EMAIL: { send: async (m) => void mails.push(m) }, EMAIL_FROM: from }),
+    };
+    for (const [name, env] of Object.entries(senders)) {
+      const email = `${name}@example.com`;
+      await invite(env, email);
+      expect((await call(env, "POST", "/v1/auth/email-codes", { body: { email, lang } })).status).toBe(202);
+      expect(mails).toHaveLength(1);
+      const mail = mails.pop()!;
+      // This request's code: the six digits in the text, and they sign in.
+      const code = mail.text.match(/\b\d{6}\b/)![0];
+      expect((await call(env, "POST", "/v1/auth/sessions", session(email, code))).status).toBe(201);
+      expect(mail.subject).not.toContain(code);
+      expect(mail.subject).toBe(SUBJECT[lang]);
+    }
   });
 
   it("K1 sign-in: the first device of a new user has the manage tier, and the credential is stored only as a hash", async () => {
