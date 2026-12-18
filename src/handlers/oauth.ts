@@ -13,6 +13,12 @@ import { isPublicUrl } from "../services/fetchpage";
 import { ipKey, rateLimit } from "../services/guard";
 
 const STEPS = CONTRACT.steps as Step[];
+/** The steps a connecting assistant can be granted. Triage belongs to the built-in dispatch assistant. */
+const GRANTABLE = STEPS.filter((s) => s !== "triage");
+/** The longest address a client may give about itself, in characters. */
+const URI_MAX = 1024;
+/** Words of OpenID Connect that a client may send in `scope` beside the steps. They ask for nothing here and are left out, written exactly so. */
+const IGNORED_SCOPE_WORDS = ["openid", "offline_access", "profile", "email"];
 const REQUEST_MINUTES = 10;
 const CODE_MINUTES = 5;
 const ACCESS_SECONDS = 3600;
@@ -29,7 +35,7 @@ export const getAuthorizationServerMetadata: Handler = async (cx) =>
     code_challenge_methods_supported: ["S256"],
     token_endpoint_auth_methods_supported: ["none"],
     revocation_endpoint_auth_methods_supported: ["none"],
-    scopes_supported: STEPS,
+    scopes_supported: GRANTABLE,
     client_id_metadata_document_supported: true,
   });
 
@@ -37,12 +43,21 @@ export const getProtectedResourceMetadata: Handler = async (cx) =>
   ok({
     resource: `${cx.origin}/mcp`,
     authorization_servers: [cx.origin],
-    scopes_supported: STEPS,
+    scopes_supported: GRANTABLE,
     bearer_methods_supported: ["header"],
   });
 
-/** https anywhere, http only on the loopback interface, or an app's own scheme. */
+/** Something stands before an `@` in the part that names the host: `https://name@host/`, also with nothing before the `@`. */
+function hasUserInfo(uri: string, url: URL): boolean {
+  return url.username !== "" || url.password !== "" || /^[a-z][a-z0-9+.-]*:[\\/]{2}[^\\/?#]*@/i.test(uri);
+}
+
+/**
+ * https anywhere, http only on the loopback interface, or an app's own scheme. Never with user information before
+ * the host, and never longer than URI_MAX.
+ */
 function redirectAllowed(uri: string): boolean {
+  if (uri.length > URI_MAX) return false;
   let url: URL;
   try {
     url = new URL(uri);
@@ -50,10 +65,25 @@ function redirectAllowed(uri: string): boolean {
     return false;
   }
   if (url.hash) return false;
+  if (hasUserInfo(uri, url)) return false;
   if (url.protocol === "https:") return true;
   if (url.protocol === "http:") return ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
   return !["javascript:", "data:", "file:", "vbscript:", "blob:", "about:"].includes(url.protocol) && /^[a-z][a-z0-9+.-]*:$/.test(url.protocol);
 }
+
+/** An address with one of these schemes (written with the colon), URI_MAX characters at most. */
+function addressWith(schemes: string[], value: unknown): value is string {
+  if (typeof value !== "string" || value.length > URI_MAX) return false;
+  try {
+    return schemes.includes(new URL(value).protocol);
+  } catch {
+    return false;
+  }
+}
+
+const httpsAddress = (value: unknown) => addressWith(["https:"], value);
+/** What a client_uri may be: where the client's own page is, on the web. */
+const webAddress = (value: unknown) => addressWith(["http:", "https:"], value);
 
 async function limitPublic(cx: Cx, name: string): Promise<void> {
   await rateLimit(cx.env, `${name}:${await ipKey(cx.env, cx.request)}`, num(cx.env.PUBLIC_RATE_PER_10_MIN, 30), 10 * MINUTE);
@@ -64,6 +94,15 @@ export const registerClient: Handler = async (cx) => {
   const uris: string[] = cx.body.redirect_uris;
   if (!uris.every(redirectAllowed)) {
     throw err("bad_request", "redirect_uris 里有不允许的地址。", "redirect_uris contains an address that is not allowed.");
+  }
+  if (typeof cx.body.client_uri === "string" && !webAddress(cx.body.client_uri)) {
+    throw err("bad_request", `client_uri 只接受 http 或 https 地址，最长 ${URI_MAX} 个字符。`, `client_uri must be an http or https address of ${URI_MAX} characters at most.`);
+  }
+  // Nothing is kept of these two. A client that gives one gives an https address.
+  for (const name of ["policy_uri", "logo_uri"]) {
+    const value = cx.body[name];
+    if (value === undefined || value === null || value === "") continue;
+    if (!httpsAddress(value)) throw err("bad_request", `${name} 只接受 https 地址，最长 ${URI_MAX} 个字符。`, `${name} must be an https address of ${URI_MAX} characters at most.`);
   }
   const clientId = "client_" + randomToken(18);
   await cx.env.DB.prepare("INSERT INTO oauth_clients (client_id, client_name, client_uri, redirect_uris, created_at) VALUES (?, ?, ?, ?, ?)")
@@ -111,7 +150,7 @@ async function resolveClient(env: Env, clientId: string): Promise<Client | null>
     const client: Client = {
       client_id: clientId,
       client_name: typeof doc.client_name === "string" ? doc.client_name.slice(0, 80) : null,
-      client_uri: typeof doc.client_uri === "string" ? doc.client_uri.slice(0, 300) : null,
+      client_uri: webAddress(doc.client_uri) ? doc.client_uri.slice(0, 300) : null,
       redirect_uris: uris,
     };
     await env.DB.prepare("INSERT OR REPLACE INTO oauth_clients (client_id, client_name, client_uri, redirect_uris, created_at) VALUES (?, ?, ?, ?, ?)")
@@ -132,11 +171,18 @@ export const authorize: Handler = async (cx) => {
   if (!client.redirect_uris.includes(q.redirect_uri)) {
     throw err("bad_request", "redirect_uri 和这个客户端登记的不一致。", "redirect_uri does not match the ones this client registered.");
   }
+  // The rules of registration, asked again: a client registered before a rule was added is held to it too.
+  if (!redirectAllowed(q.redirect_uri)) throw err("bad_request", "redirect_uri 不是允许的地址。", "redirect_uri is not an address that is allowed.");
   if (!/^[A-Za-z0-9_-]{43,128}$/.test(q.code_challenge)) throw err("bad_request", "code_challenge 格式不对。", "code_challenge has the wrong format.");
   if (q.resource && !String(q.resource).startsWith(cx.origin)) throw err("bad_request", "resource 不是这个核心。", "resource is not this core.");
-  const asked = String(q.scope ?? "")
+  const words = String(q.scope ?? "")
     .split(/\s+/)
-    .filter((s): s is Step => (STEPS as string[]).includes(s));
+    .filter((w) => w !== "" && !IGNORED_SCOPE_WORDS.includes(w));
+  // A word that is not a step is refused here, before anything is kept and before the allow page.
+  if (words.some((w) => !(STEPS as string[]).includes(w))) {
+    throw err("bad_request", `scope 里有不认识的步骤。可以请求的步骤：${GRANTABLE.join("、")}。`, `scope names a step this server does not know. The steps that can be asked for: ${GRANTABLE.join(", ")}.`);
+  }
+  const asked = words as Step[];
   // Triage belongs to the built-in dispatch assistant; a connecting assistant cannot ask for it.
   const steps = (asked.length > 0 ? asked : STEPS).filter((s) => s !== "triage");
   if (steps.length === 0) throw err("bad_request", "scope 里没有可以授权的步骤。", "scope names no step that can be granted.");
@@ -178,7 +224,8 @@ function hostOf(uri: string): string {
 /** What the allow page shows: who asks, which steps, and where the content will be sent. */
 export const getAuthorizationRequest: Handler = async (cx) => {
   const row = await pendingRequest(cx);
-  return ok({ client_name: row.client_name, client_uri: row.client_uri, redirect_host: hostOf(row.redirect_uri), steps_requested: parseJson<Step[]>(row.steps, []) });
+  // A client_uri kept before registration asked for an http or https address is not passed on.
+  return ok({ client_name: row.client_name, client_uri: webAddress(row.client_uri) ? row.client_uri : null, redirect_host: hostOf(row.redirect_uri), steps_requested: parseJson<Step[]>(row.steps, []) });
 };
 
 function redirectWith(uri: string, params: Record<string, string | null>): string {
