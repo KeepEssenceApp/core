@@ -10,10 +10,10 @@
 // Two differences are meant; each is counted apart and printed (`AS MEANT`):
 //   - a file whose name has no known type has no Content-Type on the platform and "application/octet-stream"
 //     here (contentTypeOf in web.ts says why);
-//   - under /assets/, a path that names no file is the page on the platform and here 404 with no body and
-//     `Cache-Control: no-store` (web.ts says why). Which requests those are is not a list kept here: it is every
-//     request whose path is under /assets/ and that the platform answers with the page. For such a request any
-//     other answer from here is reported, the page included.
+//   - under /assets/, and where a part of the path starts with a dot, a path that names no file is the page on
+//     the platform and here 404 with no body and `Cache-Control: no-store` (web.ts says why). Which requests
+//     those are is not a list kept here: it is every request whose path is one of the two and that the platform
+//     answers with the page. For such a request any other answer from here is reported, the page included.
 // scripts/web-compare-lib.mjs holds the judging; test-node/web-compare.test.ts tries it on wrong answers.
 // Nothing leaves this machine. Exit status 0 when every other answer is the same, 1 when one is not.
 import { spawn } from "node:child_process";
@@ -23,7 +23,7 @@ import { tmpdir } from "node:os";
 import { join, relative, resolve, sep } from "node:path";
 import { serve } from "@hono/node-server";
 import { WebApp } from "../src/node/web.ts";
-import { judge, shown, sidesWithoutEtag, underAssets } from "./web-compare-lib.mjs";
+import { judge, noPageThere, shown, sidesWithoutEtag } from "./web-compare-lib.mjs";
 
 const dir = resolve(process.argv[2] ?? "");
 if (!process.argv[2]) {
@@ -58,7 +58,7 @@ const cases = [
   ...["/", "/index", "/index.html?a=1", "/today", "/a/b/c?x=1", GONE, "/authorize?request=req_1", "/share", "/calendar",
     "/v2/items", "//today", `/${first}`, first.replace(/\/([^/]*)$/, "//$1"), first + "/", first.toUpperCase(), first + "?v=1",
     first.replace(/\.([^.]*)$/, "%2E$1"), "/[x]", "/%5Bx%5D", "/a%2Fb", "/%E0%A4%A", "/caf%C3%A9", "/../x", "/a/../b", "/a/./b", "/a/", "/a.html",
-    "/a/index.html", "/a/index", "/.well-known/x", "/robots.txt", "/favicon.ico"].map((p) => ["GET", p]),
+    "/a/index.html", "/a/index", "/.well-known/x", "/.name", "/.folder/file", "/a/.b", "/robots.txt", "/favicon.ico"].map((p) => ["GET", p]),
   ...["POST", "PUT", "PATCH", "DELETE", "OPTIONS"].flatMap((m) => [[m, "/today"], [m, first]]),
   ...process.argv.slice(3).map((p) => ["GET", p]),
   ["HEAD", "/today"],
@@ -94,8 +94,8 @@ try {
     }
   }
   const check = async (label, method, path, headers, workers, here) => {
-    // What the platform answers for a path that names no file, asked the same way: only needed under /assets/.
-    const page = underAssets(path) ? await ask(PORT_WORKERS, method, "/", headers) : undefined;
+    // What the platform answers for a path that names no file, asked the same way: only needed where node has no page.
+    const page = noPageThere(path) ? await ask(PORT_WORKERS, method, "/", headers) : undefined;
     const { verdict, expected } = judge({ path, workers, here, page });
     if (verdict === "same") return;
     if (verdict === "meant-type") {
@@ -103,7 +103,7 @@ try {
       console.log(`AS MEANT  ${label}: no Content-Type on workers, application/octet-stream on node`);
     } else if (verdict === "meant-404") {
       missing++;
-      console.log(`AS MEANT  ${label}: under /assets/ and no file; the page on workers, 404 with no body and no-store on node`);
+      console.log(`AS MEANT  ${label}: under /assets/ or with a dot part, and no file; the page on workers, 404 with no body and no-store on node`);
     } else {
       different++;
       console.log(`DIFFERENT ${label}${expected ? `\n  expected ${expected}` : ""}\n  workers ${shown(workers)}\n  node    ${shown(here)}`);
@@ -130,7 +130,7 @@ try {
       cases.push([]);
     }
   }
-  console.log(`${files.length} files in ${dir}; ${cases.length} requests asked of both; ${different} answered differently; ${meant} with a type only here, as meant; ${missing} under /assets/ with no file, 404 here, as meant`);
+  console.log(`${files.length} files in ${dir}; ${cases.length} requests asked of both; ${different} answered differently; ${meant} with a type only here, as meant; ${missing} under /assets/ or with a dot part, with no file, 404 here, as meant`);
 } finally {
   wrangler.kill("SIGTERM");
   node.close();

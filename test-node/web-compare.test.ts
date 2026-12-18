@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { WebApp } from "../src/node/web";
-import { type Answer, MISSING, judge, shown, sidesWithoutEtag, underAssets } from "../scripts/web-compare-lib.mjs";
+import { type Answer, MISSING, hasDotPart, judge, noPageThere, shown, sidesWithoutEtag, underAssets } from "../scripts/web-compare-lib.mjs";
 
 const dir = mkdtempSync(join(tmpdir(), "ke-test-web-compare-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -63,6 +63,36 @@ describe("web-compare: under /assets/, a path that names no file", () => {
   });
 });
 
+// A part that starts with a dot and no file, as the script asks them and as they may be written.
+const DOT_NO_FILE = ["/.name", "/.folder/file", "/a/.b", "/.well-known/x", "/%2Ename", "/.name?v=1", "/a/../.name"];
+
+describe("web-compare: a path with a part that starts with a dot, and no file", () => {
+  it("is as meant when workers answers the page and node 404, no body, no-store", async () => {
+    for (const path of DOT_NO_FILE) {
+      expect([path, hasDotPart(path), underAssets(path)]).toEqual([path, true, false]);
+      const here = path === "/%2Ename" ? await node("/.name") : await node(path);
+      expect([path, judge({ path, workers: PAGE, here, page: PAGE }).verdict]).toEqual([path, "meant-404"]);
+    }
+    expect(shown(await node("/.name"))).toBe(MISSING);
+  });
+
+  it("is different when node answers the page as before, or a 404 that is not that one", async () => {
+    for (const here of [await node("/today"), PAGE, answer(404, { "cache-control": "no-store" }, "Not Found"), answer(404, {}), answer(403, { "cache-control": "no-store" })]) {
+      const { verdict, expected } = judge({ path: "/.name", workers: PAGE, here, page: PAGE });
+      expect(verdict).toBe("different");
+      expect(expected).toContain(MISSING);
+    }
+  });
+
+  it("goes no further: \".\" and \"..\" are no such part, nor is a dot inside a name", async () => {
+    for (const path of ["/../x", "/a/../b", "/a/./b", "/%2e%2e/x", "/a.b", "/today.", "/robots.txt"]) {
+      expect([path, noPageThere(path)]).toEqual([path, false]);
+      expect([path, judge({ path, workers: PAGE, here: await node("/today") }).verdict]).toEqual([path, "same"]);
+      expect([path, judge({ path, workers: PAGE, here: await node("/.name"), page: PAGE }).verdict]).toEqual([path, "different"]);
+    }
+  });
+});
+
 describe("web-compare: the rule for /assets/ goes no further", () => {
   it("a file that is there under /assets/ is compared in full", async () => {
     const path = "/assets/index-abc.css";
@@ -77,7 +107,7 @@ describe("web-compare: the rule for /assets/ goes no further", () => {
 
   it("a path that is not under /assets/ is compared in full, a 404 there included", async () => {
     for (const path of ["/today", "/assets", "/assetsx/gone.js", "/a/assets/gone.js", "/ASSETS/INDEX-ABC.CSS"]) {
-      expect(underAssets(path)).toBe(false);
+      expect(noPageThere(path)).toBe(false);
       expect([path, judge({ path, workers: PAGE, here: await node(path) }).verdict]).toEqual([path, "same"]);
       expect([path, judge({ path, workers: PAGE, here: await node("/assets/gone.js"), page: PAGE }).verdict]).toEqual([path, "different"]);
     }

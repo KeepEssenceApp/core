@@ -158,6 +158,7 @@ ALLOW_HTTP=1 SIGNING_KEY=... ADMIN_SECRET=... npm run start:node   # http://127.
 | 路径正好是一个文件（`/sw.js`、`/assets/index-xxx.js`） | 200，文件内容 |
 | 路径不对应任何文件（`/today`、`/a/b/c`、`/icons/`） | 200，内容是 `/index.html`（单页应用回退，不是 404） |
 | `/assets/` 下的路径不对应任何文件（已经不存在的 `/assets/旧文件.js`） | 404，没有内容，`Cache-Control: no-store`（见下面“不一样的地方”） |
+| 路径里有一段以点开头（`/.名字`、`/.目录/文件`、`/a/.b`），`/.well-known/` 下确实有的文件除外 | 同样的 404（见下面“不一样的地方”） |
 | `/index.html`、`/index` | 307 到 `/`，查询串保留 |
 | 有 `foo.html`：`/foo` | 200；`/foo.html`、`/foo/`、`/foo/index`、`/foo/index.html` 回 307 到 `/foo` |
 | 有 `foo/index.html`：`/foo/` | 200；`/foo`、`/foo.html`、`/foo/index`、`/foo/index.html` 回 307 到 `/foo/` |
@@ -168,13 +169,14 @@ ALLOW_HTTP=1 SIGNING_KEY=... ADMIN_SECRET=... npm run start:node   # http://127.
 
 | 头 | 值 |
 | --- | --- |
-| `Cache-Control` | 所有文件（含带哈希名的 `/assets/…`）都是 `public, max-age=0, must-revalidate`；请求带 `Authorization` 或 `Range` 时不发这个头。`/assets/` 下的 404 是 `no-store` |
+| `Cache-Control` | 所有文件（含带哈希名的 `/assets/…`）都是 `public, max-age=0, must-revalidate`；请求带 `Authorization` 或 `Range` 时不发这个头。`/assets/` 下的 404 和点开头路径的 404 是 `no-store` |
 | `ETag` | `"32 位十六进制"` |
 | `Content-Type` | 按文件名查表（和 wrangler 上传时用的是同一个库 `mime`），`text/` 开头的补上 `; charset=utf-8`。现在这份构建里：`.html` 是 `text/html; charset=utf-8`，`.js` 是 `text/javascript; charset=utf-8`，`.css` 是 `text/css; charset=utf-8`，`.webmanifest` 是 `application/manifest+json`，`.svg` 是 `image/svg+xml`，`.png` 是 `image/png`，`.ico` 是 `image/vnd.microsoft.icon`。表里查不到的文件名（`.shortcut`、`.mobileconfig`、`.plist`、没有扩展名的 `LICENSE`）是 `application/octet-stream`：这一条和平台不同，见下面 |
 
 和 Workers 上不一样的地方，都是有意的：
 
 - **`/assets/` 下不存在的文件回 404，不回 `index.html`。** 那里的文件名都带着内容的哈希，这样的路径只可能是另一个版本的文件，不会是一个页面；回 200 加 `text/html` 的话，核对上线时一个不存在的文件看起来像是“取到了”。平台上（和 V1 上）这种请求回的是 `index.html`。网页首页里处理取不到文件的那段脚本（web 仓库 `index.html`，QA #77）对两种应答的反应相同：重新载入一次。404 带 `no-store`，免得前面的缓存记住一个下一个版本里会有的文件名“不存在”。只限 `/assets/` 之下；`/assets` 本身和别处的路径照旧回页面。
+- **路径里有一段以点开头的回 404，不回 `index.html`，也不回文件。** 网页没有哪个页面的地址是这样的，目录里这样的文件也不是给人读的（现在的构建里一个都没有）。回的是和上一条同样的 404：没有内容，`Cache-Control: no-store`，没有别的头。只有 `/.well-known/` 这一个目录照旧读：那里确实有的文件照常 200；那里不对应任何文件的路径也是这个 404，因为问那里的都是要一个文件，不是要一个页面。`/.well-known/oauth-…` 是核心自己答的，到不了这里。路径和方法的规则在前：别的方法照旧 405，写法不规范的照旧先 307；`.` 和 `..` 两种段在读地址时就已经去掉了，不算；点在名字中间的（`/a.b`、`/robots.txt`）也不算。平台上（和 V1 上）这些请求回的是 `index.html` 或那个文件。
 - **ETag 的值不同，形状相同。** 平台用它自己的哈希（内容加扩展名的 BLAKE3），这里用内容加扩展名的 SHA-256 的前 32 位。切换后浏览器对每个文件重新验证一次。
 - **没有 `CF-Cache-Status`。** 那是平台缓存加的。
 - **不压缩。** 平台的静态文件服务本身也不压缩，压缩是 Cloudflare 边缘做的，V2 前面同样有它。
@@ -183,9 +185,9 @@ ALLOW_HTTP=1 SIGNING_KEY=... ADMIN_SECRET=... npm run start:node   # http://127.
 - **不跟符号链接。** wrangler 上传时会跟；这里不跟，目录之外的文件任何时候都送不出去。构建产物里没有符号链接。
 - **表里查不到类型的文件名，这里发 `application/octet-stream`，平台什么类型都不发。** `mime` 这个库（4.1.2）不认识的名字，比如 `x.shortcut`（iPhone 的快捷指令）、`a.mobileconfig`、`a.plist`、没有扩展名的 `LICENSE`，`mime.getType()` 回的是 `null`。平台这一侧：wrangler 上传这样的文件时把类型写成 `application/null`，上传接口把它当作“不发 `Content-Type`”（Cloudflare 文档 [Static Assets › Direct upload](https://developers.cloudflare.com/workers/static-assets/direct-upload/)：“If you wish to avoid sending a `Content-Type` header in your deployment, `application/null` may be sent at upload time”；[Headers](https://developers.cloudflare.com/workers/static-assets/headers/)：“A `Content-Type` header is attached to the response if one is provided during the asset upload process”；workers-sdk 的 `deploy-helpers/src/deploy/helpers/assets.ts` 和 `asset-worker/src/utils/headers.ts`），所以线上回的是没有 `Content-Type` 的 200，浏览器看内容自己猜。本机用 `wrangler dev` 量到的也是没有这个头。线上没有发请求去量，这一句是按文档和源码说的。这里做不到“不发”：Node 的 HTTP 适配层（`@hono/node-server`）会给没有类型的内容补上 `text/plain; charset=UTF-8`，浏览器就把一个该下载的文件当成一页文字显示出来。所以明确发 `application/octet-stream`，浏览器按下载处理。这个库认识的扩展名比想的多（`a.xyz` 是 `chemical/x-xyz`），拿不准时用 `contentTypeOf()` 查。
 
-**怎么核对的。** `node scripts/web-compare.mjs <dist 目录>` 在本机用 `wrangler dev` 起一个和 web 仓库同样配置的 Worker，再起 Node 这一侧，对同一个目录把每个文件和一组覆盖上面规则的请求各问一遍，逐个比较状态码、`Location`、`Content-Type`、`Cache-Control`、ETag 的形状和内容。不联网。有意的不同里脚本会碰到两条，各自单独数、单独打印（`AS MEANT`），不算进“不同”里；有别的不同时退出码是 1，没有是 0。一条是类型（上面最后一条）。另一条是 `/assets/` 下的 404：哪些请求算这一条，脚本里没有名单，是按请求和平台的回答认的，路径（解码后）在 `/assets/` 之下，而且平台回的正是它对“不对应任何文件”的回答（和同样方法、同样请求头问 `/` 得到的一样）。这样的请求，这里必须正好是 404、没有内容、`Cache-Control: no-store`、没有别的头，才算有意的不同；回了别的（包括和平台一样回页面）都报 `DIFFERENT`，并写出本来该是什么。`/assets/` 下确实有的文件、`/assets/` 之外的路径，照旧整个比较。脚本自己拼出来的请求里有两个属于这一条：`/assets/gone-123.js`，和“目录里第一个文件的名字后面加 `/`”（第一个文件在 `assets/` 里时）。
+**怎么核对的。** `node scripts/web-compare.mjs <dist 目录>` 在本机用 `wrangler dev` 起一个和 web 仓库同样配置的 Worker，再起 Node 这一侧，对同一个目录把每个文件和一组覆盖上面规则的请求各问一遍，逐个比较状态码、`Location`、`Content-Type`、`Cache-Control`、ETag 的形状和内容。不联网。有意的不同里脚本会碰到两条，各自单独数、单独打印（`AS MEANT`），不算进“不同”里；有别的不同时退出码是 1，没有是 0。一条是类型（上面最后一条）。另一条是 `/assets/` 下的 404 和点开头路径的 404（两种算在一起数）：哪些请求算这一条，脚本里没有名单，是按请求和平台的回答认的，路径（解码后）在 `/assets/` 之下或有一段以点开头，而且平台回的正是它对“不对应任何文件”的回答（和同样方法、同样请求头问 `/` 得到的一样）。这样的请求，这里必须正好是 404、没有内容、`Cache-Control: no-store`、没有别的头，才算有意的不同；回了别的（包括和平台一样回页面）都报 `DIFFERENT`，并写出本来该是什么。`/assets/` 下确实有的文件、`/assets/` 之外的路径，照旧整个比较。脚本自己拼出来的请求里有六个属于这一条：`/assets/gone-123.js`，“目录里第一个文件的名字后面加 `/`”（第一个文件在 `assets/` 里时），和四个点开头的 `/.well-known/x`、`/.name`、`/.folder/file`、`/a/.b`。
 
-用 web 仓库 v1.16.0（`7aa785b`）的构建产物（21 个文件）问了 106 个请求：0 个不同，4 个是类型那一条，2 个是 `/assets/` 那一条。另拿一个 5 个文件的目录（`index.html`、`assets/a-1.css`、`ios/save.shortcut`、`ios/p.mobileconfig`、`LICENSE`）问了 74 个请求：0 个不同，17 个是类型那一条，1 个是 `/assets/` 那一条。`test-node/web.test.ts` 把这一节的规则写成了测试；`test-node/web-compare.test.ts` 试的是脚本的判断本身（`scripts/web-compare-lib.mjs`）：在 `/assets/` 下状态码、内容、缓存头任何一样不对都报不同。
+用 web 仓库 v1.16.0（`7aa785b`）的构建产物（21 个文件）问了 106 个请求：0 个不同，4 个是类型那一条，2 个是 `/assets/` 那一条。另拿一个 5 个文件的目录（`index.html`、`assets/a-1.css`、`ios/save.shortcut`、`ios/p.mobileconfig`、`LICENSE`）问了 74 个请求：0 个不同，17 个是类型那一条，1 个是 `/assets/` 那一条。加了点开头那一条之后，用 web 仓库带 `robots.txt` 的构建产物（26 个文件）问了 119 个请求：0 个不同，2 个是类型那一条，6 个是 404 那一条（`/assets/` 下 2 个，点开头 4 个）；`/robots.txt` 两边回的一样（200，`text/plain; charset=utf-8`）。`test-node/web.test.ts` 把这一节的规则写成了测试；`test-node/web-compare.test.ts` 试的是脚本的判断本身（`scripts/web-compare-lib.mjs`）：在 `/assets/` 下和点开头的路径上状态码、内容、缓存头任何一样不对都报不同。
 
 **网页怎么来、怎么更新。** `WEB_DIR` 里放的是 web 仓库（`KeepEssenceApp/web`）某一个版本构建出的 `dist` 目录：`index.html`、`assets/`、`sw.js`、`manifest.webmanifest`、`icons/`、`brand/`、`favicon.ico`，从带附件的版本起还有 `version.json`。构建不需要任何密钥，产物和接口地址无关（网页和接口同域，用相对路径）。
 

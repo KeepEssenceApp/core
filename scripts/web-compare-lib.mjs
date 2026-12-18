@@ -30,7 +30,24 @@ export function underAssets(path) {
   }
 }
 
-/** The whole of what node is to answer under /assets/ for a path that names no file: nothing but these. */
+/**
+ * Whether a part of the path asked for starts with a dot, read as the server reads it: "." and ".." are taken out
+ * first, as a URL has them taken out, and each part is decoded. /.name, /.folder/file, /a/.b, /.well-known/x.
+ */
+export function hasDotPart(path) {
+  try {
+    return new URL(path, "http://x").pathname.split("/").some((part) => decodeURIComponent(part).startsWith("."));
+  } catch {
+    return false;
+  }
+}
+
+/** Where node has no page: there a path that names no file is 404. Under /assets/, and a path with a dot part. */
+export function noPageThere(path) {
+  return underAssets(path) || hasDotPart(path);
+}
+
+/** The whole of what node is to answer there for a path that names no file: nothing but these. */
 export const MISSING = '{"status":404,"cache-control":"no-store","body":"0 bytes "}';
 
 /**
@@ -38,20 +55,21 @@ export const MISSING = '{"status":404,"cache-control":"no-store","body":"0 bytes
  *   same        nothing compared differs
  *   meant-type  differs as meant: a file whose name has no known type has no Content-Type on workers and
  *               "application/octet-stream" on node (contentTypeOf in src/node/web.ts says why)
- *   meant-404   differs as meant: the path is under /assets/ and names no file, which workers shows by answering
- *               the page, and node answers 404 with no body and `Cache-Control: no-store`, nothing else
- *   different   anything else, with what was expected when the rule for /assets/ applied
+ *   meant-404   differs as meant: the path is under /assets/ or has a part that starts with a dot, and names no
+ *               file, which workers shows by answering the page, and node answers 404 with no body and
+ *               `Cache-Control: no-store`, nothing else
+ *   different   anything else, with what was expected when that rule applied
  *
  * `page` is what workers answers to "/" asked with the same method and headers: what its answer to a path that
- * names no file looks like. It is only read when the path is under /assets/, and may be left out otherwise.
- * Which rule applies is decided by the request and by what workers answers, never by what node answers: under
- * /assets/, a node that answers the page as workers does is reported, although the two are then the same.
+ * names no file looks like. It is only read when the path is one of those (noPageThere), and may be left out
+ * otherwise. Which rule applies is decided by the request and by what workers answers, never by what node
+ * answers: there, a node that answers the page as workers does is reported, although the two are then the same.
  */
 export function judge({ path, workers, here, page }) {
   const [x, y] = [shown(workers), shown(here)];
-  if (underAssets(path) && page && workers.status === 200 && x === shown(page)) {
+  if (noPageThere(path) && page && workers.status === 200 && x === shown(page)) {
     if (y === MISSING) return { verdict: "meant-404" };
-    return { verdict: "different", expected: `under /assets/ and no file: the page from workers, and from node ${MISSING}` };
+    return { verdict: "different", expected: `under /assets/ or with a dot part, and no file: the page from workers, and from node ${MISSING}` };
   }
   if (x === y) return { verdict: "same" };
   if (workers.headers["content-type"] === undefined && here.headers["content-type"] === "application/octet-stream" && x === shown(here, false)) {
