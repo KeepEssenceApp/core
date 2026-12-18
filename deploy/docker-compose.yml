@@ -102,8 +102,16 @@ services:
         read_only: true
         bind:
           create_host_path: false
+      # The access log (`log` of proxy/Caddyfile): the one thing the proxy writes to the disk. A directory of the
+      # host that is in none of the three above, not in the backups and not in this checkout; it belongs to
+      # KE_UID:KE_GID, mode 0700 (deploy/README.md, "代理的访问日志").
+      - type: bind
+        source: ${KE_PROXY_LOG_DIR:?set KE_PROXY_LOG_DIR in deploy/.env}
+        target: /var/log/caddy
+        bind:
+          create_host_path: false
     environment:
-      # Caddy keeps nothing: what it would write goes to memory.
+      # Caddy keeps nothing else: what it would write besides goes to memory.
       XDG_CONFIG_HOME: /tmp/config
       XDG_DATA_HOME: /tmp/data
     read_only: true

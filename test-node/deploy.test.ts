@@ -142,7 +142,7 @@ describe("deploy/docker-compose.yml", () => {
     expect(readFileSync("deploy/README.md", "utf8")).toContain("COMPOSE_PROJECT_NAME=keepessence-drill");
   });
 
-  it("the service the tunnel points at, app, is the proxy: one pinned image, the uid of the others, nothing writable", () => {
+  it("the service the tunnel points at, app, is the proxy: one pinned image, the uid of the others, nothing writable but the directory of its access log", () => {
     const proxy = service("app");
     expect(proxy).toMatch(/\n?    image: caddy:\d+\.\d+\.\d+-alpine\n/);
     expect(proxy).toContain('user: "${KE_UID:?set KE_UID in deploy/.env}:${KE_GID:?set KE_GID in deploy/.env}"');
@@ -194,6 +194,459 @@ describe("deploy/proxy/Caddyfile", () => {
     const directives = caddyfile.split("\n").filter((line) => !line.trim().startsWith("#")).join("\n");
     expect(directives).not.toMatch(/\b(encode|cache|rewrite|redir|tls)\b/);
   });
+});
+
+describe("the proxy's access log (deploy/proxy/Caddyfile, deploy/docker-compose.yml, deploy/proxy-log-check.sh)", () => {
+  /** The one line that is given the request's target as it was sent: it decides whether a path is plain. */
+  const GATE = "\t@as_sent vars_regexp as_sent {http.request.orig_uri} ";
+  const FROM = "\t# The access log: from here";
+  const TO = "\t# The access log: to here.\n";
+  const from = caddyfile.indexOf(FROM);
+  const to = caddyfile.indexOf(TO);
+  /** The lines between the two markers: everything the access log is, and what switching it off takes out. */
+  const block = caddyfile.slice(from, to);
+  /** What a text of the Caddyfile says to Caddy: its lines that are not comments. */
+  const said = (text: string) => text.split("\n").filter((line) => !line.trim().startsWith("#")).join("\n");
+  const check = readFileSync("deploy/proxy-log-check.sh", "utf8");
+
+  it("a line is six things named one by one, and what Caddy writes of a request by itself is deleted whole", () => {
+    expect(from).toBeGreaterThan(0);
+    expect(to).toBeGreaterThan(from);
+    const appended = [...said(block).matchAll(/^\tlog_append (\S+) (\S+)$/gm)].map((m) => [m[1], m[2]]);
+    expect(appended).toEqual([
+      ["path", "{vars.ke_logged_path}"],
+      ["user_agent", "{http.request.header.User-Agent}"],
+      ["cf_connecting_ip", "{http.request.header.Cf-Connecting-IP}"],
+      ["peer", "{http.request.remote.host}"],
+    ]);
+    expect(said(caddyfile).match(/log_append/g)).toHaveLength(4);
+    // With the time and the status code that makes six. Caddy's own fields go, `request` first: the address with
+    // its query string and every request header are inside it.
+    const deleted = /\n\t\t\tfields \{\n((?:\t\t\t\t\S+ delete\n)+)\t\t\t\}\n/.exec(block)![1]!.trim().split("\n").map((line) => line.trim().split(" ")[0]);
+    expect(deleted).toEqual(["request", "resp_headers", "user_id", "bytes_read", "size", "duration", "err_id", "err_trace"]);
+    // No level, logger name or message of Caddy's in the line; the time written out, in UTC.
+    expect(block).toMatch(/\n\t\t\twrap json \{\n\t\t\t\ttime_format iso8601\n\t\t\t\tmessage_key ""\n\t\t\t\tlevel_key ""\n\t\t\t\tname_key ""\n\t\t\t\}\n/);
+    // Nothing asks Caddy to write the whole address, the query string, another header, or what it masks by itself.
+    // The address as it was sent is named once, in the line that decides whether a path is plain: it is looked at
+    // there, and of what that line matched only the path is ever written (the next test).
+    const lines = said(caddyfile).split("\n");
+    expect(lines.filter((line) => line.startsWith(GATE))).toHaveLength(1);
+    expect(lines.filter((line) => !line.startsWith(GATE)).join("\n")).not.toMatch(/\{(http\.request\.)?(orig_)?uri\}|orig_uri|uri\.query|\{\??query\}|header\.(?!User-Agent\}|Cf-Connecting-IP\})|log_credentials|time_local/i);
+  });
+
+  it("a path is written as it was sent only when it is plain; every other path is one fixed word; a path that carries a credential is the route's own words and one fixed word", () => {
+    // What is written as `path` is settled in one place, in this order, the last that fits winning: the fixed word
+    // for a path that is not plain; the path as it was sent, when it is plain; then the three kinds with a credential.
+    const settled = /\n\troute \{\n((?:\t\tvars .*\n)+)\t\}\n/.exec(said(block))![1]!.trim().split("\n").map((line) => line.trim().split(" ").slice(1));
+    expect(settled).toEqual([
+      ["ke_logged_path", "[not-plain]"],
+      ["@as_sent", "ke_logged_path", "{re.as_sent.1}"],
+      ["@cred_calendar", "ke_logged_path", "/c/[cred]"],
+      ["@cred_pairing", "ke_logged_path", "/v1/device-codes/[cred]"],
+      ["@cred_authorisation", "ke_logged_path", "/v1/oauth/requests/[cred]"],
+    ]);
+    // One line only takes anything from the request, the second: what `as_sent` itself matched as the path, of the
+    // target as it stood in the request line. Everything else that is written is a constant: no placeholder in it,
+    // so nothing of the request, not a part of it and not a hash of it. Caddy's own reading of the path (decoded,
+    // `.` and `..` resolved, slashes merged) is written nowhere.
+    expect(said(caddyfile).match(/\{re\.[^}]*\}/g)).toEqual(["{re.as_sent.1}"]);
+    expect(said(caddyfile)).not.toMatch(/uri\.path|\{path\}|\{uri\}/);
+    for (const line of settled.filter((l) => l[0] !== "@as_sent")) expect(line[line.length - 1]).not.toMatch(/[{}]/);
+    expect(caddyfile).not.toContain("[backslash]");
+    const gate = said(block).split("\n").find((line) => line.startsWith(GATE))!.slice(GATE.length);
+    expect(gate).toBe("(?s)^(/|(/\\.*[0-9A-Za-z_~-][0-9A-Za-z._~-]*)+/?)(\\?.*)?$");
+    // Plain: it begins with `/`; between the slashes only letters, digits and . _ ~ -; no segment empty, none dots
+    // alone; one `/` at the end may be. What follows the first `?` is not looked at, and is not in what is written.
+    // (The expression is Go's; `(?s)` there is the flag `s` here.)
+    const plain = (target: string) => new RegExp(gate.replace(/^\(\?s\)/, ""), "s").exec(target)?.[1];
+    for (const path of ["/", "/v1/meta", "/v1/items/", "/calendar/2026-12", "/x/a.b_c~d-e", "/.well-known/oauth-authorization-server", "/.env", "/a/.b", "/a/..b", "/a/b..", "/a/...x", "/x/MadeUp-Secret_1.svg"]) expect(plain(path), path).toBe(path);
+    expect(plain("/v1/items?q=1&next=/../c/x")).toBe("/v1/items");
+    expect(plain("/?")).toBe("/");
+    expect(plain("/v1/items/?a=1\nb")).toBe("/v1/items/");
+    const notPlain = [
+      "", "x", "*", "//", "//x", "/x//y", "/x//", "/.", "/..", "/...", "/x/.", "/x/..", "/x/../y", "/x/./y", "/x/.../y",
+      "/a%2Fb", "/a%2Fb/../c/x.svg", "/a%2fb/%2e%2e/c/x.svg", "/c//../x.svg", "/v1//../device-codes/x", "/%63/x", "/c/x%2Esvg", "/a%", "/a%zz",
+      "/a\\b", "/c\\x", "/a b", "/a;b", "/a:b", "/a@b", "/a+b", "/a,b", "/a=b", "/a&b", "/a!b", "/a*b", "/a'b", "/a(b)", "/a{b}", "/a|b", '/a"b', "/a<b>", "/a\tb", "/a\nb", "/x\n/y", "/é", "/a#b",
+      "/made-up/{http.request.header.Authorization}", "http://made-up.example/c/x.svg", "//made-up.example/c/x.svg",
+    ];
+    for (const target of notPlain) expect(plain(target), JSON.stringify(target)).toBeUndefined();
+    const rules = Object.fromEntries([...said(block).matchAll(/^\t(@\w+) path_regexp (\S+)$/gm)].map((m) => [m[1], m[2]]));
+    expect(rules).toEqual({
+      "@cred_calendar": "(?i)^[/\\\\]+c[/\\\\]",
+      "@cred_pairing": "(?i)^[/\\\\]+v1[/\\\\]+device-codes[/\\\\]",
+      "@cred_authorisation": "(?i)^[/\\\\]+v1[/\\\\]+oauth[/\\\\]+requests[/\\\\]",
+    });
+    // A rule is by how the path begins, without regard to case, a `\` taken for a `/`: whatever follows the route's
+    // own words is not looked at. It is given the path as Caddy reads one for a matcher (decoded, `.` and `..`
+    // resolved, slashes merged). For a plain path that is the path itself, and the application reads the same.
+    const fits = (rule: string, path: string) => new RegExp(rules[rule]!.replace(/^\(\?i\)/, ""), "i").test(path);
+    for (const path of ["/c/x.svg", "/C/x", "/c/", "/c\\x", "/c/x/more", "/c/" + "x".repeat(5000)]) expect(fits("@cred_calendar", path), path).toBe(true);
+    for (const path of ["/c", "/calendar/2026-12", "/v1/c/x", "/item/c"]) expect(fits("@cred_calendar", path), path).toBe(false);
+    for (const path of ["/v1/device-codes/ABC-DEF", "/v1/device-codes/ABC-DEF/approve", "/V1/Device-Codes/x", "/v1\\device-codes\\x"]) expect(fits("@cred_pairing", path), path).toBe(true);
+    for (const path of ["/v1/device-codes", "/v1/devices/x", "/v1/device-codesx/y"]) expect(fits("@cred_pairing", path), path).toBe(false);
+    for (const path of ["/v1/oauth/requests/req_x", "/v1/oauth/requests/req_x/decision", "/V1/OAUTH/REQUESTS/x"]) expect(fits("@cred_authorisation", path), path).toBe(true);
+    for (const path of ["/v1/oauth/requests", "/oauth/authorize", "/oauth/token", "/v1/oauth/request/x"]) expect(fits("@cred_authorisation", path), path).toBe(false);
+    // Every path of the contract with a parameter that is a credential by its name begins with the words of one of
+    // the rules: a new one of that kind is a new rule here, a new case in deploy/proxy-log-check.sh and a new row in
+    // the steps. (The signed upload and download addresses carry theirs in the query string, which is never written.)
+    const contract = readFileSync("contract/openapi.yaml", "utf8");
+    const withOne = [...contract.matchAll(/^ {2}(\/\S*\{\w*(?:secret|code|token|key|sig|password|request_id)\w*\}\S*):$/gim)].map((m) => m[1]!);
+    expect(withOne).toEqual([
+      "/v1/device-codes/{code}",
+      "/v1/device-codes/{code}/request",
+      "/v1/device-codes/{code}/approve",
+      "/v1/device-codes/{code}/deny",
+      "/v1/oauth/requests/{request_id}",
+      "/v1/oauth/requests/{request_id}/decision",
+      "/c/{secret}.svg",
+    ]);
+    for (const path of withOne) expect(Object.keys(rules).filter((rule) => fits(rule, path)), path).toHaveLength(1);
+    // Such a path as a client sends it, with a credential of the usual letters in it, is plain and begins with one
+    // rule's words: the rule, which comes later in `route`, wins over the line that writes a plain path as sent.
+    for (const path of withOne) {
+      const sent = path.replace(/\{\w+\}/g, "MadeUp-1_2");
+      expect(plain(sent), sent).toBe(sent);
+      expect(Object.keys(rules).filter((rule) => fits(rule, sent)), sent).toHaveLength(1);
+    }
+    // The check sends, among the paths that are not plain: ones that leave each of the three places by `..`; ones
+    // the application reads as a credential's address and Caddy does not (an encoded slash before `..`, and an
+    // empty segment before `..`, which has no `%` in it); and two that name Caddy's placeholders.
+    for (const sent of [
+      'put "/c/$secret.svg/.." \'[not-plain]\'',
+      'put "/a%2Fb/../c/$secret.svg" \'[not-plain]\'',
+      'put "/c//../$secret.svg" \'[not-plain]\'',
+      'put "/v1/device-codes//../$code" \'[not-plain]\'',
+      'put "/v1//../device-codes/$code" \'[not-plain]\'',
+      'put "/v1/oauth/requests//../$number" \'[not-plain]\'',
+      'put "/v1/oauth//../requests/$number" \'[not-plain]\'',
+    ]) expect(check).toContain(sent);
+    expect(check).toContain("named='/made-up/{http.request.header.Authorization}/{http.request.uri.query}'");
+    expect(check).toContain("named_plain='/made-up/{http.request.header.X-Made-Up}'");
+    expect(check).toContain(`check "$(paths '[not-plain]') `);
+    expect(steps).toContain("`[not-plain]`");
+    // Each rule has its made-up case in the check, and its row in the steps.
+    for (const written of ["/c/[cred]", "/v1/device-codes/[cred]", "/v1/oauth/requests/[cred]"]) {
+      expect(check, written).toContain(`check "$(paths '${written}')"`);
+      expect(check, written).toContain(`check "$(hits '${written}' `);
+      expect(steps, written).toContain(`\`${written}\``);
+    }
+  });
+
+  it("goes to one file in a directory of the host that only the proxy mounts, never to the container's output; the file is the proxy's user's alone", () => {
+    expect([...said(caddyfile).matchAll(/^\s*output (.*)$/gm)].map((m) => m[1])).toEqual(["file /var/log/caddy/access.log {"]);
+    expect(block).toMatch(/\n\t\t\tmode 0600\n/);
+    const proxy = service("app");
+    expect(proxy).toContain(
+      "      - type: bind\n        source: ${KE_PROXY_LOG_DIR:?set KE_PROXY_LOG_DIR in deploy/.env}\n        target: /var/log/caddy\n        bind:\n          create_host_path: false\n",
+    );
+    // Its two mounts: the configuration, read-only, and this one. The root of the container stays read-only.
+    expect(proxy.match(/- type: bind\n/g)).toHaveLength(2);
+    expect(proxy.match(/^ {8}read_only: true$/gm)).toHaveLength(1);
+    expect(proxy.match(/^ {4}read_only: true$/gm)).toHaveLength(1);
+    // Not a directory of the application's containers, so not one the backup command (a one-off `core`) can see.
+    expect(compose.match(/KE_PROXY_LOG_DIR/g)).toHaveLength(2);
+    expect(service("x-core")).not.toContain("KE_PROXY_LOG_DIR");
+    expect(linesOf(readFileSync("deploy/compose.env.example", "utf8")).find((l) => l.name === "KE_PROXY_LOG_DIR")).toEqual({ name: "KE_PROXY_LOG_DIR", value: "", active: true });
+    // A directory the proxy's user cannot write to keeps the proxy from starting: the steps look at it, as deploy/.env
+    // names it, before the proxy's container is made again.
+    const live = steps.slice(steps.indexOf("### 在已经在跑的部署上打开"), steps.indexOf("### 确认它在工作"));
+    const looks = live.indexOf(`sudo stat -c '%a %u:%g %n' "$(sed -n 's/^KE_PROXY_LOG_DIR=//p' deploy/.env | tail -n 1)"`);
+    expect(looks).toBeGreaterThan(0);
+    expect(live.indexOf("$C up -d --no-deps app")).toBeGreaterThan(looks);
+    expect(live).toContain("sudo install -d -o 10001 -g 10001 -m 700 /srv/keepessence/proxy-logs");
+  });
+
+  it("a new file at 00:00 every day and at 100 MiB; a rolled-off file goes when its name is 11 days old, so that no line is kept 14 days; at most 30 are kept: the numbers the steps give", () => {
+    const writer = /\n\t\toutput file \/var\/log\/caddy\/access\.log \{\n([\s\S]*?)\n\t\t\}\n/.exec(block)![1]!;
+    expect(said(writer).split("\n").map((line) => line.trim()).filter(Boolean)).toEqual(["mode 0600", "roll_at 00:00", "roll_size 100MiB", "roll_keep_for 11d", "roll_keep 30", "roll_uncompressed"]);
+    // A file is deleted by the time in its name, at a roll: it can be kept until that is `keep` days ago to the
+    // millisecond, and then until the next daily roll; and its first line is a day older than its name. So a line
+    // lives keep + 2 days at the most, and that has to be less than 14, not 14 give or take a timer's milliseconds.
+    const keep = Number(/^\t\t\troll_keep_for (\d+)d$/m.exec(writer)![1]);
+    expect(keep + 2).toBeLessThan(14);
+    for (const told of ["每天 00:00 UTC", "满 100 MiB", `超过 ${keep} 天`, `最多 ${keep + 2} 天`, "最多留 30 个", "约 3 GiB"]) expect(steps, told).toContain(told);
+  });
+
+  it("the health check of the proxy's own container is the one request that is not written", () => {
+    expect(block).toMatch(/\n\t@own_check \{\n\t\tpath \/v1\/meta\n\t\tremote_ip 127\.0\.0\.1 ::1\n\t\}\n\tlog_skip @own_check\n/);
+    expect(said(caddyfile).match(/log_skip/g)).toHaveLength(1);
+    // What is left out is what the health check and the upgrade ask, from where they ask it.
+    expect(service("app")).toContain('"http://127.0.0.1:8801/v1/meta"]');
+    expect(upgrade).toContain("--header 'x-forwarded-proto: https' http://127.0.0.1:8801/v1/meta");
+  });
+
+  it("Caddy's own log, the one docker keeps, leaves the request out of what it says about one that failed", () => {
+    const globals = caddyfile.slice(caddyfile.indexOf("\n{\n"), caddyfile.indexOf("\n:8801 {"));
+    expect(globals).toMatch(/\n\tlog default \{\n\t\tformat filter \{\n\t\t\twrap json\n\t\t\tfields \{\n\t\t\t\trequest delete\n\t\t\t\}\n\t\t\}\n\t\}\n/);
+    // It stays when the access log is switched off, and nothing turns Caddy's debug lines on (they carry requests).
+    expect(block).not.toContain("log default");
+    expect(said(caddyfile)).not.toMatch(/\bdebug\b/);
+  });
+
+  it("switching it off is taking out the lines between the two markers: what is left is the proxy as it is without an access log", () => {
+    expect(caddyfile.match(/# The access log: from here/g)).toHaveLength(1);
+    expect(caddyfile.match(/# The access log: to here/g)).toHaveLength(1);
+    const without = caddyfile.slice(0, from) + caddyfile.slice(to + TO.length);
+    expect(said(without)).not.toMatch(/log_append|log_skip|@own_check|output file|\/var\/log|ke_logged_path|path_regexp|vars_regexp|orig_uri|\[cred\]|\[not-plain\]/);
+    expect(without).toMatch(/\n\treverse_proxy \{\n\t\t# One line/);
+    expect(without).toContain("import /etc/caddy/upstream");
+    // The steps give the command that takes exactly those lines out, and the one that makes the proxy read the file.
+    expect(steps).toContain("sed -i '/# The access log: from here/,/# The access log: to here/d' deploy/proxy/Caddyfile");
+    expect(steps).toContain("$C exec -T app caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile");
+  });
+
+  it("deploy/proxy-log-check.sh can be run, takes the image and the two files from the deployment's, and writes nothing into the checkout", () => {
+    expect(statSync("deploy/proxy-log-check.sh").mode & 0o111).toBe(0o111);
+    expect(check).toContain(`image=$(sed -n 's/^    image: \\(caddy:[^ ]*\\)$/\\1/p' "$here/docker-compose.yml" | head -n 1)`);
+    expect(check).toContain('cp "$here/docker-compose.yml" "$work/deploy/docker-compose.yml"');
+    expect(check).toContain(`sed -e 's/^\\(\\t\\tlb_try_duration\\) 90s$/\\1 2s/' -e 's/^\\(\\t\\t\\troll_size\\) 100MiB$/\\1 1MiB/' "$here/proxy/Caddyfile" > "$work/deploy/proxy/Caddyfile"`);
+    // The two lines of the Caddyfile its copy changes are there to be changed; how long a file is kept is read from
+    // the Caddyfile and left as it is.
+    expect(caddyfile.match(/^\t\tlb_try_duration 90s$/gm)).toHaveLength(1);
+    expect(caddyfile.match(/^\t\t\troll_size 100MiB$/gm)).toHaveLength(1);
+    expect(check).toContain(`keep=$(sed -n 's/^\\t\\t\\troll_keep_for \\([0-9][0-9]*\\)d$/\\1/p' "$here/proxy/Caddyfile")`);
+    expect(check).not.toMatch(/roll_keep_for[^\n]*\/[^\n]*> "\$work/);
+    // $here is read from, never written to: not deploy/.env, not proxy/upstream. A project and a port of its own.
+    expect(check).not.toMatch(/>{1,2} ?"?\$here|\$here\/\.env|\$here\/proxy\/upstream|\$here\/app\.env/);
+    expect(check).toContain("COMPOSE_PROJECT_NAME=$project");
+    expect(check).toContain("KE_PORT=0");
+    expect(check).toContain("trap clean EXIT");
+    // The line the steps give for counting, on the server, the lines that are not those six things is this script's.
+    const shape = /^shape='(.*)'$/m.exec(check)![1]!;
+    // (On the server a line the cleaning wrote over is a blank line, which is no line, and spaces before a line
+    // are not part of it.)
+    expect(steps).toContain(`sudo grep -v '^ *$' /srv/keepessence/proxy-logs/access.log | sed 's/^ *//' | grep -c -v -E '${shape}'\n`);
+    // What it cleans with is the deployment's own script, as the host's timer runs it.
+    expect(check).toContain('cp "$here/proxy-log-clean.sh" "$work/tools/proxy-log-clean.sh"');
+    expect(check).toContain('"$image" sh /tools/proxy-log-clean.sh /srv/proxy-logs');
+    // The steps say on which image this was last seen to hold: whoever pins another image changes that sentence too.
+    const image = /^ {4}image: (caddy:\S+)$/m.exec(service("app"))![1]!;
+    expect(steps).toContain(`代理的访问日志（“代理的访问日志”）在本机核对过（macOS 上的 Docker，linux/arm64，\`${image}\``);
+  });
+
+  // With a real docker, on the pinned image. Where there is no docker with the compose plugin this is skipped; in
+  // CI there is one, and without it the test fails instead.
+  const hasCompose = spawnSync("docker", ["compose", "version"]).status === 0 && spawnSync("docker", ["info"]).status === 0;
+  it.skipIf(!hasCompose && !process.env.CI)(
+    "run for real with made-up requests: every line of the log is those six things; nothing of a query string, a header, a body or a credential in a path is in the log, in a file rolled off it or in the container's output; after a roll no line of a file of one day is older than 13 x 24 h; after the cleaning no line at all is: while the proxy writes, after it was stopped 20 days, with the access log switched off",
+    () => {
+      // How long it takes is the machine's: 33 s to 36 s and 42 s to 43 s on two, 189 s and 191 s on a third
+      // (deploy/README.md names them). The limit is a little more than twice the slowest of those.
+      const r = spawnSync("bash", ["deploy/proxy-log-check.sh"], { encoding: "utf8", timeout: 420_000 });
+      const told = `${r.stdout}${r.stderr}`;
+      expect(told).toContain("proxy-log-check: all hold, on caddy:");
+      expect(told).not.toContain("FAIL");
+      expect(r.status, told).toBe(0);
+      expect(r.stdout.match(/^ok {4}/gm)).toHaveLength(64);
+      // Nothing is left that is only said and not held: the cases the proxy does not keep under 14 days by itself
+      // are cleaned here, and no line older than 13 x 24 h is left after it.
+      expect(r.stdout).not.toMatch(/^known/m);
+      expect(r.stdout.match(/^ok {4}.*no line (in the directory )?is older than 13 x 24 h/gm)!.length).toBeGreaterThanOrEqual(4);
+    },
+    430_000,
+  );
+});
+
+describe("the hourly cleaning of the proxy's access log on the host (deploy/proxy-log-clean.sh, its service and timer, deploy/proxy-log-clean-install.sh)", () => {
+  const cleaner = readFileSync("deploy/proxy-log-clean.sh", "utf8");
+  const unit = readFileSync("deploy/proxy-log-clean.service", "utf8");
+  const timer = readFileSync("deploy/proxy-log-clean.timer", "utf8");
+  const installer = readFileSync("deploy/proxy-log-clean-install.sh", "utf8");
+  /** What a unit file says to systemd: its lines that are not comments, without the two that only describe it. */
+  const told = (text: string) => text.split("\n").filter((line) => line && !line.startsWith("#") && !/^(Description|Documentation)=/.test(line));
+  const asRoot = process.getuid?.() === 0;
+  const SERVICE = "etc/systemd/system/keepessence-proxy-log-clean.service";
+  const TIMER = "etc/systemd/system/keepessence-proxy-log-clean.timer";
+  const SCRIPT = "usr/local/lib/keepessence/proxy-log-clean.sh";
+  const install = (...args: string[]) => spawnSync("sh", ["deploy/proxy-log-clean-install.sh", ...args], { encoding: "utf8" });
+  /** Every file under a directory, by its path from there. */
+  const filesIn = (root: string, at = ""): string[] =>
+    readdirSync(join(root, at), { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? filesIn(root, join(at, e.name)) : [join(at, e.name)])).sort();
+
+  it("a line goes when it is older than 13 x 24 h by its own time, every hour: the hour between two runs fits in the day that is left to 14 x 24 h", () => {
+    const older = Number(/^older=(\d+)$/m.exec(cleaner)![1]);
+    expect(older).toBe(13 * 24);
+    expect(older + 1).toBeLessThan(14 * 24);
+    expect(told(timer)).toEqual(["[Unit]", "[Timer]", "OnCalendar=hourly", "Persistent=true", "[Install]", "WantedBy=timers.target"]);
+    // What the proxy itself keeps a file for is not changed by this, and the steps give both numbers.
+    expect(caddyfile.match(/^\t\t\troll_keep_for 11d$/gm)).toHaveLength(1);
+    for (const said of ["每小时一次", "超过 13×24 小时的行去掉", "13 天加 1 小时", "`Persistent=true`", "不另起宿主机上的 cron"]) expect(steps, said).toContain(said);
+    // The line a run leaves in the journal, as the steps show one: numbers, and nothing of the log.
+    const line = /^echo "(proxy-log-clean: \$dir: .*)"$/m.exec(cleaner)![1]!;
+    const shown = line.split(/\$\w+/).map((piece) => piece.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[^$\\n]+?");
+    expect(steps).toMatch(new RegExp(`^  ${shown}$`, "m"));
+    expect(line).toContain("lines older than $older h");
+  });
+
+  it("the three scripts can be run by a POSIX sh; the cleaner names every tool it needs and refuses, before it changes anything, to run without one or as root", () => {
+    for (const file of ["deploy/proxy-log-clean.sh", "deploy/proxy-log-clean-install.sh", "deploy/proxy-log-clean-check.sh"]) {
+      expect(statSync(file).mode & 0o111, file).toBe(0o111);
+      const text = readFileSync(file, "utf8");
+      expect(text.startsWith("#!/bin/sh\n"), file).toBe(true);
+      expect(text, file).not.toMatch(/\[\[ |<<<|\blocal \w|\bdeclare\b|\bpipefail\b/);
+    }
+    const needs = /^for tool in ([\w ]+); do$/m.exec(cleaner)![1]!.split(" ");
+    expect(needs).toEqual(["awk", "tr", "dd", "tail", "head", "cksum", "wc", "find", "ls", "id", "date", "rm", "mv"]);
+    expect(cleaner).toContain(`# Needs: a POSIX sh, awk (with fflush), ${needs.slice(1, -1).join(", ")}, mv; and for\n# access.log a /proc/self/fd as Linux has it.`);
+    expect(steps).toContain(`\`awk\`（要有 \`fflush\`），${needs.slice(1).map((tool) => `\`${tool}\``).join("、")}，Linux 的 \`/proc/self/fd\``);
+    const first = cleaner.indexOf("for tool in ");
+    expect(cleaner.indexOf('[ "$(id -u)" != 0 ] || refuse "not as root: as the user the log belongs to"')).toBeGreaterThan(first);
+    // Nothing is removed, moved or written before those two.
+    expect(cleaner.slice(0, first)).not.toMatch(/^\s*(rm|mv|dd|exec) /m);
+    // It is told nothing of the deployment but the directory: no docker, no deploy/.env, no checkout.
+    expect(cleaner.split("\n").filter((l) => !l.startsWith("#")).join("\n")).not.toMatch(/docker|\.env\b|KE_[A-Z_]+|systemctl/);
+  });
+
+  it("the service runs the installed copy on one directory, as the log's user by number and not as root, with nothing else to write to and no network", () => {
+    const service = told(unit);
+    expect(service.filter((line) => line.startsWith("Exec"))).toEqual([
+      "ExecStart=/usr/bin/setpriv --reuid=@UID@ --regid=@GID@ --clear-groups /bin/sh /usr/local/lib/keepessence/proxy-log-clean.sh @DIRECTORY@",
+    ]);
+    // The user by number: systemd's own User= wants an entry in the host's user database, which the proxy's user
+    // does not need (the steps: "容器是怎么跑的").
+    expect(service.filter((line) => /^(User|Group|DynamicUser|SupplementaryGroups)=/.test(line))).toEqual([]);
+    for (const line of [
+      "Type=oneshot", "TimeoutStartSec=15min", "UMask=0077", "IgnoreSIGPIPE=no",
+      "ProtectSystem=strict", "ProtectHome=read-only", "ReadOnlyPaths=-/run -/dev/shm -/dev/mqueue", "ReadWritePaths=@DIRECTORY@",
+      "PrivateTmp=yes", "PrivateDevices=yes", "PrivateNetwork=yes",
+      "CapabilityBoundingSet=CAP_SETUID CAP_SETGID", "AmbientCapabilities=", "NoNewPrivileges=yes",
+      "ProtectKernelTunables=yes", "ProtectKernelModules=yes", "ProtectControlGroups=yes",
+      "RestrictSUIDSGID=yes", "RestrictRealtime=yes", "RestrictNamespaces=yes", "LockPersonality=yes",
+    ]) expect(service, line).toContain(line);
+    expect(service.filter((line) => line.startsWith("ReadWritePaths="))).toHaveLength(1);
+    // Nothing of the checkout or of deploy/.env: switching the proxy's log off or going back a commit leaves it.
+    expect(service.join("\n")).not.toMatch(/EnvironmentFile|Environment=|WorkingDirectory|\.env\b|deploy\//);
+    expect([...new Set(service.join("\n").match(/@[A-Z]+@/g))].sort()).toEqual(["@DIRECTORY@", "@GID@", "@UID@"]);
+    // The path in the service is the one the installer copies the script to; the installer wants setpriv there.
+    expect(installer).toContain("lib=/usr/local/lib/keepessence\n");
+    expect(installer).toContain('mv -f "$root$lib/proxy-log-clean.sh.new" "$root$lib/proxy-log-clean.sh"');
+    expect(installer).toContain('[ "$remove" = 1 ] || [ -x /usr/bin/setpriv ] || stop ');
+    expect(installer).toContain("umask 022\n");
+  });
+
+  it.skipIf(asRoot)("the installer writes three files and no other: the script's copy, the service with the directory and its owner's uid and gid in it, the timer; it refuses what it should not be given; --remove takes the three away", () => {
+    const top = mkdtempSync(join(tmpdir(), "ke-clean-install-"));
+    try {
+      const root = join(top, "root");
+      const dir = join(top, "proxy-logs");
+      mkdirSync(root);
+      mkdirSync(dir);
+      mkdirSync(join(top, "with space"));
+      symlinkSync(dir, join(top, "link"));
+      writeFileSync(join(dir, "access.log"), "");
+      const r = install("--root", root, dir);
+      expect(r.status, r.stderr).toBe(0);
+      expect(filesIn(root)).toEqual([SERVICE, TIMER, SCRIPT]);
+      expect(readFileSync(join(root, SCRIPT), "utf8")).toBe(cleaner);
+      expect(readFileSync(join(root, TIMER), "utf8")).toBe(timer);
+      const { uid, gid } = statSync(dir);
+      const rendered = readFileSync(join(root, SERVICE), "utf8");
+      expect(rendered).toBe(unit.replaceAll("@DIRECTORY@", dir).replaceAll("@UID@", String(uid)).replaceAll("@GID@", String(gid)));
+      expect(rendered).toContain(`ExecStart=/usr/bin/setpriv --reuid=${uid} --regid=${gid} --clear-groups /bin/sh /usr/local/lib/keepessence/proxy-log-clean.sh ${dir}\n`);
+      expect(rendered).toContain(`ReadWritePaths=${dir}\n`);
+      expect(told(rendered).join("\n")).not.toMatch(/@[A-Z]+@/);
+      expect([SCRIPT, SERVICE, TIMER].map((f) => (statSync(join(root, f)).mode & 0o777).toString(8))).toEqual(["755", "644", "644"]);
+      // Twice is the same as once.
+      expect(install("--root", root, dir).status).toBe(0);
+      expect(filesIn(root)).toEqual([SERVICE, TIMER, SCRIPT]);
+      expect(readFileSync(join(root, SERVICE), "utf8")).toBe(rendered);
+      // What it refuses, with a word why, a status of 1 and nothing written.
+      const refused: [string, string[]][] = [
+        ["a path that is not absolute", ["--root", root, "proxy-logs"]],
+        ["a directory that is not there", ["--root", root, join(top, "not-there")]],
+        ["a name with a space in it", ["--root", root, join(top, "with space")]],
+        ["a link", ["--root", root, join(top, "link")]],
+        ["a / at the end", ["--root", root, `${dir}/`]],
+        ["a directory of root's", ["--root", root, "/usr"]],
+        ["two directories", ["--root", root, dir, dir]],
+        ["no directory", ["--root", root]],
+        ["--remove with a directory", ["--root", root, "--remove", dir]],
+        ["--root with nothing after it", ["--root", "", dir]],
+        ["--root that is not absolute", ["--root", "root", dir]],
+        ["an option it does not know", ["--root", root, "--all", dir]],
+      ];
+      for (const [why, args] of refused) {
+        const no = install(...args);
+        expect(no.status, why).toBe(1);
+        expect(no.stdout, why).toBe("");
+        expect(no.stderr, why).toMatch(/^proxy-log-clean-install: \S/);
+      }
+      expect(install("--root", root, "/usr").stderr).toContain("belongs to root");
+      expect(filesIn(root)).toEqual([SERVICE, TIMER, SCRIPT]);
+      expect(readFileSync(join(root, SERVICE), "utf8")).toBe(rendered);
+      // Taking it off: the three files, and the log as it is.
+      const off = install("--root", root, "--remove");
+      expect(off.status, off.stderr).toBe(0);
+      expect(filesIn(root)).toEqual([]);
+      expect(readdirSync(dir)).toEqual(["access.log"]);
+      expect(install("--root", root, "--remove").status).toBe(0);
+      // And with them what an install that was cut off between its copy and its rename left beside the script.
+      expect(install("--root", root, dir).status).toBe(0);
+      writeFileSync(join(root, `${SCRIPT}.new`), cleaner);
+      expect(install("--root", root, "--remove").status).toBe(0);
+      expect(filesIn(root)).toEqual([]);
+      expect(existsSync(join(root, "usr/local/lib/keepessence"))).toBe(false);
+    } finally {
+      rmSync(top, { recursive: true, force: true });
+    }
+    // On the host it is root's to run, asks systemd to read the units, runs the service once and only then turns
+    // the timer on; a first run that does not end well leaves the timer off. The steps give the two commands.
+    const live = installer.slice(installer.indexOf("\nsystemctl daemon-reload\n# One run now"));
+    expect(live.indexOf('if ! systemctl start "$name.service"; then')).toBeGreaterThan(0);
+    expect(live.indexOf('systemctl disable --now "$name.timer" 2> /dev/null || true')).toBeGreaterThan(live.indexOf('if ! systemctl start "$name.service"; then'));
+    expect(live.indexOf('systemctl enable --now "$name.timer"')).toBeGreaterThan(live.indexOf("\nfi\n"));
+    expect(installer).toContain('[ "$(id -u)" = 0 ] || stop "as root: sudo $0 …"');
+    expect(steps).toContain("sudo deploy/proxy-log-clean-install.sh /srv/keepessence/proxy-logs\n");
+    expect(steps).toContain("sudo deploy/proxy-log-clean-install.sh --remove ");
+    for (const path of [SCRIPT, SERVICE, TIMER]) expect(steps, path).toContain(`\`/${path}\``);
+  });
+
+  // Where systemd-analyze is (a Linux with systemd; CI has one): the units as the installer writes them are read by
+  // systemd itself, and it has nothing to say about them. That it would say something is seen on a copy with a key
+  // it does not know; where it says nothing about that either, it cannot read units here and this proves nothing.
+  const hasAnalyze = spawnSync("systemd-analyze", ["--version"]).status === 0;
+  it.skipIf(asRoot || !hasAnalyze)("systemd reads the service and the timer as they are installed, and has nothing to say about either", () => {
+    const top = mkdtempSync(join(tmpdir(), "ke-clean-verify-"));
+    try {
+      const dir = join(top, "proxy-logs");
+      mkdirSync(dir);
+      expect(install("--root", top, dir).status).toBe(0);
+      const verify = (...files: string[]) => {
+        const r = spawnSync("systemd-analyze", ["verify", ...files], { encoding: "utf8", timeout: 60_000 });
+        return `${r.stdout}${r.stderr}`;
+      };
+      const wrong = join(top, "wrong");
+      mkdirSync(wrong);
+      writeFileSync(join(wrong, "keepessence-proxy-log-clean.service"), readFileSync(join(top, SERVICE), "utf8").replace("\nType=oneshot\n", "\nType=oneshot\nMadeUpKey=1\n"));
+      if (!verify(join(wrong, "keepessence-proxy-log-clean.service")).includes("MadeUpKey")) return;
+      expect(verify(join(top, SERVICE), join(top, TIMER))).not.toMatch(/keepessence-proxy-log-clean/);
+    } finally {
+      rmSync(top, { recursive: true, force: true });
+    }
+  });
+
+  // The cleaner itself, on made-up files in a temporary directory: no docker, no proxy. As root it only refuses.
+  it.skipIf(asRoot)(
+    "run for real on made-up files: what is too old goes and what is not stays, byte for byte, in files rolled off and in access.log; nothing else in the directory is touched",
+    () => {
+      const r = spawnSync("sh", ["deploy/proxy-log-clean-check.sh"], { encoding: "utf8", timeout: 170_000 });
+      const out = `${r.stdout}${r.stderr}`;
+      expect(out).not.toContain("FAIL");
+      expect(r.status, out).toBe(0);
+      const last = r.stdout.trim().split("\n").pop()!;
+      expect(last).toMatch(/^proxy-log-clean-check: all hold, with \S/);
+      // What it checks of access.log needs Linux's /proc/self/fd, as the cleaner does there: CI has it.
+      if (existsSync("/proc/self/fd/0")) {
+        expect(r.stdout.match(/^ok {4}/gm)).toHaveLength(49);
+        expect(last).not.toContain("NOT made");
+      } else {
+        expect(process.env.CI, "CI runs on Linux").toBeFalsy();
+        expect(r.stdout.match(/^ok {4}/gm)).toHaveLength(30);
+        expect(last).toContain("19 checks of access.log were NOT made: there is no /proc/self/fd here");
+      }
+    },
+    180_000,
+  );
 });
 
 describe("deploy/upgrade.sh", () => {

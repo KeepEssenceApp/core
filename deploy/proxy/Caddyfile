@@ -18,6 +18,13 @@
 #     for that. A request with a body, and a POST, PATCH, PUT or DELETE without a body and without that header,
 #     reaches the application once. Both kinds that can arrive twice are safe to repeat here.
 #   - Nothing is cached, rewritten or compressed, and there is no limit on a body or on how long a response takes.
+#   - It writes an access log, one line for each request, to a directory of the host (`log` below, and
+#     deploy/README.md, "代理的访问日志"): when, the status code, the path, the User-Agent, the caller's address as
+#     Cloudflare gives it, and the address the connection came from. No query string, no other header, no body.
+#     The path is written as it was sent only when it is plain; of a path that carries a credential, only the
+#     route's own words; of every other path, one fixed word. The proxy itself deletes a file of the log 11 days
+#     after it was rolled off; a line that is older than 13 x 24 h is taken out by a timer of the host, whatever
+#     the proxy does or does not do (deploy/proxy-log-clean.sh).
 {
 	auto_https off
 	persist_config off
@@ -28,6 +35,18 @@
 		# `x-forwarded-proto` is passed on as it came (the application decides whether to believe it: TRUSTED_PROXY).
 		trusted_proxies static private_ranges
 	}
+	# Caddy's own log: starting, reloading, what went wrong. It goes to the container's output, which docker keeps
+	# (`logs app`). An entry there about a request (one the proxy answered 502 itself, a response that broke off)
+	# would carry that request whole, its address with the query string and its headers: that part, `request`, is
+	# left out. The access log below has the line for it, at the same second, with the status.
+	log default {
+		format filter {
+			wrap json
+			fields {
+				request delete
+			}
+		}
+	}
 }
 
 :8801 {
@@ -36,6 +55,122 @@
 		-Via
 		defer
 	}
+	# The access log: from here. (To switch it off, the lines from this one to "The access log: to here" are taken
+	# out and the proxy is told to load the file again: deploy/README.md, "代理的访问日志".)
+	#
+	# One line for each request answered, in /var/log/caddy/access.log: the directory KE_PROXY_LOG_DIR of the host.
+	# Never in the container's output. A line is put together here, field by field, and holds these six, nothing else:
+	#   ts                when it was answered, UTC, to the millisecond
+	#   status            the status code of the answer
+	#   path              the path that was asked for, exactly as it was sent, when it is plain; otherwise a fixed
+	#                     word. Never the query string, and never a credential: see "What is written as `path`" below
+	#   user_agent        the User-Agent header
+	#   cf_connecting_ip  the Cf-Connecting-IP header: the caller's address, as Cloudflare gives it to the tunnel.
+	#                     Empty when the request has none: it did not come through the tunnel
+	#   peer              the address the connection itself came from: the tunnel's container, or the host's end of
+	#                     the compose network for a request to the port on the host's 127.0.0.1
+	# Everything Caddy would write of a request by itself is deleted under `fields`, `request` as a whole: no query
+	# string, no other request header (Authorization, Cookie, Referer, …), no response header, no method, host, size
+	# or duration. A body is never logged by Caddy.
+	log_append path {vars.ke_logged_path}
+	log_append user_agent {http.request.header.User-Agent}
+	log_append cf_connecting_ip {http.request.header.Cf-Connecting-IP}
+	log_append peer {http.request.remote.host}
+	# What is written as `path`: the path exactly as it was sent, or a fixed word. Nothing in between.
+	#
+	# 1. As it was sent, only when it is plain: it begins with `/`, and between the slashes there are only letters,
+	#    digits and `.` `_` `~` `-`; no segment is empty and none is dots alone (one `/` at the very end may be).
+	#    So no `%`, no `\`, no `//`, no `.` or `..`, no other character. A plain path has one reading: Caddy, which
+	#    decodes a path and then resolves `.` and `..` and takes slashes that follow each other as one, and the
+	#    application, which resolves `.` and `..` first and never decodes an encoded slash, both read it as it
+	#    stands, and the proxy sends it on byte for byte. `as_sent` is given the request's target as it stood in
+	#    the request line, before anything was decoded ({http.request.orig_uri}); what follows the first `?` is
+	#    not looked at; and what is written is the part the expression itself matched.
+	# 2. Every other path is written as the word [not-plain], and nothing of it: one with an encoded character,
+	#    a backslash, an empty or a dot segment, any other character, or the address given whole (GET http://…).
+	#    Of such a path the two readings can differ (/a%2Fb/../c/… is /a/c/… to Caddy and /c/… to the
+	#    application), so no rule here could say what the application will take it for.
+	# 3. Three kinds of address carry a credential in the path itself. Of such a path the line has the route's own
+	#    words and then, in place of everything that follows them, the fixed word [cred]: nothing that is taken
+	#    from what was sent, so not one character of the credential, well-formed or not.
+	#      /c/{secret}.svg                       the address of a calendar picture    -> /c/[cred]
+	#      /v1/device-codes/{code}…              a pairing code                       -> /v1/device-codes/[cred]
+	#      /v1/oauth/requests/{request_id}…      an authorisation request's number    -> /v1/oauth/requests/[cred]
+	#    A path is one of these by how it begins, read the way Caddy reads a path for a matcher, without regard to
+	#    case and with `\` taken for `/`. For a plain path that is the path itself, and the application reads the
+	#    same: a plain path that the application takes for one of the three begins with these words, and is
+	#    written with [cred]. For a path that is not plain these three only put one fixed word in place of
+	#    another (/x/../c/… is written /c/[cred], not [not-plain]).
+	# So what was sent reaches the file through one line only, the second of `route`, and only a plain path that
+	# does not begin as one of the three does. A credential put somewhere else in a plain path (/x/{secret}.svg)
+	# is written as it was sent: the application does not take that address for a credential's, it answers 404
+	# or with the web app's page, never with what the credential opens.
+	# One more address of this kind is one more matcher here and one more line in `route`, the last that fits wins;
+	# deploy/proxy-log-check.sh sends each of them in every spelling and looks for what it sent.
+	@as_sent vars_regexp as_sent {http.request.orig_uri} (?s)^(/|(/\.*[0-9A-Za-z_~-][0-9A-Za-z._~-]*)+/?)(\?.*)?$
+	@cred_calendar path_regexp (?i)^[/\\]+c[/\\]
+	@cred_pairing path_regexp (?i)^[/\\]+v1[/\\]+device-codes[/\\]
+	@cred_authorisation path_regexp (?i)^[/\\]+v1[/\\]+oauth[/\\]+requests[/\\]
+	route {
+		vars ke_logged_path [not-plain]
+		vars @as_sent ke_logged_path {re.as_sent.1}
+		vars @cred_calendar ke_logged_path /c/[cred]
+		vars @cred_pairing ke_logged_path /v1/device-codes/[cred]
+		vars @cred_authorisation ke_logged_path /v1/oauth/requests/[cred]
+	}
+	# Not written: this container's own health check (docker-compose.yml: every 30 s) and the question the upgrade
+	# asks through the proxy, which are /v1/meta asked from the container's own 127.0.0.1. Nobody else connects from
+	# there; /v1/meta asked from anywhere else is written like every other request.
+	@own_check {
+		path /v1/meta
+		remote_ip 127.0.0.1 ::1
+	}
+	log_skip @own_check
+	log {
+		output file /var/log/caddy/access.log {
+			# The file, and each one rolled off it, can be read and written by the user the proxy runs as and nobody
+			# else (root aside).
+			mode 0600
+			# A new file at 00:00 UTC every day (the container's clock is UTC), written to or not; and before that
+			# whenever the file reaches 100 MiB. The one rolled off is named by that moment and by why:
+			# access-2026-12-18T00-00-00.000-time.log, …-size.log.
+			roll_at 00:00
+			roll_size 100MiB
+			# So that no line is kept longer than 14 days while the proxy rolls every day. A rolled-off file is deleted
+			# by the time in its name, the moment it was rolled off, which is later than its last line: at the first
+			# roll, or the first line written after a start, at which that is more than 11 days ago. Its name can be
+			# 11 days old to the millisecond and the next roll is a day later; its first line is a day older than its
+			# name: 11 + 1 + 1 = 13 days at the most. (12d would be 14 days give or take the milliseconds of the
+			# timer.) When a daily roll does not happen, a file holds more than a day and a line in it is kept a day
+			# longer for each roll missed; while the proxy is stopped nothing is deleted. Those are not left to the
+			# proxy: every hour a timer of the host takes out each line that is older than 13 x 24 h, by the line's
+			# own time, whether the proxy runs or not (deploy/proxy-log-clean.sh; deploy/README.md).
+			# And at most 30 of them are kept, the oldest going first: 31 files of 100 MiB, about 3 GiB, is the most
+			# this can take, whatever arrives.
+			roll_keep_for 11d
+			roll_keep 30
+			roll_uncompressed
+		}
+		format filter {
+			wrap json {
+				time_format iso8601
+				message_key ""
+				level_key ""
+				name_key ""
+			}
+			fields {
+				request delete
+				resp_headers delete
+				user_id delete
+				bytes_read delete
+				size delete
+				duration delete
+				err_id delete
+				err_trace delete
+			}
+		}
+	}
+	# The access log: to here.
 	reverse_proxy {
 		# One line, `to core-blue:8801` or `to core-green:8801`, written by deploy/upgrade.sh.
 		import /etc/caddy/upstream
