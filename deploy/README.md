@@ -7,6 +7,11 @@
 | `Dockerfile` | 镜像：Node 26.14.0（`node:26.14.0-bookworm-slim`，有 linux/arm64 和 linux/amd64），三段构建，运行段只有打包结果（服务和迁移、备份、恢复这几条命令）、运行时的四个包和迁移文件 |
 | `docker-compose.yml` | `app`（反向代理，隧道连的就是它）、`core-blue` 和 `core-green`（应用，同一时刻只有一个在服务）、`core`（跑一次性命令和构建用，不随 `up` 启动）、`cloudflared`（隧道，在 `tunnel` 这个 profile 里）。`valkey` 到 M3 再加 |
 | `proxy/Caddyfile` | 代理的全部配置。它旁边的 `proxy/upstream`（一行，现在转给哪个颜色）由 `upgrade.sh` 写，不进仓库 |
+| `proxy-log-check.sh` | 在本机用编的请求核对代理的访问日志：每行只有该有的六样，查询串、请求头、请求体里的东西一样都没进去，路径里的凭据没进去，清理之后没有超龄的行（见“代理的访问日志”）。不碰正在跑的容器 |
+| `proxy-log-clean.sh` | 宿主机上每小时跑一次的清理：访问日志里超过 13×24 小时的行去掉，按每一行自己的时刻。不靠代理 |
+| `proxy-log-clean.service`、`proxy-log-clean.timer` | 跑它的 systemd 服务和定时器（服务是模板，目录和用户由安装脚本填） |
+| `proxy-log-clean-install.sh` | 把上面三样装到宿主机的固定位置、打开定时器；`--remove` 拆掉 |
+| `proxy-log-clean-check.sh` | 在本机用编的文件核对 `proxy-log-clean.sh`，不用 docker |
 | `upgrade.sh` | 第一次启动、升级、回退、改了设置后重读，都是它：起新的 → 等它应答 → 代理切过去 → 停旧的 |
 | `web.sh` | 网页的版本：按 tag 下载并校验一个版本、放进它自己的目录（`fetch`），切到某个版本或退回上一个（`use`，经 `upgrade.sh --web`），列出（`list`），清理（`prune`） |
 | `compose.env.example` | 复制成 `deploy/.env`：compose 自己读的设置（镜像标签、uid、宿主机目录、上限），没有密钥 |
@@ -33,7 +38,7 @@ LIVE=$(deploy/upgrade.sh --live)      # core-blue 或 core-green；每次升级�
 
 - **不是 root。** 容器以 `KE_UID:KE_GID` 运行（compose 的 `user:`），定为 `10001:10001`。这只是一个数字：宿主机上和镜像里都不需要有这个用户，把三个目录 `chown` 给它就行。文件目录的驱动只认属主：uid 对不上，服务拒绝启动，这是要的结果。
 - **根文件系统只读**（`read_only: true`，`/tmp` 是内存盘），去掉全部 capability。库文件不可能误写进容器自己的那一层：没挂上数据目录时服务起不来。
-- **`app` 是反向代理（Caddy，固定在 `caddy:2.11.9-alpine`，有 arm64 版本），不是应用。** 它沿用了应用原来的服务名，所以 Cloudflare 那边的 `http://app:8801` 不用改。它只做一件事：把请求原样转给 `proxy/upstream` 里写的那个颜色。不缓存、不压缩、不改写，对请求体大小和响应时间没有限制；`x-forwarded-proto`、`cf-connecting-ip` 原样带给应用；应用的响应头原样带回（它自己的 `Via` 头去掉了）。同样以 `KE_UID:KE_GID` 运行、根文件系统只读、去掉全部 capability，自己不存任何东西。
+- **`app` 是反向代理（Caddy，固定在 `caddy:2.11.9-alpine`，有 arm64 版本），不是应用。** 它沿用了应用原来的服务名，所以 Cloudflare 那边的 `http://app:8801` 不用改。它只做一件事：把请求原样转给 `proxy/upstream` 里写的那个颜色。不缓存、不压缩、不改写，对请求体大小和响应时间没有限制；`x-forwarded-proto`、`cf-connecting-ip` 原样带给应用；应用的响应头原样带回（它自己的 `Via` 头去掉了）。同样以 `KE_UID:KE_GID` 运行、根文件系统只读、去掉全部 capability；它只往宿主机的一个目录里写访问日志（`KE_PROXY_LOG_DIR`，见“代理的访问日志”），别的什么都不存。
   - **切换时不丢正在处理的请求**：重新加载配置时，已经转给旧应用的请求由旧应用答完，之后到的才去新应用。**但重新加载不是全无痕迹的**：它会关掉调用方连到代理的空闲连接，恰好在那一瞬间沿着已有连接发到的请求会被断开。调用方看到的是连接被关（不是 5xx），应用没收到这个请求，所以不会有执行了一半的写入；调用方重发即可。复核时故意连着重新加载 40 次，33,722 个请求里断了 39 个，大约每次重新加载一个；本机后来的走查里 7 次重新加载断了 9 个，最多的一次 4 个（6 个调用方，每个答完 15 毫秒内就在同一条连接上发下一个，这是最容易撞上的发法），每次库里的条数都和答了 201 的条数相等。一次升级只重新加载一次。隧道（`cloudflared`）碰到这种断开会不会自己重发，没有量过。
   - **应用连不上时把请求按住**：每 250 毫秒重连一次，最多 90 秒（Cloudflare 那边 100 秒放弃），连上了就照常转过去，调用方只是多等了一会儿；90 秒还连不上才回 502。
   - **代理自己的重试只管“没连上”**（`lb_retry_match` 配成不匹配任何请求）。**交给了应用之后，还有一种情况会发第二遍**：请求是沿着代理和应用之间一条用过的连接发出去的，应用收下之后一个字节没回就断了连接（应用被杀、崩了）。这时代理底下的 HTTP 库会把**不带请求体的 `GET`、`HEAD`、`OPTIONS`**，以及**不带请求体、但带着 `Idempotency-Key` 的任何请求**在新连接上重发一次，这是库的行为，Caddy 没有开关。**不带请求体也不带 `Idempotency-Key` 的 `POST`、`PATCH`、`PUT`、`DELETE`（归档、标记、删除这一类）不会重发，带请求体的不管什么方法都不会重发**：应用只收到一次，调用方得到 502。会重发的那两类重复执行都无害：`GET` 不改数据；带 `Idempotency-Key` 的接口本来就按这个键去重（同一个键答同一个结果），客户端只在这类接口上带它。所以没有把代理和应用之间的连接改成一次一用。正常的停止不走到这一步：应用收到停止信号后把手上的请求答完才关连接（见下）。
@@ -50,7 +55,7 @@ LIVE=$(deploy/upgrade.sh --live)      # core-blue 或 core-green；每次升级�
 
   文件目录是数据目录下的 `files/`，没有单独挂一个：恢复命令写出来的就是这个布局（一个目录里放 `core.sqlite` 和 `files/`），覆盖恢复时要整个换掉 `files/`，它是挂载点的话换不了。以后文件要放到另一块盘上，就把那块盘挂在宿主机的 `KE_DATA_DIR/files` 上。数据目录要在区分大小写的文件系统上。
 - **上限**：应用的每个容器内存 2g、1.5 个 CPU、512 个进程（升级时两个并排跑几秒，各有各的上限）；代理 256m、0.5 个 CPU；`cloudflared` 256m、0.5 个 CPU。这六个数在 `deploy/.env` 里可改。
-- **日志**：`json-file`，每个文件 10m，留 5 个。
+- **日志**：`json-file`，每个文件 10m，留 5 个。这是 docker 留的容器输出（`$C logs …`）；代理的访问日志不在这里，在它自己的目录里（见“代理的访问日志”）。
 - **答了 4xx、5xx 的请求，日志里各有一行**：`request failed <时间> <方法> <路径> <状态码> code=<错误码> device=<设备 id> client=<哪一类客户端>`，比如 `request failed 2026-12-05T03:10:00.123Z POST /v1/items 400 code=idempotency_key_required device=dev_… client=shortcut`。错误码是契约里那份固定名单中的一个（`bad_request`、`not_found`、`idempotency_key_required`、`too_large`……），和应答里 `error.code` 是同一个值；应答里 `error.message` 那句话不写。不是核心自己那种错误应答的（OAuth、JSON-RPC 的错误，网页里没有的文件）是 `code=-`。路径是路由的写法（参数写成 `{id}`、`{secret}`），不是实际的地址；没有路由接的地址（拼错的、多一段的），只有路由自己写法里出现过的固定词（`v1`、`items`、`device-codes`、`admin`……）照写，其余每一段都写成 `{}`，不管它像不像单词；方法不对（405）的写那条路由的写法。不写查询串、请求头、请求和应答的内容、凭据、邮箱、来源地址；没认出设备时是 `device=- client=-`。**401 和 429 不逐条写**，按分钟计数，那一分钟有的话写一行：`requests refused 2026-12-05T03:10Z 401 x 12 (POST /v1/items x 10, GET /v1/status x 2); 429 x 3 (…)`（每个状态码点名最多 10 种请求，其余合成 `other`）。**没带设备凭据的 4xx**（没有的地址、不对的方法、不合格的内容——谁都打得出来）每分钟只逐条写前 20 条，那一分钟其余的并进这一行，按状态码计数（`404 x 13371 (GET /{} x 13371)`）；认出了设备的 4xx 和所有 5xx 照旧每条都写。每个进程各记各的；进程停下时把没满一分钟的那一段也写出来。查某台设备为什么存不进去：`$C logs $LIVE | grep 'request failed' | grep <设备 id>`。
 - **`restart: unless-stopped`**：崩了、机器重启后自己起来；`$C stop` 停掉的不会自己起来。
 - **应用怎么停。** 收到停止信号（`$C stop`、升级、机器关机）后：不再接新连接；正在答的请求答完，响应里带 `Connection: close`；答完的这条连接，和没人在用的连接（上面没有还没写完的响应，也没有正在到的请求）一样，是告诉对方到此为止：应用关掉自己这一边，对方把还在路上的读完、关掉它那一边，这条连接才算没了（响应「写完」指最后一个字节交给了系统，不是代码里说了「结束」；信号之前就开始答、没来得及带 `Connection: close` 的响应，写完后 0.1 秒内这样告诉对方）；**10 秒后还没答完的请求、还没把答复读完的调用方被断开**，日志里各有一行说有几个（`deploy/app.env` 里的 `STOP_REQUESTS_MS` 可改，单位毫秒）；然后等后台的活（模型调用、已经开始的定时任务）做完，关库，退出码 0（刚存入、还在等 `SAVE_HOLD_SECONDS` 那几秒的链接不等：等待随信号结束，网页留给下一个进程的每分钟任务去读）。**任务的执行者**（`JOBS=1` 时才有；现在还没有任何一种任务）从收到信号那一刻起和上面几步同时停：不再取新任务，手上的任务有 5 秒（`STOP_JOBS_MS`，总是小于 `STOP_REQUESTS_MS`，设得不小于它时取它的一半）做完，到点还没做完的把租约放回、不算失败，由下一个进程接着做，不等处理函数返回；所以任务不会把停止拖长。compose 给容器 40 秒（`stop_grace_period`），到时还没退出就强杀。**升级时旧应用是在代理切走之后才停的，这 10 秒只关系到切走那一刻还没答完的请求**：一个跨过升级、此后超过 13 秒（切走后等的 3 秒加这 10 秒）还没传完的上传会被断开，调用方重传。`baf1e5c` 和它之前的镜像没有这一段：对方一直在用的连接它会一直等，直到 40 秒后被强杀。**手动 `$C stop $LIVE` 和升级不一样**：这时代理还指着它，它关掉空闲连接的那一刻，代理正沿着这条连接发过来的带请求体的请求会回 502（本机每秒两三百个请求时：走查里停 20 次碰到 1 个，复核时停 10 次碰到 4 个，那 4 个都是写入、都没有进库）；之后到的请求被代理按住，等 `$C start $LIVE`。
@@ -88,11 +93,11 @@ git() { docker run --rm --user "$(stat -c %u:%g .)" -e HOME=/tmp -v "$PWD":"$PWD
 ## 第一次部署
 
 ```sh
-# 1 三个目录，属于容器运行用的 uid（10001:10001，样例 deploy/.env 里已经是这个数；宿主机上不用建用户）。
-#   web-releases 下面一个网页版本一个目录（见“网页”一节）
-sudo mkdir -p /srv/keepessence/{data,web-releases,backups}
-sudo chown 10001:10001 /srv/keepessence/{data,web-releases,backups}
-sudo chmod 700 /srv/keepessence/{data,web-releases,backups}
+# 1 四个目录，属于容器运行用的 uid（10001:10001，样例 deploy/.env 里已经是这个数；宿主机上不用建用户）。
+#   web-releases 下面一个网页版本一个目录（见“网页”一节）；proxy-logs 是代理的访问日志（见“代理的访问日志”）
+sudo mkdir -p /srv/keepessence/{data,web-releases,backups,proxy-logs}
+sudo chown 10001:10001 /srv/keepessence/{data,web-releases,backups,proxy-logs}
+sudo chmod 700 /srv/keepessence/{data,web-releases,backups,proxy-logs}
 
 # 2 代码：main 上指定的那个提交。宿主机上没有 git 的，cd 之后先定义“宿主机上没有 git 时”的那个函数
 sudo install -d -o "$(id -u)" -g "$(id -g)" /srv/keepessence/app
@@ -101,8 +106,9 @@ git clone https://github.com/KeepEssenceApp/core.git .
 git checkout --detach <提交>
 
 # 3 三个 env 文件
-cp deploy/compose.env.example deploy/.env                 # 填 KE_TAG（见下）和三个目录；KE_UID、KE_GID 已经是 10001。
-                                                          # KE_WEB_DIR 填 /srv/keepessence/web-releases/<tag>：第 5 步备的那个版本
+cp deploy/compose.env.example deploy/.env                 # 填 KE_TAG（见下）和四个目录；KE_UID、KE_GID 已经是 10001。
+                                                          # KE_WEB_DIR 填 /srv/keepessence/web-releases/<tag>：第 5 步备的那个版本；
+                                                          # KE_PROXY_LOG_DIR 填 /srv/keepessence/proxy-logs
 cp deploy/app.env.example deploy/app.env                  # 填应用的设置和密钥
 chmod 600 deploy/app.env
 git rev-parse --short HEAD                                # 这个值填进 KE_TAG
@@ -120,7 +126,7 @@ $C ps                                                     # app 和 core-blue，
 $C logs core-blue                                         # 头几行：跑了哪些迁移、读了多少个网页文件、监听地址
 ```
 
-宿主机上的 `data`、`web`、`backups` 三个目录要属于这个 uid（10001）、权限 700。服务器上不需要单独的 `files` 目录：上传的文件在 `data/files/` 下，由服务自己建。
+宿主机上的 `data`、`web`、`backups` 三个目录和代理的日志目录 `proxy-logs` 要属于这个 uid（10001）、权限 700。服务器上不需要单独的 `files` 目录：上传的文件在 `data/files/` 下，由服务自己建。
 
 第 6 步之前先定数据目录里有什么：空的，见“从空库起步”；要带着 V1 的数据，先按“带着 V1 的数据启动”把库放进去。
 
@@ -429,7 +435,7 @@ $C ps; $C logs --tail 20 $(deploy/upgrade.sh --live)
 | docker 不肯建、或不肯起新的容器（`deploy/.env` 里的目录不在、镜像不在、限额不对、网络出错） | 脚本以 docker 的原话结束，退出码不是 0。旧的一直在服务，代理没动 | **停任何东西之前**先让 docker 把新的容器建出来（不启动）。建不出来（目录不在、镜像不在、限额不对都在这一步）：到此结束，退出码 1，什么都没停、没改，旧的一直在服务。建得出来、启动时才被拒绝：同上一行，原来的镜像在新颜色上接手。**原来的镜像在新颜色上也起不来**：代理切回旧颜色，旧颜色的容器原样起回来；这中间被按住的那几个请求回 502，之后的照常；`deploy/.env` 一行没变，退出码 1，改对之后再跑同一条命令。脚本说“起回来了、在应答”之前，要经代理问到一次 200（容器里在应答还不算：旧颜色停着的时候代理找不到它的名字，它回来之后代理可能还要十来秒才连得上）；等到时限还问不到，就以 `NOTHING SERVES` 结束 |
 | 设了 `KE_UPGRADE_WAIT=N` | 等 N 秒 | 从新的启动算起等 N 秒，不再管 90 秒：给已知要跑很久的迁移用。按住超过 90 秒的请求回 502，新的起不来时原来的镜像接手也在 90 秒之后 |
 
-- **代理不肯切（`caddy reload` 被拒，多半是 `proxy/Caddyfile` 被改坏了）：什么都没变。** 脚本把 `proxy/upstream` 写回代理实际指着的那个颜色再结束，退出码 1：`--live`、下一次升级和代理下次启动读到的都还是对的。`--stop-first` 在这一步时还什么都没停；重叠切换在这一步时新颜色已经起来了，脚本把它停掉，旧颜色一直在服务。修好 `Caddyfile`（`$C exec app caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile`）后重跑同一条命令。
+- **代理不肯切（`caddy reload` 被拒，多半是 `proxy/Caddyfile` 被改坏了）：什么都没变。** 脚本把 `proxy/upstream` 写回代理实际指着的那个颜色再结束，退出码 1：`--live`、下一次升级和代理下次启动读到的都还是对的。`--stop-first` 在这一步时还什么都没停；重叠切换在这一步时新颜色已经起来了，脚本把它停掉，旧颜色一直在服务。修好 `Caddyfile`（`$C exec app caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile`）后重跑同一条命令。**另一种原因：代理的容器是在有访问日志之前建的。** 这时 `$C logs --tail 5 app` 里是 `opening log writer … mkdir /var/log/caddy: read-only file system`：新的 `Caddyfile` 要往日志目录里写，而这个容器没有挂它。照“代理的访问日志”里“在已经在跑的部署上打开”做一遍（建目录、`.env` 加一行、重建代理），再重跑同一条命令。
 - **`proxy/upstream` 写不进去（`deploy/proxy` 对运行脚本的用户不可写、盘满）：当作没切成，什么都不停。** 脚本不让代理重读，文件还是原来那一行，结束时说 `the proxy was not moved: …/deploy/proxy/upstream could not be written`，退出码 1。`--stop-first` 在这一步时还什么都没停；重叠切换时新颜色已经起来了，脚本把它停掉，旧颜色一直在服务；迁布局的那一次 `app` 还没停。把目录的写权限或磁盘空间弄好之后重跑同一条命令。（出错往回切的路上写不回去时，结尾照实说代理还在哪个颜色上。）
 - **升级没成时新颜色的容器。** 只建出来、从没启动过的（`created`：`--stop-first` 开头那一步建的，或者 docker 拒绝启动的）脚本结束前删掉，`$C ps -a` 里不会多出一个说不清来历的容器；启动过又起不来的留着、停着，日志在 `COMPOSE_PROFILES=blue,green $C logs core-<颜色>` 里，下一次升级时被重建。
 - **为什么新增的迁移可以重叠。** 新进程启动时跑迁移，这时旧进程还在同一个库上服务：旧代码不认识新表、新列、新索引，但也不受它们妨碍；之后几秒里新旧代码都读写这个库。重建表的迁移不行：旧代码会在表被换掉的中途读写它。**迁移只许新增**是现在的规矩，所以平时都走重叠切换；`--stop-first` 留给破例的那一次。
@@ -473,7 +479,7 @@ $C ps
 
 `upgrade.sh` 认得出旧布局（`app` 的容器跑的是 `keepessence-core:…`），这一次它按下面的顺序做：
 
-0. **先核对，这时旧的还在服务。** 新镜像在不在；让 docker 把 `core-blue` 的容器建出来、不启动（`deploy/.env` 里的三个目录有一个不在，docker 在这一步就拒绝）；把代理的镜像跑一次、读一遍 `proxy/Caddyfile`（镜像不在本机又拉不下来、配置读不通，都在这一步）。哪一样不成，脚本到此结束，退出码 1，**什么都没停**。
+0. **先核对，这时旧的还在服务。** 新镜像在不在；让 docker 把 `core-blue` 的容器建出来、不启动（`deploy/.env` 里的三个目录有一个不在，docker 在这一步就拒绝）；把代理的镜像跑一次、读一遍 `proxy/Caddyfile`（镜像不在本机又拉不下来、配置读不通，都在这一步；代理的日志目录也在这一步查：`KE_PROXY_LOG_DIR` 指的目录不在，docker 拒绝，目录不属于 `KE_UID`，代理打不开日志文件，所以迁之前先建好目录、在 `.env` 里写上这一行，见“代理的访问日志”）。哪一样不成，脚本到此结束，退出码 1，**什么都没停**。
 1. 停旧的应用容器，**最多等 10 秒，到点强杀**（`KE_UPGRADE_LEGACY_STOP` 可改）。**中断从这里开始。** 旧镜像收到停止信号后不再接新连接，但对方一直在用的连接它会一直服务下去、等不到空闲，自己退不出来（见“容器是怎么跑的”里的“应用怎么停”）；compose 文件给的是 40 秒，这一步不用它，否则连不上的这一段可能长达 41 秒。被强杀时还在答的请求会被断开，在跑的后台活（模型调用）中断、下一轮定时任务重做；库是完整的。强杀线上旧镜像时，正在处理的带 `Idempotency-Key` 的请求可能留下一个“处理中”的键，同一个键七天内重试得到 409，所以**迁布局要在没人用的时候做**。
 2. 在 `app` 这个名字上起代理（旧容器这时被换掉），指向还没起来的 `core-blue`。**连不上的中断到这里结束**：从这一刻起到的请求被代理按住。
 3. 起 `core-blue`（新镜像，启动时补跑迁移），等它应答；被按住的请求放行。
@@ -504,7 +510,8 @@ $C up -d app                                              # 旧的 compose 文�
 LIVE=$(deploy/upgrade.sh --live)   # 正在服务的那个：core-blue 或 core-green
 $C logs -f --tail 100 $LIVE        # 应用的日志，跟着看
 $C logs --since 1h $LIVE           # 最近一小时
-$C logs --tail 50 app              # 代理的日志（连不上应用、重新加载配置都在这里）
+$C logs --tail 50 app              # 代理自己的话（连不上应用、重新加载配置都在这里）；每个请求一行的访问日志不在这里，
+                                   # 在 KE_PROXY_LOG_DIR 里，要 sudo 才读得到：见“代理的访问日志”
 $C ps                              # 状态和健康：app、正在服务的颜色、开着的话还有 cloudflared
 $C ps -a                           # 连同上次升级停下来的那个颜色（Exited）
 $C exec $LIVE sh                   # 进正在跑的应用容器（非 root，根文件系统只读）
@@ -522,6 +529,238 @@ deploy/web.sh use <tag>            # 换网页的版本（或退回上一个）�
 - 改了 `deploy/.env` 里的上限、目录之后同样：`deploy/upgrade.sh`。网页的目录（`KE_WEB_DIR`）不手改，由 `deploy/web.sh use` 经 `upgrade.sh --web` 写。
 - **不要 `$C restart app`、不要单独停代理**，除非就是要断开：代理一停，正在处理的请求全断，新的连不上。改了 `proxy/Caddyfile`（跟着代码来的）不用重启它，下一次 `deploy/upgrade.sh` 会让它重新加载。
 - 只停应用再起（`$C stop $LIVE`、`$C start $LIVE`、`$C restart $LIVE`）时避开整点前后一两分钟：整点那一刻没有应用在跑，这一小时的清理任务就跳过、不补，下一个整点会跑。`deploy/upgrade.sh` 的重叠切换没有这个问题。
+
+## 代理的访问日志
+
+代理（`app`）把每个应答过的请求记一行，写在宿主机的一个目录里：`deploy/.env` 的 `KE_PROXY_LOG_DIR`（下面写作 `/srv/keepessence/proxy-logs`），容器里是 `/var/log/caddy`。配置都在 `proxy/Caddyfile` 的两行标记之间（`# The access log: from here` 到 `# The access log: to here`）。
+
+**一行里有六样，没有别的。** 下面这一行是编的请求留下的：
+
+```
+{"ts":"2026-12-17T23:23:00.774Z","status":200,"peer":"192.168.148.4","cf_connecting_ip":"203.0.113.77","user_agent":"ke-proxy-log-check/1 (made up)","path":"/v1/items"}
+```
+
+| 字段 | 是什么 |
+|---|---|
+| `ts` | 应答的时刻，UTC，到毫秒 |
+| `status` | 应答的状态码。应用连不上、代理自己答的 502 也是这样一行 |
+| `path` | 请求的路径。**规整的照送来的原样写**，一个字节不差；**不规整的整条写成固定的 `[not-plain]`**；**路径里带凭据的**写路由自己的那几个字，后面换成固定的 `[cred]`（都见下）。**没有查询串**：`?` 和它后面的都不写 |
+| `user_agent` | `User-Agent` 头 |
+| `cf_connecting_ip` | `Cf-Connecting-IP` 头的值：Cloudflare 告诉隧道的调用方地址。请求没带这个头时是空串 |
+| `peer` | 这条连接的对端地址：隧道的容器在 compose 网络里的地址；从宿主机的 `127.0.0.1:8801` 来的请求，是宿主机在这个网络上的那一头 |
+
+- **不记**：查询串、请求体、`Authorization`、`Cookie`、`Referer` 和其余所有请求头、应答头（`Set-Cookie`）、方法、主机名、大小、耗时。做法不是把不要的一样一样挑出去：Caddy 自己那一份请求记录（`request`，地址连查询串、全部请求头都在里面）整个删掉，上面六样是点名加进去的（`log_append`）。
+- **来源看 `cf_connecting_ip`，不是隧道的地址**；隧道的地址另记在 `peer` 里。**这个头可信，只因为对外的入口只有隧道**：Cloudflare 那一头总是把它写成自己看到的调用方地址，调用方自己带来的不算数。不经隧道的请求（宿主机上打 `127.0.0.1:8801`，compose 网络里别的容器）带什么代理就记什么，没带就是空串；这样的行认得出来：`peer` 不是隧道那个容器的地址（`docker inspect` 看 `cloudflared` 的地址）。同一个头来了两个时，两个值用逗号连着记。
+- **代理自己的健康检查不记**（每 30 秒一次，一天 2,880 行）。跳过的只有“从容器自己的 `127.0.0.1` 来的 `/v1/meta`”：健康检查，和 `upgrade.sh` 经代理问的那一句。别人连不到那个地址；从别处来的 `/v1/meta`（宿主机上的 `curl`、隧道来的）照记。
+- **路径只有两种写法：送来的原样，或者一个固定的词。中间没有别的。**
+  - **规整的路径照原样写。** 规整是指：以 `/` 开头；两个斜杠之间只有字母、数字和 `.` `_` `~` `-`；没有空的段，没有全是点的段（`.`、`..`）；最末可以有一个 `/`。也就是没有 `%`、没有 `\`、没有 `//`、没有 `.` 和 `..` 段、没有别的字符。看的是请求行里的原文（还什么都没解码的时候），`?` 和它后面的不看。`/.well-known/…`、`/.env` 这样以点开头的段是规整的：它不全是点。
+  - **不规整的，整条写成 `[not-plain]`，原文一个字符都不写。** 带 `%` 编码的、带 `\` 的、有空段或点段的、有别的字符的、请求行里给了整个地址的（`GET http://…`），都是。
+  - **为什么这样分。** 代理和应用读路径的办法不一样：Caddy 给匹配器的路径是先解码、再去掉 `.` 和 `..` 段、连着的斜杠并成一个；应用是先去掉 `.` 和 `..` 段，`%2F` 不解码，空段留着。`/a%2Fb/../c/{secret}.svg` 在 Caddy 眼里是 `/a/c/…`，在应用眼里是 `/c/…`，应用照样答出图片；`/c//../{secret}.svg` 一个 `%` 都没有，也是一样。不规整的路径两边可以读得不一样，代理这边就没有哪条规则说得准应用会把它当成什么。规整的路径只有一种读法：没有可解码的，没有可去掉的段，没有可合并的斜杠，两边读到的都是它本身，代理也一个字节不改地转给应用。所以“应用认、代理认不出”的写法不是靠一种一种列出来堵的：那样的写法必定不规整，不规整的不写。
+  - **代价（cto 在 core#189 上定的）**：日志里看不到怪路径长什么样，只看得到来过一个不规整的请求（时刻、状态码、来源、`User-Agent` 都在）。契约里的路径、网页的路由、静态文件的名字都是规整的，正常的客户端落不到这个词上。会带编码的正当路径只有一种：手工输入、中间带空格或分隔符的设备短码（`/v1/device-codes/ABC%20DEF`），它在下面第二类里，本来就写成 `/v1/device-codes/[cred]`。
+- **路径里带凭据的，凭据不写。** 有三类地址，路径本身就带着凭据。这样的路径，日志里只有路由自己的那几个字，凭据的位置和它后面的全部换成固定的 `[cred]`：写下的是 `Caddyfile` 里的一个常量，不是从请求里取出来再变的（不截短、不哈希），所以送来的东西一个字符都不落盘，写得对不对都一样。规则是 cto 在 core#189 上定的（评论 c7825210806）：路径里带凭据的段一律遮。
+
+  | 路径 | 路径里是什么 | 多久失效 | 单凭它能做什么 | 日志里写成 |
+  |---|---|---|---|---|
+  | `/c/{secret}.svg` | 日历图片地址里的那一段（32 个随机字符） | 没有期限：用户换地址、关掉图片，或账户停用，才失效 | 不用登录就看得到这个用户的日历图（哪天存了多少） | `/c/[cred]` |
+  | `/v1/device-codes/{code}`，以及它后面的 `/request`、`/approve`、`/deny` | 接入新设备时的短码（6 个字符） | 10 分钟（快捷指令申请“只存入”的是 60 分钟）；批准、拒绝只能各一次 | 什么都做不了：查结果还要请求头里的另一个密钥，看、批准、拒绝要一台已登录的管理设备 | `/v1/device-codes/[cred]` |
+  | `/v1/oauth/requests/{request_id}`，以及 `/decision` | 一次授权申请的编号（`req_` 加 32 个随机字符） | 10 分钟；决定只能一次 | 什么都做不了：要一台已登录的管理设备 | `/v1/oauth/requests/[cred]` |
+
+  - **按开头认，不按样子认**：路径的开头是这三处之一，后面跟的不管是什么，整段换掉。没有 `.svg` 的、后面多一段的、特别长的、大小写不对的，一样换；所以后面是 `/approve` 还是 `/deny`，日志里看不出来。
+  - **认的是 Caddy 给匹配器的那个路径**（解码一次，`.` 和 `..` 段去掉，连着的斜杠并成一个），再加上不分大小写、`\` 当 `/`。规整的路径上这就是路径本身，应用读到的也是它：应用当成这三类之一的规整路径，开头必定是这几个字，写成 `[cred]`。不规整的路径上，这三条只是把一个固定的词换成另一个（`/x/../c/…`、`/%63/…`、`//c/…` 写成 `/c/[cred]`，不是 `[not-plain]`），写下的仍然是常量。
+  - **送来的东西只经一行落盘**：`route` 里的第二行，只有规整、又不是从这三处开头的路径走得到；其余写下的全是 `Caddyfile` 里的常量。路径里写着 Caddy 占位词的（`{http.request.header.Authorization}`）不规整，写成 `[not-plain]`，不会被换成它指的东西。
+  - **其余规整的路径照原样写**，包括开头像而不带凭据的：`/v1/device-codes`（申请一个短码）、`/c`、`/calendar/2026-12`。带 id 的路径（条目、笔记、文件、设备、助手；`/admin/users/{id}` 里的账户 id）都是随机的编号，每一条还要凭据，路径里没有邮箱。上传、下载地址（`/v1/uploads/{id}`、`/v1/downloads/{id}`）的签名在查询串里；OAuth 的 `code`、`state`、`client_secret` 在查询串和请求体里；网页上批准设备、授权的两个页面（`/approve?code=…`、`/authorize?request=…`）的码也在查询串里：都不进日志。
+  - **拦不住的只有一种**：凭据被写在规整的路径里、又不在这三处开头后面的地方：`/x/{secret}.svg`、`/{secret}.svg`、`/v1/devices/{code}`。这不是应用认的地址：应用答的是网页的壳或 404，不是那个凭据开得到的东西（本机对着真的应用试过）；只有已经拿着凭据的人才发得出来，日志照原样写。同一个道理，`User-Agent` 里写什么就记什么。
+  - **再多一类这样的地址时**：`Caddyfile` 里多一个匹配器、`route` 里多一行，`proxy-log-check.sh` 里多一组编的请求，这张表多一行。`test-node/deploy.test.ts` 有一条用例对着契约查：路径参数的名字是凭据的（`secret`、`code`、`token`、`key`、`request_id` 之类），没有规则管着就红。
+- **文件和权限**：目录 700，属主 `KE_UID:KE_GID`（10001:10001）；`access.log` 和每一个轮转出来的文件都是 600、属主 10001。读得到的只有跑代理的那个用户和 root，在宿主机上看要 `sudo`。
+- **按天轮转**：每天 00:00 UTC 换一个新文件（容器里的钟是 UTC；悉尼夏令时的 11:00，冬令时的 10:00），这一天有没有请求都换；当天的文件满 100 MiB 时也换。换下来的文件名里是换的时刻和原因：`access-2026-12-18T00-00-00.000-time.log`（到点），`…-size.log`（满了），里面是它换下来之前那一天的请求。不压缩。**到点的那一下，代理得在跑，并且这次起来之后已经写过至少一行**（到点换的定时器是写第一行的时候才起的，健康检查不写行）：不然那一天不换，过后也不补，那天的行和下一天的在同一个文件里。本机两种都量过。
+- **任何一行不留过 14 天，靠两层。**
+  - **第一层，代理自己：每天都换的时候，一行留 11 到 13 天。** Caddy 不看行的时刻，删的是整个文件，按文件名里的时刻（它换下来的那一刻，比它最后一行晚）：每次轮转时，以及代理起来之后写第一行时，名字里的时刻超过 11 天的文件被删掉（`roll_keep_for 11d`）。本机量过：看的是名字，不是文件的修改时间；差一分钟不到 11 天的留着，过了一分钟的删；不轮转、不写行的时候什么都不删。算下来：文件里最老的一行比文件名早一天；名字刚好 11 天的那一次轮转可能差几毫秒没删它，要等下一天的轮转：11 + 1 + 1 = 最多 13 天（外加定时器的几毫秒），离 14 天还有一天。`12d` 会是 14 天上下差定时器的几毫秒，守不死，所以是 `11d`。
+  - **这一层有三种情况守不住**，因为代理只在自己轮转、写行的时候删文件：
+    1. **有一天没换成**（上面那两种原因）。那个文件里就不止一天的行，名字却是后来换下来的那一刻：同一个文件每少换一次，里面最老的一行多留一天。连着少换两次，15 天。所以不要在 00:00 UTC（悉尼 11:00，冬令时 10:00）前后重建或重启代理；重建、重启之后发一个请求（`curl -sI -o /dev/null http://127.0.0.1:8801/`），定时器就起来了。
+    2. **代理停着的那段时间**。换下来的文件和 `access.log` 原样留着，停几天就多留几天。
+    3. **访问日志关掉之后**（“关掉”一节），或者代理退回到没有访问日志的提交之后。不再轮转，也就不再删。
+  - **第二层，宿主机上的定时清理：每小时一次，超过 13×24 小时的行去掉，按每一行自己的 `ts`。** 它不靠代理，上面三种情况都由它兜住（cto 在 core#189 上定的：评论 c7826397048、c7826535623）。装、拆、它做什么，见“宿主机上的定时清理”。最坏是 13 天加 1 小时（两次运行之间），再加 systemd 允许自己晚的至多 1 分钟和一次运行的几秒：离 14×24 小时还有将近 23 小时。
+  - **还会留过 14 天的，只有这一层没在跑、又赶上第一层守不住的时候**：
+    1. **宿主机本身停机**超过大约 23 小时。停机的时候清不了；开机后定时器先补跑一次（`Persistent=true`），不等下一个整点。
+    2. **定时器被拆掉、被停用，或者每一次运行都失败**，持续超过大约 23 小时。怎么看见：见“宿主机上的定时清理”里的“看它在不在跑”。
+- **最多占多少盘**：换下来的文件最多留 30 个，再多就先删最旧的，不满 11 天也删：最多 31 个 100 MiB 的文件，约 3 GiB，来多少请求都是这个数。一行 200 到 300 字节：一天 10 万个请求约 25 MB，12 天约 300 MB。12 天里的请求要多到装满 30 个文件（一千两百万个上下），最旧的才会不满 11 天就没了。
+- **盘满了，代理照常应答**：写不进去的行就丢了，请求不受影响。每丢一行，代理自己的输出（`$C logs app`）里有一行 `write error: write /var/log/caddy/access.log: no space left on device`，里面没有请求的内容。
+- **只在这台机器上。** 不发到任何地方；不在备份里：备份命令只拷 `core.sqlite` 和 `files/`，写进 `KE_BACKUP_DIR`，日志目录不在这两个目录里，备份用的容器也没有挂它。**日志目录不要放进 `KE_DATA_DIR`、`KE_BACKUP_DIR` 或检出目录**；宿主机上另有整盘的、或整个 `/srv/keepessence` 的拷贝或同步时，把它排除掉。
+- **docker 留的那一份容器输出里没有访问日志的行**（`$C logs app`；`json-file`，10m × 5）。那里是代理自己的话：启动、重新加载、出了什么错。代理自己答 502 时（应用连不上）在那里写的那一行错误，原先带着整个请求（地址连查询串、请求头，来源地址也在里面）；现在不带了（`Caddyfile` 开头的 `log default`），那个请求在访问日志里有它的一行，同一秒，状态码 502。
+- **改 `output file` 里的数（几点换、多大换、留几天、留几个），重新加载不生效**，要重启代理（`$C restart app`，或重建）：Caddy 对同一个输出文件的设置只在打开它的时候读一次。重启有中断，见下。
+
+### 在已经在跑的部署上打开（只做一次）
+
+新的挂载只有重建代理的容器才有，**重建有一下中断**；别的步骤都不碰正在跑的东西。
+
+```sh
+cd /srv/keepessence/app
+# 1 日志目录：在数据目录、备份目录、检出目录之外；属于容器的 uid，700
+sudo install -d -o 10001 -g 10001 -m 700 /srv/keepessence/proxy-logs
+# 2 deploy/.env 加一行（以这个文件属主的身份；文件末尾原来要有换行）。**在换到带这项改动的提交之前加**：旧的
+#   compose 文件不读它，不碍事；换过去之后还没有这一行的话，$C up、$C run、$C config 都停在
+#   “required variable KE_PROXY_LOG_DIR is missing a value”，定时备份（$C run … backup.mjs）也在其中
+printf 'KE_PROXY_LOG_DIR=/srv/keepessence/proxy-logs\n' >> deploy/.env
+# 3 换到带这项改动的提交（宿主机上没有 git 的，先定义“宿主机上没有 git 时”的那个函数）。应用的镜像这时不用动
+git fetch origin
+git checkout --detach <提交>
+# 4 先核对，三条都不碰正在跑的容器
+$C config -q && echo ok                                   # compose 文件和 .env 读得通
+sudo stat -c '%a %u:%g %n' "$(sed -n 's/^KE_PROXY_LOG_DIR=//p' deploy/.env | tail -n 1)"
+                                                          # .env 里写的那个目录：必须是 700 10001:10001 /srv/keepessence/proxy-logs
+deploy/proxy-log-check.sh                                 # 编的请求走一遍，最后一行 all hold（半分钟到三分多钟，看机器，见下）
+# 5 重建代理。**中断就是这一下**，挑没人用的时候
+$C up -d --no-deps app
+$C ps app                                                 # (healthy)
+# 6 装上每小时的清理（见“宿主机上的定时清理”）。不碰容器，没有中断
+sudo deploy/proxy-log-clean-install.sh /srv/keepessence/proxy-logs
+```
+
+- **只上这一项、应用不换的，到第 6 步为止。** 连应用一起升级的，第 6 步之后照“升级到某个提交”接着做（构建、`deploy/upgrade.sh $TAG`）。
+- **第 5 步的中断**：旧的代理容器停下、新的起来之间，`app:8801` 没有东西在听。本机量了三次（每秒 50 个请求，各用各的连接）：0.26 到 0.28 秒，各有 11 到 13 个请求没连上（连接被拒，或 `app` 这个名字查不到），没有 5xx，其余的都答了。服务器上没量过；隧道那一侧也没量过：这段时间里隧道连不上代理，调用方看到的应当是 Cloudflare 自己的 502 页。旧的代理收到停止信号后把手上的请求答完才退，compose 最多给它 10 秒，到点强杀：那时还没答完的（大的上传、长连接）被断开，这一种没有量过。重建之后 docker 留的旧容器输出也跟着没了。
+- **第 4 步的 `stat` 不能省。** `.env` 里写的目录不存在时，第 5 步被 docker 拒绝（`bind source path does not exist`），原来的代理没被动过，照旧服务，改对那一行再来。**目录在、但不属于 10001 时（比如只 `sudo mkdir` 了）第 5 步会成功，而新的代理起不来**：它打不开日志文件（`$C logs app` 里是 `open /var/log/caddy/access.log: permission denied`），容器反复重启，这期间什么都不通。处理：`sudo chown 10001:10001 /srv/keepessence/proxy-logs && sudo chmod 700 /srv/keepessence/proxy-logs`，容器下一次重启就起来了（本机 5 秒之内），不用别的命令。
+- **跳过第 5 步直接 `deploy/upgrade.sh`**：新颜色起来之后代理不肯重新加载（它的容器没有挂日志目录），脚本把新颜色停掉、以 `nothing was changed` 结束，旧的一直在服务。见“升级到某个提交”里“代理不肯切”那一条。
+- 第一次部署、另起一套演练实例时，目录和 `.env` 的这一行已经在各自的步骤里。第一次部署启动之后做这里的第 6 步；演练实例不装（定时清理只管线上的那一个目录，演练的日志目录在演练结束时整个删掉）。
+
+### 宿主机上的定时清理
+
+每小时一次，把访问日志目录里超过 13×24 小时的行去掉，按每一行自己的 `ts`。它**和代理是两回事**：代理在跑、停着、访问日志关掉了、代理退回到没有访问日志的提交，它都照样清；关掉访问日志、回退代理都不会停掉它。**要拆它是单独的一步**（下面）。不另起宿主机上的 cron。
+
+**装上**（宿主机上，在检出目录里；日志目录已经有了之后）：
+
+```sh
+cd /srv/keepessence/app
+# 1 先看一眼，只数不改：打印一行数，退出码 0（脚本从标准输入读，所以检出目录不用让 10001 读得到）
+sudo setpriv --reuid=10001 --regid=10001 --clear-groups sh -s -- --dry-run /srv/keepessence/proxy-logs < deploy/proxy-log-clean.sh
+# 2 装上，当场跑一次，打开定时器（现在起，以及每次开机）。这一次跑拒绝或失败的话：说出来，退出码 1，定时器不开
+#   （三个文件留着：改对之后重跑这一步，或者 --remove）
+sudo deploy/proxy-log-clean-install.sh /srv/keepessence/proxy-logs
+# 3 看
+systemctl list-timers keepessence-proxy-log-clean.timer --no-pager              # NEXT 是下一个整点
+sudo journalctl -u keepessence-proxy-log-clean.service -n 3 --no-pager          # 刚才那一次的一行数
+```
+
+- 第 2 步写三个文件，别的不动：`/usr/local/lib/keepessence/proxy-log-clean.sh`（脚本的一份拷贝）、`/etc/systemd/system/keepessence-proxy-log-clean.service`（目录、目录属主的 uid 和 gid 写死在里面）、`/etc/systemd/system/keepessence-proxy-log-clean.timer`。装好之后**不读检出目录，也不读 `deploy/.env`**：脚本或目录改了，重跑一次第 2 步（跑几次结果都一样）。
+- 它拒绝的目录：不是绝对路径的、不存在的、是链接的、属于 root 的（日志目录属于代理的用户，清理也以那个用户跑）、名字里有字母数字和 `. _ - /` 之外的字符的。
+
+**拆掉**：
+
+```sh
+sudo deploy/proxy-log-clean-install.sh --remove           # 停用定时器，删掉那三个文件；日志目录原样不动
+systemctl list-unit-files 'keepessence*' --no-pager       # 0 unit files listed
+```
+
+拆掉之后没有东西再按行清理：“任何一行不留过 14 天”只剩代理自己的那一层，和它守不住的三种情况。
+
+**看它在不在跑**（部署之后看一次；觉得不对的时候再看）：
+
+```sh
+systemctl is-enabled keepessence-proxy-log-clean.timer    # enabled
+systemctl is-active keepessence-proxy-log-clean.timer     # active
+systemctl list-timers keepessence-proxy-log-clean.timer --no-pager              # LAST 在一小时之内，NEXT 是下一个整点
+systemctl is-failed keepessence-proxy-log-clean.service   # 不是 failed（上一次运行拒绝或失败了，这里是 failed）
+sudo journalctl -u keepessence-proxy-log-clean.service --since -3h --no-pager   # 每小时一行数；拒绝、失败时是原因
+# 整个目录里最老一行的时刻（只打印这一个时刻）：不早于 13 天零 1 小时之前
+sudo sh -c 'cat /srv/keepessence/proxy-logs/access*.log | grep -o "^ *{\"ts\":\"[0-9T:.-]*Z" | tr -d " " | cut -c8- | sort | head -n 1'
+```
+
+- 每次运行在 journal 里留一行，只有数，没有日志里的任何一行：
+
+  ```
+  proxy-log-clean: /srv/keepessence/proxy-logs: lines older than 312 h: this run has removed 5 from 14 rolled-off files (0 deleted whole, 2 written anew) and blanked 40 in access.log; not blanked: 0 that were not as read; 1196 lines kept, 0 blank lines skipped, 0 other names left alone
+  ```
+
+  312 小时就是 13×24。`not blanked` 后面的数是这一次没盖成、留给下一个小时的行（盖之前再读，和判的时候不一样了）：连着几个小时都不是 0 才需要看。
+- **一次运行拒绝（退出码 2，什么都没改）或没做完（退出码 1），这个服务就是 `failed`**，`systemctl --failed` 列得出它，journal 里有原因。定时器不受影响，下一个整点照样再跑。拒绝的原因都是环境不对：目录不在了、不属于它跑的那个用户了、缺工具。
+- **宿主机停机的时候清不了**，开机后先补跑一次。这是已知的边界：停机超过大约 23 小时，停机之前已经满 13 天的行会过 14 天，到开机后的那一次补跑为止。
+
+**它做什么。**
+
+- **只碰那一个目录里代理自己的文件名**：`access.log`，换下来的 `access-<时刻>-time.log`、`access-<时刻>-size.log`（同一毫秒有两个时带 `_1`、`_2`），和它自己的临时文件 `.proxy-log-clean.*`。别的名字不读不写，链接不跟，子目录不进。日志目录里别留拷贝（`.bak`、`.gz` 等），清理脚本不碰，要留就挪出目录、用完删（cto 在 core#189 上定的：评论 c7831555635）。
+- **换下来的文件**（代理不会再写它）：所有行都超龄，删整个文件；只有一部分超龄，把留下的行写进同一个目录里的临时文件，再改名换掉原来的。
+- **`access.log` 一律当作代理正在写。** 它不问 docker，也不看别的进程（有意的：它只够得着那一个目录），所以分不清代理在不在跑；分不清就按在写处理，判断错了也不出事。超龄的行在原地用等长的空格盖掉，行尾留着：文件的长度不变，后面每个字节都不挪位置，代理的下一行落在它本来要落的地方。盖之前把那几行再读一遍，和判超龄时读到的不是同一些字节就不盖，留给下一个小时。文件只打开一次，读和写都走这一个描述符：这期间代理把它换下来了，写的仍然是读的那个文件，新的 `access.log` 不碰。
+- **为什么不截短、不改名**（本机量的）：代理对启动时已经在的文件带 `O_APPEND` 打开，对它自己在轮转时新建的文件不带。不带的时候，从外面截短文件，代理的下一行前面会是一段 NUL；从外面追加的行会被代理的下一行盖掉。原地等长盖掉在两种状态下都不丢行、不留洞（各在代理写着 600 个请求的时候量过）。
+- **空白行不算一行**（只有空格的、空的）：跳过，不计数，不连带别的行；换下来的文件重写时去掉。行前面的空格也不算行的一部分。
+- **读不出时刻的行**（写了一半的、乱的）跟它前面那条有时刻的行走；在文件里第一条有时刻的行之前的，跟那一条走；整个文件没有一行读得出时刻的，按文件自己的修改时间。
+- **`access.log` 的最后一行没有写完**（代理被打断在一行中间）：和别的行一样判。超龄就盖掉它现有的字节，不补行尾；盖之前从它开头读到文件末尾，文件长了或变了就不盖。代理接着写的那一行跟在这些空格后面、在同一行上，按它自己的时刻算。
+- **带 NUL 的行**（文件被从外面截短过、宿主机掉过电，可能留下）：`access.log` 里跟所在的行一起判、一起盖；换下来的文件重写时把 NUL 去掉。
+- **一次运行被打断在一行中间**（被杀、掉电），留下的是前面一段空格、后面那一行的尾巴。以空格开头、空格后面又不是一条有时刻的行的，就是这种：下一次运行当超龄的去掉。正在盖行的时候它不理会 `HUP`、`INT`、`TERM`：服务被停的时候，盖完手上的再退（systemd 等它，默认最多 90 秒，到点强杀；真被杀在一行中间的，就是前面说的那种，下一次运行收拾）。
+- **以日志属主的身份跑（10001），不是 root**；以 root 跑它拒绝。服务里整个文件系统对它只读，只有那一个目录可写；没有网络，没有设备，`/tmp` 是它自己的。服务用 `setpriv` 按编号换成那个用户（代理的用户在宿主机的用户库里没有条目，systemd 自己的 `User=` 要有条目才行），换完之后脚本手里没有任何特权。
+- **它还拒绝**（退出码 2）：目录是 `/` 或紧挨着 `/` 的、是系统目录的（`/etc`、`/usr`、`/var/log` 之类）、路径写法不规整的（`//`、`/./`、`/../`、末尾有 `/`）。
+- **需要的东西**：POSIX 的 `sh`，`awk`（要有 `fflush`），`tr`、`dd`、`tail`、`head`、`cksum`、`wc`、`find`、`ls`、`id`、`date`、`rm`、`mv`，Linux 的 `/proc/self/fd`；宿主机上还要 systemd 和 `/usr/bin/setpriv`（util-linux 里的）。没有只有 GNU 才有的写法。核对用的是 dash 0.5.12 和 mawk 1.3.4（2020、2024、2025 三个打包日期），另有 gawk 5.2.1 和 busybox 1.37（它的 ash 和 awk，代理镜像里的那一套）；macOS 的 `sh` 和 `awk` 只核对了换下来的文件那一半（那里没有 `/proc/self/fd`）。
+
+### 确认它在工作
+
+**日志的内容不要贴到任何工单、聊天里。** 下面几条只打印数：
+
+```sh
+sudo ls -ln /srv/keepessence/proxy-logs                   # access.log 是 -rw------- 10001 10001；轮转出来的也是
+sudo stat -c '%a %u:%g' /srv/keepessence/proxy-logs       # 700 10001:10001
+sudo wc -l < /srv/keepessence/proxy-logs/access.log       # 行数（清理盖掉的行是空白行，也数在里面）；过一会儿再看，在涨
+# 不是“恰好那六样”的行有几行：应当是 0。空白行不算行，行前面的空格不算行的一部分
+sudo grep -v '^ *$' /srv/keepessence/proxy-logs/access.log | sed 's/^ *//' | grep -c -v -E '^\{"ts":"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z","status":[0-9]{3},"peer":"[0-9a-f.:]+","cf_connecting_ip":"[0-9a-f.:,]*","user_agent":"([^"\\]|\\.)*","path":"([^"\\]|\\.)*"\}$'
+$C logs app 2>&1 | grep -c '"path":'                      # docker 留的容器输出里的访问日志行：0
+sudo grep -c -F '[cred]"}' /srv/keepessence/proxy-logs/access.log        # 带凭据的路径、写成了占位的行数（有人用日历图片、接设备、授权时才有）
+sudo grep -c -F '"path":"[not-plain]"}' /srv/keepessence/proxy-logs/access.log    # 不规整的路径有几个（正常的客户端发不出来；扫描的会有）
+# 开头是那三处、后面却不是占位的行：应当是 0
+sudo grep -c -i -E '"path":"/+(c|v1/+device-codes|v1/+oauth/+requests)/+[^"[]' /srv/keepessence/proxy-logs/access.log
+```
+
+### 一行留过了头的时候
+
+只在定时清理没在跑的时候才会有（宿主机停过一天上下；定时器被拆了、停用了，或者一直失败）。先看每个文件里第一条有时刻的行。下面这一条只打印文件名和那个时刻，行里别的不打印：
+
+```sh
+sudo sh -c 'for f in /srv/keepessence/proxy-logs/access*.log; do echo "$f $(grep -m 1 -o "^ *{\"ts\":\"[0-9T:.-]*Z" "$f" | tr -d " " | cut -c8-)"; done'
+```
+
+- 有哪个文件的那个时刻早于 13 天零 1 小时之前：清理没在跑。照“宿主机上的定时清理”里“看它在不在跑”找原因；定时器在而服务 `failed` 的，journal 里有那一行原因，改对之后 `sudo systemctl start keepessence-proxy-log-clean.service` 当场跑一次，再看一遍。
+- 定时器被拆掉了的：重装（“装上”的第 2 步，它当场跑一次）。
+- 一时装不回去的：手工跑一次同一个脚本，`sudo setpriv --reuid=10001 --regid=10001 --clear-groups sh -s -- /srv/keepessence/proxy-logs < deploy/proxy-log-clean.sh`；或者整个不留，用“关掉”里的 `find … -delete`。
+
+### 关掉
+
+**只关日志，不动容器**（一次重新加载，没有重建的那种中断）：把 `proxy/Caddyfile` 里两行标记之间的都删掉，让代理重读。
+
+```sh
+cd /srv/keepessence/app
+sed -i '/# The access log: from here/,/# The access log: to here/d' deploy/proxy/Caddyfile
+$C exec -T app caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile     # Valid configuration
+$C exec -T app caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
+sudo wc -l < /srv/keepessence/proxy-logs/access.log       # 之后不再涨
+sudo find /srv/keepessence/proxy-logs -name 'access*.log' -delete                   # 已经写下的不留时。留着的话见下面第一条
+```
+
+- **关掉之后代理不再轮转，也不再删文件；宿主机上的定时清理照旧每小时按行清**（它不看代理）：已经写下的行各自满 13×24 小时后被去掉，换下来的文件清空了就删，`access.log` 最后剩下的是一个只有空白行的文件。不留就用上面最后一条当场删。**关掉访问日志不会拆掉定时清理**；要拆是另一步（“宿主机上的定时清理”里的“拆掉”），访问日志只是关着、目录还在的时候不用拆。
+- 重新加载会关掉调用方连到代理的空闲连接（“容器是怎么跑的”里说的那一种，一次约一个请求被断开）。
+- 这样关掉之后，检出目录里 `deploy/proxy/Caddyfile` 有一处本地改动：下一次 `git checkout` 到别的提交之前先 `git checkout -- deploy/proxy/Caddyfile`（这会把日志带回来，下一次 `deploy/upgrade.sh` 的重新加载就又开始写）。**要一直关着，另出一个提交把这一段拿掉**，上面只是马上停的办法。
+- 再打开：`git checkout -- deploy/proxy/Caddyfile`，同一条 `caddy reload`。
+- **连挂载一起退掉**：换回没有这项改动的提交（`git checkout --detach <上一个提交>`），`$C up -d --no-deps app` 重建代理（又一次同样的中断）。`.env` 里的 `KE_PROXY_LOG_DIR` 一行留着不碍事。**定时清理和代理的提交无关，退回之后它还在**，目录里已经写下的行照旧每小时按行清。整个都不要了的，按这个顺序：先拆定时清理（`sudo deploy/proxy-log-clean-install.sh --remove`；检出目录里已经没有这个脚本的话，先从带它的提交里取出来，或者照它做的三件事手工做：`sudo systemctl disable --now keepessence-proxy-log-clean.timer`，删掉“装上”里列的三个文件，`sudo systemctl daemon-reload`），再 `sudo rm -rf /srv/keepessence/proxy-logs`。先删目录、不拆定时器的话，服务每小时拒绝一次（目录不在），一直是 `failed`。docker 留的容器输出里，`log default` 那一段也跟着退回去了（502 的那一行又带着整个请求）。
+
+### 本机核对：`deploy/proxy-log-check.sh` 和 `deploy/proxy-log-clean-check.sh`
+
+```sh
+deploy/proxy-log-check.sh            # 每查一样打印一行 ok / FAIL；全过时最后一行 proxy-log-check: all hold，退出码 0。用时看机器，量到的在下面
+deploy/proxy-log-check.sh --show     # 同上，并把编的请求留下的那些行、轮转之后剩下的文件和里面最老一行的天数打印出来
+deploy/proxy-log-clean-check.sh      # 清理脚本自己的核对，不用 docker；全过时最后一行 proxy-log-clean-check: all hold，几秒
+```
+
+- `proxy-log-check.sh` 照 `docker-compose.yml` 起一个代理（同一个镜像、同一个用户、只读的根文件系统、同样的挂载），用的是 `proxy/Caddyfile` 的一份拷贝，后面的“应用”是另一个 Caddy，什么都答 200。拷贝里有两个数不一样：应用连不上时代理把请求按住 2 秒，不是 90 秒，免得“代理自己答 502”的那几个请求各等一分半；日志满 1 MiB 就换，不是 100 MiB，写 1 MiB 就有一次轮转。留几天（`roll_keep_for`）是原样的。清理用的是 `deploy/proxy-log-clean.sh` 本身，以 10001 的身份、在代理的镜像里（busybox）跑。
+- **`proxy-log-check.sh` 用多久，各在哪台机器上量的**（整个脚本，从起到最后一行）：开发机 ms（macOS 上的 Docker，linux/arm64）33 到 36 秒，量了四次；CI（GitHub 的 `ubuntu-latest`）42 秒、43 秒，取自运行 50218006480 和 50218012426 里这一条用例的用时；复核用的 imac 189 秒、191 秒，是 Ke 复核在 core#189 评论 c7831519182 里的读数，不是这里量的。CI 和 imac 的数量在“重新起替身应用之后，先等它经代理答 200 再发请求”这一段加进去之前；ms 的四次里两次在加了之后（都是 33 秒，其中一次是这一条用例在 vitest 里的用时；之前的两次是 35、36 秒，看不出差别）。等的时候每试一次至多 2 秒、歇 1 秒，最多试 30 次。`test-node/deploy.test.ts` 给这个脚本的上限是 420 秒：比量到的最慢的一次（191 秒）的两倍多一点。
+- **每行有什么**：发编的请求：带查询串的；带 `Authorization`、`Cookie`、`Referer` 和一个自己起名的头的；带表单体的 `POST /oauth/token`；不带 `Cf-Connecting-IP` 的；健康检查的那一句；应用停掉之后代理自己答 502 的。这些请求的查询串、请求头、请求体里都带着以 `MADEUP-` 开头的词。查：恰好一个请求一行，健康检查没有；每一行恰好是那六样；`Cf-Connecting-IP` 有值时记的是它，没有时是空串。
+- **路径**：三类带凭据的地址各发一组，凭据是编的（`MADEUP-CALENDAR-SECRET-…` 之类），每组十八到二十九种写法，都是 Caddy 认得出开头的：原样的、带查询串的、`HEAD`、`POST`、请求行里是整个地址的、没有结尾的、后面多一段的、大小写不对的、两个斜杠的、各处用 `%` 编码的（编一次的、编两次的）、带 `.` 和 `..` 的、`\` 的、后面再接 4000 个字符的；应用停掉之后各再发一个（502）。查：每一个都写成了那一类的 `[cred]`。再发 62 个不规整的，每一个该写成什么是一个一个写在脚本里的：从三处开头再用 `..` 退出去的；复核在 core#189 上指出的那九种（`/a%2Fb/../c/{secret}.svg` 一类，应用读成凭据的地址而 Caddy 读不成）；空段加 `..` 的那一族（`/c//../{secret}.svg`、`/v1/device-codes//../{code}`、`/v1//../device-codes/{code}` 等，一个 `%` 都没有）；从 6000 个生成的目标里取的 24 个应用读成凭据地址的；带 `\` 的；两个路径里写着 Caddy 占位词的。查：58 个写成 `[not-plain]`，4 个写成 `[cred]`，没有一个把送来的东西写下来。规整的路径照原样（其中一个把编的凭据放在别处，`/x/{secret}.svg`，照原样写下：这是上面说的拦不住的那一种）。日志里出现过的路径就是该有的那十四种，没有别的。
+- **代理自己留多久**：往日志目录里放编的“往日的文件”，16 天，一天一个，每个文件里的行带着那一天的时刻；再写 1 MiB 的请求，让日志轮转一次。然后把剩下的每个文件的每一行都读一遍，取它的时刻：名字超过 11 天的都删了，差一分钟不到 11 天的还在；一天一个的文件里剩下的行没有超过 13×24 小时的。把 `roll_keep_for` 改回 `14d`，这一条就红。
+- **代理守不住的，清理之后都是 0 行超龄**。清理之前先摆出来：一个装了三天的文件（连着两天没换成）按名字留着，12 行里 4 行超过 13×24 小时；一行 20 天前的、停机之前就在 `access.log` 里的，换下来之后跟着新名字留着；合起来 5 行。然后：
+  1. **代理在写的时候清**，文件是代理在轮转时新建的（读它的打开方式：不带 `O_APPEND`）。把 `access.log` 里 40 行的时刻原地改成 20 天前，一边发 600 个请求一边清三次：换下来的文件里去掉 5 行，`access.log` 里盖掉 40 行；清完整个目录 0 行超龄，三天的那个文件剩 8 行，600 个请求各有一行、各一次，没有 NUL。
+  2. **重启代理之后再来一遍**（这时它带 `O_APPEND` 打开已有的文件）：又 40 行，同样 600 个请求，同样的结果。
+  3. **代理停了 20 天**：停掉代理，`access.log` 的每一行都改成 20 天前，最后再接半行没写完的；另放三个名字 21 到 23 天前的文件。清：三个文件删掉，`access.log` 每一行（连那半行）盖掉，0 行超龄。再把代理起来发 20 个请求：20 行都在，第一行跟在那半行的空格后面，按它自己的时刻读得出；再清一次，什么都不动。
+  4. **访问日志关掉了**（照“关掉”里的 `sed` 和 `caddy reload`；对日志目录来说，和代理退回到没有访问日志的提交是一回事）：代理照常答 200、不再写行。放 11 行超龄的（一个文件 4 行全超、一个文件里 2 行、`access.log` 里 5 行）：清完 0 行超龄，没超龄的 5 行都在。
+- **三处都没有送来的东西**：最后在访问日志、换下来的文件、代理容器自己的输出（docker 留的那一份）三处，分别数每一类编的凭据出现几次：都是 0；换下来的文件里，那一类的占位是该有的行数。`MADEUP` 在整个日志目录和容器输出里一次都没有。容器自己的输出里没有访问日志的行。目录 700，日志和换下来的文件 600，属主 10001。
+- 全过时是 64 行 `ok`。故意改坏十二种，每一种都红（本机各试过）：清理脚本什么都不做（等于定时器没装）；清理的阈值改成 14×24；`Caddyfile` 换回上一版的遮盖规则；`route` 的第一行写 Caddy 读出来的路径而不是固定的词；让 `%` 算规整；让全是点的段算规整；让空段算规整；三条 `[cred]` 规则各去掉一条；去掉不分大小写；`roll_keep_for` 改成 `14d`。
+- `proxy-log-clean-check.sh` 不起代理：在临时目录里摆编的日志文件，跑清理脚本，把剩下的东西逐字节和该有的比。哪一行超龄它用另一种办法说（行里的字），不靠脚本自己的算法。49 行 `ok`：换下来的文件 18 样（全超龄的删、部分超龄的重写、空白行、读不出时刻的行跟谁走、没有时刻的文件按修改时间、NUL、别的时区、被打断的运行留下的半行、不是代理的名字和链接不碰、`--dry-run` 什么都不改）；`access.log` 19 样（原地等长盖掉、文件长度和 inode 不变、带 NUL 的行、没写完的最后一行、代理接着写的那一行、6000 行里隔一行盖一行、在忽略 `SIGPIPE` 的情况下启动（systemd 默认这样起服务）也只打印那一行数、盖之前再读发现变了就不盖、读和写之间文件被换下来、被 `TERM` 时盖完手上的、链接不跟）；拒绝的 12 样。`access.log` 那 19 样要 Linux 的 `/proc/self/fd`：macOS 上只跑另外 30 样，最后一行说明少了哪些。`AWK=gawk`、`SH=dash` 可以指定用哪个 awk、哪个 shell。
+- `test-node/deploy.test.ts` 里有用例就是跑这两个脚本：`proxy-log-check.sh` 在有 docker 的机器上（CI 在内）每次都跑，没有 docker 的地方跳过；`proxy-log-clean-check.sh` 每次都跑。
+- **它们起的东西都是自己的**：另一个 compose 项目名，临时目录里的拷贝，编的 `.env`，docker 挑的宿主机端口，一个卷当日志目录。不读也不写 `deploy/.env`、`deploy/proxy/upstream` 和线上的日志目录，不碰正在跑的容器；结束时（不管怎么结束）把起的都删掉。里面没有真的地址、账号和凭据（`203.0.113.77` 是留给文档用的地址段）。
+- **换代理镜像的版本、改 `log` 那一段、改遮盖规则、改清理脚本之后都要重跑。** “每行只有那六样”靠的是把 Caddy 自己写的字段删掉；新版本要是多写了一个字段，这里会红。
 
 ## 在同一个镜像里跑一次性的命令
 
@@ -617,6 +856,8 @@ docker image rm keepessence-core:test
 
 这个镜像里没有 `curl`，所以 `test-node/deploy.test.ts` 里要真的下载一个包的 8 条（名字以 `fetch:` 开头的）在这里被跳过，测不到；`deploy/web.sh fetch` 本来也是在宿主机上跑的，这 8 条在有 `curl` 的机器上跑（开发机、CI）。不为它往镜像里装 `curl`。
 
+这里的测试是以 root 跑的，所以定时清理的三条（把三个文件装到 `--root` 下面、`systemd-analyze`、跑 `deploy/proxy-log-clean-check.sh`）也被跳过：清理脚本拒绝以 root 跑。它们在开发机和 CI 上跑（都不是 root）。
+
 ## 正式切换：打开隧道
 
 隧道是在 Cloudflare 一侧管理的那种（只有一个令牌，这里没有配置文件）。在 Cloudflare 的隧道设置里把公开主机名指到服务 `http://app:8801`。
@@ -643,6 +884,7 @@ $C stop cloudflared                                       # 关掉对外的入�
 | 检出目录（`deploy/.env`、`deploy/app.env`、`proxy/upstream`、升级的锁都在它里面） | `/srv/keepessence/app` | `/srv/keepessence-drill/app` |
 | compose 项目名（容器名和网络名的前缀） | `keepessence`（compose 文件里的 `name:`） | `keepessence-drill`（演练的 `deploy/.env` 里的 `COMPOSE_PROJECT_NAME`） |
 | 三个目录 | `/srv/keepessence/{data,web,backups}` | `/srv/keepessence-drill/{data,web,backups}` |
+| 代理的访问日志 | `/srv/keepessence/proxy-logs` | `/srv/keepessence-drill/proxy-logs` |
 | 网页的版本目录 | `/srv/keepessence/web-releases` | `/srv/keepessence-drill/web-releases` |
 | 宿主机端口 | `127.0.0.1:8801` | `127.0.0.1:8811`（演练的 `deploy/.env` 里的 `KE_PORT`） |
 | 隧道 | 线上的隧道和主机名 | 另建的一条隧道、它自己的令牌、测试主机名 |
@@ -654,10 +896,10 @@ $C stop cloudflared                                       # 关掉对外的入�
 `$C` 里是相对路径，`deploy/upgrade.sh` 也按它自己所在的目录找文件：**在哪个检出目录里执行，管的就是哪一套。** 每条命令之前看一眼 `pwd`；演练期间不要用绝对路径调另一套的 `upgrade.sh`。
 
 ```sh
-# 1 演练自己的三个目录；网页拷线上现在服务的那一份（deploy/.env 的 KE_WEB_DIR 指的目录；-a 连属主一起带过来）
-sudo mkdir -p /srv/keepessence-drill/{data,web,backups}
-sudo chown 10001:10001 /srv/keepessence-drill/{data,web,backups}
-sudo chmod 700 /srv/keepessence-drill/{data,web,backups}
+# 1 演练自己的三个目录和它自己的代理日志目录；网页拷线上现在服务的那一份（deploy/.env 的 KE_WEB_DIR 指的目录；-a 连属主一起带过来）
+sudo mkdir -p /srv/keepessence-drill/{data,web,backups,proxy-logs}
+sudo chown 10001:10001 /srv/keepessence-drill/{data,web,backups,proxy-logs}
+sudo chmod 700 /srv/keepessence-drill/{data,web,backups,proxy-logs}
 sudo cp -a "$(sed -n 's/^KE_WEB_DIR=//p' /srv/keepessence/app/deploy/.env)/." /srv/keepessence-drill/web/
 
 # 2 演练自己的检出目录，停在演练起步的那个提交上（要演练迁布局，就是线上现在跑的那个提交）
@@ -672,11 +914,12 @@ cp deploy/compose.env.example deploy/.env
 #   KE_DATA_DIR=/srv/keepessence-drill/data     三个目录都是演练的
 #   KE_WEB_DIR=/srv/keepessence-drill/web
 #   KE_BACKUP_DIR=/srv/keepessence-drill/backups
+#   KE_PROXY_LOG_DIR=/srv/keepessence-drill/proxy-logs   演练的代理写它自己的日志，不写线上的那个目录
 #   KE_PORT=8811
 #   COMPOSE_PROJECT_NAME=keepessence-drill      样例里没有这一行，加上
 cp deploy/app.env.example deploy/app.env && chmod 600 deploy/app.env       # 怎么填见下
 C="docker compose -f deploy/docker-compose.yml --env-file deploy/.env"
-$C config | grep -E '^name:|published:|source: /'     # 必须是 name: keepessence-drill、8811、三个 /srv/keepessence-drill/… 目录
+$C config | grep -E '^name:|published:|source: /'     # 必须是 name: keepessence-drill、8811、四个 /srv/keepessence-drill/… 目录
 $C ps -a                                              # 必须是空的。列出了线上的容器：项目名没生效，停手
 
 # 4 数据。空库：什么都不用做（见“从空库起步”）。要线上数据的一份拷贝：
@@ -809,8 +1052,23 @@ docker 不肯建、不肯起新容器时的退路在 `fe345e7` 上走了一遍�
 
 停止流程的测试在 `test-node/stop.test.ts`：6 个调用方在各自的连接上不停地发，同时发 SIGTERM，进程不等到 `STOP_REQUESTS_MS` 的切断就自己退出（输出里没有切断时打的那两种行；计时只作兜底，信号后 8 秒内）、退出码 0、答了 201 的条数等于库里的条数（三遍）；一个发了一半就不动的请求在 `STOP_REQUESTS_MS` 到点时被断开，退出码仍是 0；信号到的时候还在收的请求照常答完，响应带 `Connection: close`。core#159 之后多了两组：一个 `end()` 过、字节还没写完的响应不会被停止截短（`WEB_DIR` 里 64 MB 的文件，调用方读到响应头就停，信号后一秒多再接着读，收齐、退出码 0；一直不读的等到 `STOP_REQUESTS_MS` 被断开，有切断那一行；3 100 000 字节的下载信号后慢读，收齐），被告知结束的连接要等对方读完、关掉才算没了（对方不关的等满，另有一行），告知之后才发来的请求不处理，请求头到了一半的请求照常答完，停止开始之后才开始答的响应（带 `Connection: close`）同样等对方读完（64 MB 的收齐；不再读的到 `STOP_REQUESTS_MS` 被断开，响应没写完和写完了的各打各的那一行）；最后一组是两条纯 Node 的用例，看着 `close()` 还是通过 server 实例上的 `closeIdleConnections` 来关空闲连接、带 `Connection: close` 的响应写完之后还是通过连接的 `destroySoon` 来关连接。这些在改之前的代码上哪几条红、红在哪，见 `docs/pitfalls.md`「停服务不截短还没写完的响应」。最前面的这三条在改之前的代码（`ddf2cbc`）上实测 16 遍（macOS，Node 26.14.0）：第一条每遍跑三次、共 48 次，红 14 次（进程一直不退，到用例 20 秒的超时；另外 34 次进程自己退了，整条用例 0.2 到 3.4 秒跑完，8 秒的兜底不拦它们，16 遍里有 6 遍三次全绿）；第二条 16 遍都红（没有切断，进程不退，到超时）；第三条 16 遍都红（响应不带 `Connection: close`）。带着任务停的测试在 `test-node/job-runner-process.test.ts`：处理函数挂住不动时，进程在信号之后 5 秒出头退出、退出码 0，那个任务的租约被放回、失败次数没变。
 
+代理的访问日志（“代理的访问日志”）在本机核对过（macOS 上的 Docker，linux/arm64，`caddy:2.11.9-alpine`，compose 文件和 `proxy/Caddyfile` 原样，另起项目名，请求都是编的）：
+
+- `deploy/proxy-log-check.sh` 全过，那一节里列的每一样（64 行 `ok`）。`deploy/proxy-log-clean-check.sh` 全过（49 行 `ok`）：dash 加 mawk 1.3.4（2020、2024、2025 三个打包日期各一遍）、dash 加 gawk 5.2.1、busybox 1.37 的 ash 和 awk；以 root 跑时它只查“拒绝”这一样；macOS 的 `sh` 和 `awk` 上 30 行，`access.log` 的 19 样没有跑。
+- 轮转：把 `roll_at` 改成两分钟之后的一个时刻，到点（没有请求）`access.log` 换成 `access-…-time.log` 和一个新的空文件，都是 600、属主 10001；把 `roll_size` 改成 1 MiB，写满时换出 `…-size.log`，换的前后一行不少。到点的时候代理停着、过了点才起来的：不补换，停之前的行和起来之后的行在同一个 `access.log` 里。起来之后一行都没写过的代理，到点也不换（留着起来之前的那一行，到点之后的请求接着写在同一个文件里）；对照的那一个起来之后写过一行，到点、没有请求，换了。
+- 到期：`roll_keep_for 11d` 原样，日志目录里放五个编的文件：名字是 11 天差 90 秒之前的、11 天过 90 秒之前的、12 天之前的、20 天之前的（修改时间是现在），和一个名字 5 天之前、修改时间 30 天之前的。代理起来、还没有请求的 4 秒里一个都没删；第一个请求写下之后，11 天过 90 秒的、12 天的、20 天的没了，11 天差 90 秒的和名字 5 天的那个还在：按名字，不按修改时间；起来之后写第一行时就删，不用等轮转。个数（头一版的配置上量的，`roll_keep 30` 没有变）：放 35 个都不满两天的，轮转之后留下 30 个，最旧的先没。
+- 路径，两种读法的对照。本机起真的应用（从带着 core#190 的树上构建出来的服务，临时的数据目录，一个编的账户，应用自己发的日历图片密钥和设备短码，一个编的授权申请编号，一个编的网页目录），把 6000 个不同的请求目标按原样（裸的套接字）经代理发出去：原样的 3 个，点名的 14 个，带点开头的段的 16 个，凭据放在别处的 9 个，从原样的一步一步变出来的 4158 个，拿路径的零件随机拼的 1800 个。代理后面先放一个只做“应用怎么读地址”这一件事的读取器（用的就是应用自己的那几段代码），再放真的应用。一次运行的数：320 个规整，5680 个不规整；70 个在进到任何处理之前就被答了 400（坏的 `%`），没有行。写下的路径不是固定词的有 216 行：全部规整，和送来的逐字节相同，应用读到的也是同一个串，没有一个是那三类开头的。应用读成那三类开头的有 1568 个：1251 个写成 `[cred]`，317 个写成 `[not-plain]`，没有别的写法，没有一行带着凭据。真的应用当成凭据的路由处理了的有 957 个（答出图片的 290 个，短码那条路由的 278 个，授权申请那条的 389 个）：写下的全部是固定的词。照原样写下、里面有凭据的 211 行都是“凭据放在别处的规整路径”，应用答的是网页的壳（166）、404（44）、405（1），没有一个被当成凭据的路由。同样的目标发给上一版的规则：应用读成那三类、行里却带着凭据的有 207 个，都在新规则写成 `[not-plain]` 的那 317 个里。复核在 core#189 上指出的那些写法和空段加 `..` 的那一族，真的应用都答了（图片，或那条路由自己的 200、401），上一版的规则把凭据写了下来，现在都是 `[not-plain]`。
+- core#190（路径里有以点开头的段，答 404，不答网页的壳）和访问日志没有关系，量过：带着它的应用和它之前的应用，各用同一份数据的一份拷贝（认同样的凭据），在同一个 `Caddyfile` 后面收同一批 6000 个目标。答得不一样的有 113 个，全部是从网页的壳变成 404，全部是应用读出来带点开头的段的；没有一个被哪一版当成凭据的路由（两版都是 957 个，逐个相同）；两边的日志逐行相同。规整而带点开头的段的目标 47 个：43 个照原样写，4 个在那三处开头的后面、写成 `[cred]`。“规整”不用为点开头的段另加一句：`.env` 这样的段不全是点，两边读到的都是它本身。
+- 定时清理为什么是原地盖掉，量出来的：代理对启动时已经在的 `access.log` 带 `O_APPEND` 打开，对它在轮转时自己新建的不带。不带的时候，从外面追加的一行被代理的下一行盖掉了（之后找不到）；从外面把文件截短，代理的下一行前面是一段 NUL（那一次是 946,068 个字节）。原地等长盖掉，两种状态下各在代理写着 1500 个请求的时候做：一行不少，没有 NUL。
+- 定时清理的服务和定时器，在以 systemd 为 PID 1 的容器里装过、跑过（systemd 257 和 262；日志目录属于一个在用户库里没有条目的 uid，文件都是编的）。安装脚本装上三个文件，当场的那一次运行在 journal 里留下那一行数，目录里超龄的行是 0，没超龄的逐字节还在；跑着的进程是那个 uid，没有附加组，没有任何 capability，那一个目录和它自己的 `/tmp` 之外哪里都写不了（它旁边的目录、`/home`、`/etc`、`/var/lib`、`/run`、`/dev/shm` 各试过），没有网络。目录改给 root 之后的那一次运行拒绝，服务是 `failed`，`systemctl --failed` 列得出，定时器照旧开着。第一次运行失败的安装不开定时器，原来开着的也停掉。把 systemd 记下的上次运行时刻往回拨两小时再启动定时器，服务当场跑了一次（`Persistent`）。`--remove` 之后三个文件和记下的那个时刻都没了，日志目录逐字节没变；正在盖 1000 段行的时候 `--remove`，它盖完才退，没有一行停在中间。`systemd-analyze verify` 对装出来的两个文件没有话说（255、257、262；对照：多写一个它不认识的键，它说得出来）。量出来之后改了的两处：`User=` 给的是编号、用户库里又没有条目时，服务起不来（217/USER），所以用 `setpriv`；systemd 默认让服务忽略 `SIGPIPE`，脚本里读够就走的管道会往 journal 里写 `Broken pipe`，所以服务里有 `IgnoreSIGPIPE=no`，脚本自己也不让它出声。
+- 盘满：日志目录是一个 64 KiB 的内存盘，写满之后的请求照样 200（60 个里 60 个），多出来的行没有写下，容器的输出里是 `write error … no space left on device`。
+- 重建代理（“在已经在跑的部署上打开”的第 5 步）的中断量了三次，数在那一节里。`.env` 里的目录不存在时重建被 docker 拒绝，原来的代理照旧服务；目录属于 root 时新的代理反复重启、什么都不通，把目录改给 10001 之后它自己起来。只靠重新加载关掉再打开：关掉之后行数不再变，打开之后接着写。代理的容器没有挂日志目录时，重新加载被拒（`mkdir /var/log/caddy: read-only file system`），照旧服务。改了 `roll_size` 之后重新加载，文件照旧长过了新的上限；重启容器之后才按新的数换。
+- docker 留的容器输出：`main` 的配置上，代理自己答的 502 那一行带着请求的地址连查询串和请求头（编的请求）；现在的配置上同样的请求，那一行里没有 `request`，访问日志里有它的一行。
+
 没有核对过的：
 
+- **代理的访问日志在服务器上的样子。** 本机的 `Cf-Connecting-IP` 是请求自己带的，没有经过隧道：经隧道来的请求这个头是不是每个都有、`peer` 里隧道容器的地址是什么样，要在服务器上看。Linux 上从宿主机 `127.0.0.1:8801` 来的请求 `peer` 是什么（本机是 compose 网络的网关地址）没有看过。没有真的跨过一次 00:00 UTC，也没有真的等过 11 天、14 天（上面是改了时刻、用名字里带着旧时刻的文件看的）。重建代理的那一下，隧道一侧的调用方看到什么、`cloudflared` 多久连上新的容器，没有量过。
+- **定时清理在服务器上的样子。** 没有在真的宿主机上装过。定时器到整点自己触发、重启之后先补跑一次（`Persistent`），都只在容器里看过（以 systemd 为 PID 1 的容器；补跑是把 systemd 记下的上次运行时刻往回拨、再启动定时器看的，重启的是容器，不是一台机器）。服务器上要有的东西没有在服务器上核对：POSIX 的 `sh`（核对用的是 dash）、有 `fflush` 的 `awk`（核对用的是 mawk 1.3.4）、`/usr/bin/setpriv`、`/proc/self/fd`、认得服务文件里那些选项的 systemd、日志目录属于代理的用户而不是 root。部署时装上之后看一次定时器的状态，再读一次日志里最老一行的时刻（“看它在不在跑”）。
 - **不停机升级在服务器上的样子。** 上面是在 x86_64 的开发机上、没有隧道的情况下走的。没有核对：`caddy:2.11.9-alpine` 在 arm64 上跑（镜像有 arm64 版本）；`cloudflared` 连着的时候把 `app` 换成代理，它是不是下一次连接就连到代理、中间会不会被 compose 连带重启（脚本用的是 `--no-deps`，按文档不会）；`upgrade.sh` 发现隧道的容器在、往 `COMPOSE_PROFILES` 里加 `tunnel` 的那一步；隧道发来的 `cf-connecting-ip` 经代理后原样到达应用（代理不改请求头，本机只验了 `x-forwarded-proto`）。第一次在服务器上做之前，先 `$C config -q` 看配置能解析，做完按“看日志、进容器、停和起”里的命令看一遍。
 - **跨过整点的重叠切换**（整点的认领）只在测试里验过，没有在容器里等到一个真的整点。
 - **带着真的迁移的升级。** 走的几次新旧镜像的迁移文件相同。重叠切换时新进程跑新增的迁移、旧进程同时在写，以及 `--stop-first` 时迁移跑得久、请求被按住接近 90 秒，都没有实际跑过。

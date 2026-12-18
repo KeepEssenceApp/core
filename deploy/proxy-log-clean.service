@@ -1,0 +1,49 @@
+# One run of deploy/proxy-log-clean.sh on the host: every line of the proxy's access log that is older than
+# 13 x 24 h is taken out (deploy/README.md, "代理的访问日志"). Started every hour by the timer beside this file.
+#
+# This is a template: deploy/proxy-log-clean-install.sh writes the directory of the log and the user it belongs to
+# in place of the three words between @ signs and puts the result in /etc/systemd/system as
+# keepessence-proxy-log-clean.service. It runs a copy of the script at a fixed path, not the one in the checkout,
+# and reads nothing of deploy/.env: switching the proxy's access log off, or going back to a commit without it,
+# changes nothing here. Taking this off the host is a step of its own (proxy-log-clean-install.sh --remove).
+[Unit]
+Description=KeepEssence proxy: lines older than 13 x 24 h are taken out of the access log
+Documentation=https://github.com/KeepEssenceApp/core/blob/main/deploy/README.md
+
+[Service]
+Type=oneshot
+# A run takes seconds. One that hangs is ended after a quarter of an hour and counts as failed.
+TimeoutStartSec=15min
+# The script runs as the user the log belongs to, not as root (as root it refuses). That user is given by number:
+# the proxy's user needs no entry in the host's user database (deploy/README.md), and systemd's own User= would
+# need one. So setpriv (util-linux) takes that user and group, drops every other group, and runs the script.
+ExecStart=/usr/bin/setpriv --reuid=@UID@ --regid=@GID@ --clear-groups /bin/sh /usr/local/lib/keepessence/proxy-log-clean.sh @DIRECTORY@
+UMask=0077
+# The script is pipelines of a shell. A reader in one that leaves early ends its writer with SIGPIPE, as in any
+# shell; systemd would otherwise start the service with that signal ignored.
+IgnoreSIGPIPE=no
+# What it can reach: the whole file system is read-only to it except that one directory, also the places systemd
+# leaves writable by default (/home, /run, the shared memory and message queues under /dev); no network, no
+# device but /dev/null and its like, a /tmp of its own.
+ProtectSystem=strict
+ProtectHome=read-only
+ReadOnlyPaths=-/run -/dev/shm -/dev/mqueue
+ReadWritePaths=@DIRECTORY@
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+# Of root's capabilities only the two setpriv needs to become that user are left, and nothing can be gained
+# afterwards: the script itself runs with none.
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+# A run that refuses or fails ends with a status other than 0: the unit is then `failed`, which
+# `systemctl status keepessence-proxy-log-clean.service` and `systemctl --failed` show, and the journal has the
+# line that says why (numbers only, never a line of the log).
