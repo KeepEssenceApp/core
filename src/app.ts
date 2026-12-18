@@ -218,9 +218,10 @@ async function run(op: ContractOperation, handler: Handler, env: Env, request: R
       cx.assistant = await authAssistant(env, cx.bearer ?? null);
     }
     // A name given more than once, in the query string or in a form: the operations that take a parameter once only
-    // (handlers/oauth.ts) answer here, before the contract is asked and before anything is looked up.
+    // (handlers/oauth.ts) answer here, before the contract is asked and before anything is looked up. The request is
+    // counted first, as the handler counts any other.
     const repeated = oauth.REPEATED_PARAMETER[op.operationId];
-    if (repeated && hasRepeatedName(url.searchParams)) return respond(repeated());
+    if (repeated && hasRepeatedName(url.searchParams)) return respond(await repeated(cx));
     // Parameters, checked against the contract.
     for (const p of op.params) {
       if (p.in === "path") {
@@ -245,7 +246,7 @@ async function run(op: ContractOperation, handler: Handler, env: Env, request: R
     // The assistant endpoint reads its own body: JSON-RPC has its own error shape.
     if (op.operationId !== "assistantEndpoint") {
       const read = await readBody(op, request);
-      if (repeated && read.repeated) return respond(repeated());
+      if (repeated && read.repeated) return respond(await repeated(cx));
       cx.body = read.body;
     }
     try {

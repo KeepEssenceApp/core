@@ -247,6 +247,96 @@ describe("K19 connecting an assistant: a parameter is given once", () => {
     const after = await call(env, "POST", "/oauth/token", { form: { grant_type: "refresh_token", refresh_token: helper.refresh, client_id: helper.clientId } });
     expect(after.json.error).toBe("invalid_grant");
   });
+
+  it("K19 oauth: a request that gives a parameter more than once is counted like any other request to its endpoint, and past the endpoint's limit it is answered 429", async () => {
+    // An address may send 4 requests in 10 minutes to the authorization endpoint, and 40 to each of the other two.
+    const env = makeEnv({ PUBLIC_RATE_PER_10_MIN: "4" });
+    const id = await client(env);
+    const HERE = "203.0.113.7";
+    const THERE = "203.0.113.8";
+    const get = (address: string, pairs: Pairs) => call(env, "GET", `/oauth/authorize?${written(pairs)}`, { headers: { "cf-connecting-ip": address } });
+    const form = (address: string, path: string, pairs: Pairs) => call(env, "POST", path, { raw: written(pairs), headers: { ...FORM, "cf-connecting-ip": address } });
+    const start = asked(id);
+    const exchange: Pairs = [
+      ["grant_type", "authorization_code"],
+      ["code", "made-up-code"],
+      ["code_verifier", "made-up-verifier"],
+      ["client_id", id],
+      ["redirect_uri", REDIRECT],
+    ];
+    const giveUp: Pairs = [["token", "made-up-credential"]];
+    const AGAIN = "?made_up=1&made_up=2";
+    const endpoints: {
+      counted: string;
+      limit: number;
+      /** Each parameter once, and what that is answered. */
+      once: (address: string) => Promise<Reply>;
+      usual: (r: Reply) => void;
+      /** A name more than once: one this server reads, one it does not, and (the two that take a form) one in the address. */
+      twice: ((address: string) => Promise<Reply>)[];
+      refused: (r: Reply) => void;
+    }[] = [
+      {
+        counted: "oauth-authorize",
+        limit: 4,
+        once: (address) => get(address, start),
+        usual: (r) => expect(r.status, r.text).toBe(302),
+        twice: [(address) => get(address, [...start, ["scope", "digest"]]), (address) => get(address, [...start, ["made_up", "1"], ["made_up", "2"]]), (address) => get(address, [...start, ["state", "made-up-state"]])],
+        refused: (r) => expect(r.json, r.text).toEqual({ error: ONCE }),
+      },
+      {
+        counted: "oauth-token",
+        limit: 40,
+        once: (address) => form(address, "/oauth/token", exchange),
+        usual: (r) => expect(r.json?.error, r.text).toBe("invalid_grant"),
+        twice: [
+          (address) => form(address, "/oauth/token", [...exchange, ["code", "made-up-code"]]),
+          (address) => form(address, "/oauth/token", [...exchange, ["made_up", "1"], ["made_up", "2"]]),
+          (address) => form(address, `/oauth/token${AGAIN}`, exchange),
+        ],
+        refused: (r) => expect(r.json, r.text).toEqual(ONCE_TOKEN),
+      },
+      {
+        counted: "oauth-revoke",
+        limit: 40,
+        once: (address) => form(address, "/oauth/revoke", giveUp),
+        usual: (r) => expect(r.status, r.text).toBe(200),
+        twice: [
+          (address) => form(address, "/oauth/revoke", [...giveUp, ...giveUp]),
+          (address) => form(address, "/oauth/revoke", [...giveUp, ["made_up", "1"], ["made_up", "2"]]),
+          (address) => form(address, `/oauth/revoke${AGAIN}`, giveUp),
+        ],
+        refused: (r) => expect(r.json, r.text).toEqual({ error: ONCE }),
+      },
+    ];
+    for (const e of endpoints) {
+      // One request that gives each parameter once, then requests that give one more than once, up to the limit: each gets its own answer.
+      e.usual(await e.once(HERE));
+      for (let i = 1; i < e.limit; i++) {
+        const r = await e.twice[i % e.twice.length](HERE);
+        expect(r.status, `${e.counted} ${i}`).toBe(400);
+        e.refused(r);
+      }
+      // The next one of either kind gets what the endpoint answers past its limit, and is told when to ask again.
+      for (const over of [await e.twice[0](HERE), await e.twice[2](HERE), await e.once(HERE)]) {
+        expect(over.status, e.counted).toBe(429);
+        expect(over.json, e.counted).toEqual({ error: { code: "rate_limited", message: "Too many requests. Try again later." } });
+        expect(Number(over.headers.get("retry-after")), e.counted).toBeGreaterThan(0);
+        expect(Number(over.headers.get("retry-after")), e.counted).toBeLessThanOrEqual(600);
+      }
+      // The count is kept by address: from another one, each kind gets its own answer.
+      const elsewhere = await e.twice[0](THERE);
+      expect(elsewhere.status, e.counted).toBe(400);
+      e.refused(elsewhere);
+      e.usual(await e.once(THERE));
+    }
+    // What is kept of all of them: each endpoint's own count, one an address. (The registration at the start has its own.)
+    const counts = (await db(env, "SELECT key, count FROM rate_limits")).map((row: any) => `${row.key.replace(/:[0-9a-f]{32}$/, "")} ${row.count}`);
+    expect(counts.sort()).toEqual(["oauth-authorize 2", "oauth-authorize 7", "oauth-register 1", "oauth-revoke 2", "oauth-revoke 43", "oauth-token 2", "oauth-token 43"]);
+    // And of the requests that gave a parameter more than once nothing else: the two authorisations are the ones that gave each once.
+    expect((await db(env, "SELECT id FROM oauth_requests")).length).toBe(2);
+    expect((await db(env, "SELECT client_id FROM oauth_clients")).length).toBe(1);
+  });
 });
 
 describe("K19 connecting an assistant: the addresses a client gives are written the plain way", () => {

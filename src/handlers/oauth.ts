@@ -111,22 +111,34 @@ const webAddress = (value: unknown) => addressWith(["http:", "https:"], value);
  * RFC 6749 3.1: a parameter is given once. What each of these operations answers when a name stands more than once in
  * its query string or in its form, whatever the name (one this server reads or not) and whatever the values (the
  * same one twice too). It is asked before the contract and before the handler (app.ts), so nothing has been looked
- * up or kept. The words are fixed: nothing of the request is in them.
+ * up, and nothing is kept but the count: such a request is counted like any other request to the operation, in the
+ * count its handler keeps, and past that limit it gets the handler's 429. The words are fixed: nothing of the
+ * request is in them.
  */
-export const REPEATED_PARAMETER: Record<string, () => Result> = {
-  authorize: () => {
+export const REPEATED_PARAMETER: Record<string, (cx: Cx) => Promise<Result>> = {
+  authorize: async (cx) => {
+    await countAuthorize(cx);
     throw repeatedParameter();
   },
-  token: () => oauthError("invalid_request", "a parameter is given more than once"),
-  revoke: () => {
+  token: async (cx) => {
+    await countToken(cx);
+    return oauthError("invalid_request", "a parameter is given more than once");
+  },
+  revoke: async (cx) => {
+    await countRevoke(cx);
     throw repeatedParameter();
   },
 };
 const repeatedParameter = () => err("bad_request", "同一个参数出现了不止一次。", "A parameter is given more than once.");
 
-async function limitPublic(cx: Cx, name: string): Promise<void> {
-  await rateLimit(cx.env, `${name}:${await ipKey(cx.env, cx.request)}`, num(cx.env.PUBLIC_RATE_PER_10_MIN, 30), 10 * MINUTE);
+/** Counts a request to a public operation by the address it comes from; `times` the public limit in 10 minutes, then 429. */
+async function limitPublic(cx: Cx, name: string, times = 1): Promise<void> {
+  await rateLimit(cx.env, `${name}:${await ipKey(cx.env, cx.request)}`, num(cx.env.PUBLIC_RATE_PER_10_MIN, 30) * times, 10 * MINUTE);
 }
+/** The count of each operation that takes a parameter once only: its handler starts with it, and so does REPEATED_PARAMETER. */
+const countAuthorize = (cx: Cx) => limitPublic(cx, "oauth-authorize");
+const countToken = (cx: Cx) => limitPublic(cx, "oauth-token", 10);
+const countRevoke = (cx: Cx) => limitPublic(cx, "oauth-revoke", 10);
 
 export const registerClient: Handler = async (cx) => {
   await limitPublic(cx, "oauth-register");
@@ -203,7 +215,7 @@ async function resolveClient(env: Env, clientId: string): Promise<Client | null>
 
 /** Start of the flow: validate, remember the request for 10 minutes, send the browser to the allow page. */
 export const authorize: Handler = async (cx) => {
-  await limitPublic(cx, "oauth-authorize");
+  await countAuthorize(cx);
   const q = cx.query;
   const client = await resolveClient(cx.env, q.client_id);
   if (!client) throw err("bad_request", "不认识这个 client_id。", "Unknown client_id.");
@@ -348,7 +360,7 @@ async function liveAssistant(env: Env, userId: string, assistantId: string): Pro
 }
 
 export const token: Handler = async (cx) => {
-  await rateLimit(cx.env, `oauth-token:${await ipKey(cx.env, cx.request)}`, num(cx.env.PUBLIC_RATE_PER_10_MIN, 30) * 10, 10 * MINUTE);
+  await countToken(cx);
   const b = cx.body;
   if (b.grant_type === "authorization_code") {
     if (!b.code || !b.code_verifier) return oauthError("invalid_request", "code and code_verifier are required");
@@ -401,7 +413,7 @@ export const token: Handler = async (cx) => {
  *   leaves the lists, its claims go back, and the steps and waiting items it was the default for fall back.
  */
 export const revoke: Handler = async (cx) => {
-  await rateLimit(cx.env, `oauth-revoke:${await ipKey(cx.env, cx.request)}`, num(cx.env.PUBLIC_RATE_PER_10_MIN, 30) * 10, 10 * MINUTE);
+  await countRevoke(cx);
   const hash = await sha256Hex(String(cx.body.token ?? ""));
   const row =
     (await cx.env.DB.prepare("SELECT user_id, assistant_id FROM oauth_refresh WHERE credential_hash = ?").bind(hash).first<any>()) ??
