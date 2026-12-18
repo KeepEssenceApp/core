@@ -2150,6 +2150,7 @@ paths:
       tags: [authorization]
       operationId: authorize
       summary: Start of the authorization-code flow with PKCE (S256). Redirects the browser to the allow page.
+      description: Rate limited by the caller's address, then 429 `rate_limited` with `Retry-After`.
       security: []
       parameters:
         - { name: response_type, in: query, required: true, schema: { type: string, enum: [code] } }
@@ -2163,12 +2164,16 @@ paths:
       responses:
         "302": { description: To the allow page }
         "400": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
 
   /oauth/token:
     post:
       tags: [authorization]
       operationId: token
       summary: Exchange a code, or rotate a refresh credential. Access lasts one hour.
+      description: >
+        Rate limited by the caller's address, then 429 `rate_limited` with `Retry-After`. That answer has
+        the error shape of every other operation; it is not an OAuth error.
       security: []
       requestBody:
         required: true
@@ -2187,12 +2192,14 @@ paths:
       responses:
         "200": { description: Credentials, content: { application/json: { schema: { type: object } } } }
         "400": { description: OAuth error, content: { application/json: { schema: { type: object } } } }
+        "429": { $ref: "#/components/responses/Error" }
 
   /oauth/revoke:
     post:
       tags: [authorization]
       operationId: revoke
       summary: Revoke a refresh credential (RFC 7009).
+      description: Rate limited by the caller's address, then 429 `rate_limited` with `Retry-After`.
       security: []
       requestBody:
         required: true
@@ -2205,6 +2212,7 @@ paths:
                 token: { type: string }
       responses:
         "200": { description: Done }
+        "429": { $ref: "#/components/responses/Error" }
 
   /mcp:
     post:
@@ -2520,7 +2528,9 @@ components:
           enum: [video_only, app_only, login, not_found, null]
           description: >
             Why the content of the item could not be had, where the core knows it; optional, and absent or null
-            where it does not (and on an older core). The core decides it by rules on the item's address, from
+            where it does not (and on an older core). Only an item whose content was not had carries one
+            (`content_unavailable` true): where the content was had there is no reason, whatever became of the
+            item's video (`video_state`). The core decides it by rules on the item's address, from
             its one list of sources a reader cannot get into; no model has a say in it. `video_only`: the post
             is a video with little or nothing written beside it, and the video could not be read. `app_only`:
             the page opens only in the source's own app. `login`: the source asks for a login before it shows
@@ -2552,7 +2562,21 @@ components:
             whether or not anyone is reading) or from the assistants' `working` in `GET /v1/status` (that is about an
             assistant, which holds a few items at a time, not about an item).
         analysis: { oneOf: [{ $ref: "#/components/schemas/Analysis" }, { type: "null" }] }
-        attachment_ids: { type: array, items: { type: string }, description: "The pictures of the item: those saved with it (`SaveRequest.attachment_ids`, in the order of the request) and then those added after it was saved (`POST /v1/items/{id}/attachments`), the first added first; `[]` when there is none. Each is downloaded with `GET /v1/assets/{id}`. Not the item's own file (`asset_id`)." }
+        attachment_ids:
+          type: array
+          items: { type: string }
+          description: >
+            The pictures of the item, in the order they came to it: those saved with it
+            (`SaveRequest.attachment_ids`, in the order of the request) and then those that came after it was
+            saved, the first to come first; `[]` when there is none. Two kinds come after the save: a picture a
+            client adds (`POST /v1/items/{id}/attachments`), and the cover picture of the post, which the core
+            keeps with the item when it reads the item's page. Which sources' posts have their cover kept is in
+            the core's one list of sources a reader cannot get into (the list `unavailable_reason` is decided
+            from); an item has at most one cover. A cover is a picture of the item like the others: it takes one
+            of the item's `item_attachments_max` places and counts towards the storage quota, and it is not kept
+            when the item has no place left or the account has no room for it. Nothing says which of an item's
+            pictures is the cover. Each is downloaded with `GET /v1/assets/{id}`. Not the item's own file
+            (`asset_id`).
 
     ItemDetail:
       allOf:
@@ -2578,8 +2602,13 @@ components:
         is little more than a title). Optional: absent when nothing was found, when the item is not such a post,
         and on an older core. It is not the item's content, neither the author's words nor what the video says,
         and it may be about something else: it is never part of `body`, `opening` or `recognized_text`, it does
-        not make an item count as read (`content_unavailable` is decided without it), the lookup by keyword does
-        not look in it, and lists and notifications do not carry it. Show it apart from `body` and
+        not make an item count as read (with the one exception that follows), the lookup by keyword does
+        not look in it, and lists and notifications do not carry it. The exception is a post of a source in the
+        core's one list of sources a reader cannot get into (the list `unavailable_reason` is decided from)
+        whose page was read, with no text of the client's saved beside it (`SaveRequest.text`), but whose
+        author wrote too little and which has no picture (`attachment_ids`): when the lookup found something
+        about it, it is not an item whose content could not be had (`content_unavailable`); it is one only
+        when the lookup found nothing either. Show it apart from `body` and
         `recognized_text`, under `shared_rules.auto_lookup.label` and with `shared_rules.auto_lookup.note`. An
         analysis may say something from an entry only in a point that begins with
         `shared_rules.auto_lookup.point_prefix` and holds the entry's `url`; the daily digest is written without
@@ -3078,7 +3107,7 @@ components:
                   items: { $ref: "#/components/schemas/AutoLookupEntry" }
             attachments:
               type: array
-              description: "The pictures of the item, those saved with it and then those the user added after saving it, in the order of `Item.attachment_ids`. Empty when there is none."
+              description: "The pictures of the item, those of `Item.attachment_ids` and in its order: those saved with it, then those that came after, a picture the user added or the cover picture the core kept for the post. Nothing says which one is the cover. Empty when there is none."
               items:
                 type: object
                 required: [asset_type, asset_url]
