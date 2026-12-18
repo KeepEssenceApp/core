@@ -225,7 +225,16 @@ async function run(op: ContractOperation, handler: Handler, env: Env, request: R
     // Parameters, checked against the contract.
     for (const p of op.params) {
       if (p.in === "path") {
-        const value = decodeURIComponent(pathParams[p.name] ?? "");
+        let value: string;
+        try {
+          value = decodeURIComponent(pathParams[p.name] ?? "");
+        } catch {
+          // Percent-encoding that cannot be decoded: a `%` without two hex digits after it, bytes that are not
+          // UTF-8. The router leaves such a part as it came; this is the one place that throws on it. The sentence
+          // is fixed and names nothing: what stood in the path is not in the answer, and the log gets the line of
+          // every 4xx, which has the route's own path (services/request-log.ts).
+          throw err("bad_request", "地址里有解不开的百分号编码。", "The address has percent-encoding that cannot be decoded.");
+        }
         assertValid(value, p.schema, "bad_request", p.name);
         cx.path[p.name] = value;
       } else if (p.in === "query") {
