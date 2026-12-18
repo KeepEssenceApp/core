@@ -337,6 +337,119 @@ describe("K19 connecting an assistant: a parameter is given once", () => {
     expect((await db(env, "SELECT id FROM oauth_requests")).length).toBe(2);
     expect((await db(env, "SELECT client_id FROM oauth_clients")).length).toBe(1);
   });
+
+  it("K19 oauth: a request the contract does not take is counted like any other request to its endpoint, once, and past the endpoint's limit it is answered 429", async () => {
+    // An address may send 4 requests in 10 minutes to the authorization endpoint, and 40 to each of the other two.
+    const env = makeEnv({ PUBLIC_RATE_PER_10_MIN: "4" });
+    const id = await client(env);
+    const [HERE, MIXED, THERE] = ["203.0.113.7", "203.0.113.8", "203.0.113.9"];
+    const get = (address: string, query: string) => call(env, "GET", `/oauth/authorize${query}`, { headers: { "cf-connecting-ip": address } });
+    const form = (address: string, path: string, pairs: Pairs) => call(env, "POST", path, { raw: written(pairs), headers: { ...FORM, "cf-connecting-ip": address } });
+    const start = asked(id);
+    const exchange: Pairs = [
+      ["grant_type", "authorization_code"],
+      ["code", "made-up-code"],
+      ["code_verifier", "made-up-verifier"],
+      ["client_id", id],
+      ["redirect_uri", REDIRECT],
+    ];
+    const giveUp: Pairs = [["token", "made-up-credential"]];
+    type Sent = (address: string) => Promise<Reply>;
+    /** What the contract's own check answers, in the error shape of every operation (the token endpoint's too). */
+    const notTaken = (message: string) => (r: Reply) => {
+      expect(r.status, r.text).toBe(400);
+      expect(r.json, r.text).toEqual({ error: { code: "bad_request", message } });
+    };
+    const endpoints: {
+      counted: string;
+      limit: number;
+      /** Each parameter once, as the contract takes it, and what that is answered. */
+      once: [Sent, (r: Reply) => void];
+      /** A name more than once. */
+      twice: [Sent, (r: Reply) => void];
+      /** What the contract does not take: a parameter left out, a value that is not taken, nothing at all. */
+      refused: [Sent, (r: Reply) => void][];
+    }[] = [
+      {
+        counted: "oauth-authorize",
+        limit: 4,
+        once: [(address) => get(address, `?${written(start)}`), (r) => expect(r.status, r.text).toBe(302)],
+        twice: [(address) => get(address, `?${written([...start, ["scope", "digest"]])}`), (r) => expect(r.json, r.text).toEqual({ error: ONCE })],
+        refused: [
+          [(address) => get(address, `?${written(without(start, "client_id"))}`), notTaken("The parameter client_id is missing.")],
+          [(address) => get(address, `?${written([...without(start, "response_type"), ["response_type", "token"]])}`), notTaken("Field response_type: must be one of code.")],
+          [(address) => get(address, ""), notTaken("The parameter response_type is missing.")],
+        ],
+      },
+      {
+        counted: "oauth-token",
+        limit: 40,
+        once: [(address) => form(address, "/oauth/token", exchange), (r) => expect(r.json?.error, r.text).toBe("invalid_grant")],
+        twice: [(address) => form(address, "/oauth/token", [...exchange, ["code", "made-up-code"]]), (r) => expect(r.json, r.text).toEqual(ONCE_TOKEN)],
+        refused: [
+          [(address) => form(address, "/oauth/token", without(exchange, "grant_type")), notTaken("Field grant_type: is required.")],
+          [(address) => form(address, "/oauth/token", [["grant_type", "made-up"], ...without(exchange, "grant_type")]), notTaken("Field grant_type: must be one of authorization_code, refresh_token.")],
+          [(address) => form(address, "/oauth/token", []), notTaken("The request body is missing.")],
+        ],
+      },
+      {
+        counted: "oauth-revoke",
+        limit: 40,
+        once: [(address) => form(address, "/oauth/revoke", giveUp), (r) => expect(r.status, r.text).toBe(200)],
+        twice: [(address) => form(address, "/oauth/revoke", [...giveUp, ...giveUp]), (r) => expect(r.json, r.text).toEqual({ error: ONCE })],
+        refused: [
+          [(address) => form(address, "/oauth/revoke", [["token_type_hint", "refresh_token"]]), notTaken("Field token: is required.")],
+          [(address) => form(address, "/oauth/revoke", []), notTaken("The request body is missing.")],
+        ],
+      },
+    ];
+    const limited = (r: Reply, what: string) => {
+      expect(r.status, what).toBe(429);
+      expect(r.json, what).toEqual({ error: { code: "rate_limited", message: "Too many requests. Try again later." } });
+      expect(Number(r.headers.get("retry-after")), what).toBeGreaterThan(0);
+      expect(Number(r.headers.get("retry-after")), what).toBeLessThanOrEqual(600);
+    };
+    for (const e of endpoints) {
+      // One request the contract takes, then requests it does not take, up to the limit: each gets its own answer.
+      e.once[1](await e.once[0](HERE));
+      for (let i = 1; i < e.limit; i++) {
+        const [send, answered] = e.refused[i % e.refused.length];
+        answered(await send(HERE));
+      }
+      // The next one of either kind gets what the endpoint answers past its limit, and is told when to ask again.
+      for (const send of [e.refused[0][0], e.refused[e.refused.length - 1][0], e.once[0]]) limited(await send(HERE), e.counted);
+
+      // Every kind of request is in the one count, once: what the contract takes, a name more than once, what the
+      // contract does not take. Taken in turn from another address, the limit is reached after as many requests.
+      const kinds = [e.once, e.twice, ...e.refused];
+      for (let i = 0; i < e.limit; i++) {
+        const [send, answered] = kinds[i % kinds.length];
+        answered(await send(MIXED));
+      }
+      for (const [send] of kinds) limited(await send(MIXED), `${e.counted}, every kind`);
+
+      // The count is kept by address: from a third one, each kind gets its own answer.
+      e.refused[0][1](await e.refused[0][0](THERE));
+      e.once[1](await e.once[0](THERE));
+    }
+    // What is kept of all of them: each endpoint's own count, one an address. (The registration at the start has its own.)
+    const counts = (await db(env, "SELECT key, count FROM rate_limits")).map((row: any) => `${row.key.replace(/:[0-9a-f]{32}$/, "")} ${row.count}`);
+    expect(counts.sort()).toEqual([
+      "oauth-authorize 2",
+      "oauth-authorize 7",
+      "oauth-authorize 9",
+      "oauth-register 1",
+      "oauth-revoke 2",
+      "oauth-revoke 43",
+      "oauth-revoke 44",
+      "oauth-token 2",
+      "oauth-token 43",
+      "oauth-token 45",
+    ]);
+    // And of the requests that were refused nothing else: the three authorisations are the ones the contract took.
+    expect((await db(env, "SELECT id FROM oauth_requests")).length).toBe(3);
+    expect((await db(env, "SELECT client_id FROM oauth_clients")).length).toBe(1);
+  });
 });
 
 describe("K19 connecting an assistant: the addresses a client gives are written the plain way", () => {

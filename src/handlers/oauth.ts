@@ -111,21 +111,14 @@ const webAddress = (value: unknown) => addressWith(["http:", "https:"], value);
  * RFC 6749 3.1: a parameter is given once. What each of these operations answers when a name stands more than once in
  * its query string or in its form, whatever the name (one this server reads or not) and whatever the values (the
  * same one twice too). It is asked before the contract and before the handler (app.ts), so nothing has been looked
- * up, and nothing is kept but the count: such a request is counted like any other request to the operation, in the
- * count its handler keeps, and past that limit it gets the handler's 429. The words are fixed: nothing of the
- * request is in them.
+ * up, and nothing is kept but the count (COUNTED). The words are fixed: nothing of the request is in them.
  */
-export const REPEATED_PARAMETER: Record<string, (cx: Cx) => Promise<Result>> = {
-  authorize: async (cx) => {
-    await countAuthorize(cx);
+export const REPEATED_PARAMETER: Record<string, () => Result> = {
+  authorize: () => {
     throw repeatedParameter();
   },
-  token: async (cx) => {
-    await countToken(cx);
-    return oauthError("invalid_request", "a parameter is given more than once");
-  },
-  revoke: async (cx) => {
-    await countRevoke(cx);
+  token: () => oauthError("invalid_request", "a parameter is given more than once"),
+  revoke: () => {
     throw repeatedParameter();
   },
 };
@@ -135,10 +128,19 @@ const repeatedParameter = () => err("bad_request", "同一个参数出现了不�
 async function limitPublic(cx: Cx, name: string, times = 1): Promise<void> {
   await rateLimit(cx.env, `${name}:${await ipKey(cx.env, cx.request)}`, num(cx.env.PUBLIC_RATE_PER_10_MIN, 30) * times, 10 * MINUTE);
 }
-/** The count of each operation that takes a parameter once only: its handler starts with it, and so does REPEATED_PARAMETER. */
-const countAuthorize = (cx: Cx) => limitPublic(cx, "oauth-authorize");
-const countToken = (cx: Cx) => limitPublic(cx, "oauth-token", 10);
-const countRevoke = (cx: Cx) => limitPublic(cx, "oauth-revoke", 10);
+
+/**
+ * The count each of these operations keeps of the requests of one address. It is taken when the request arrives
+ * (app.ts), before anything of the request is looked at, and not again by the handler: a request that is refused
+ * before its handler, for a name given more than once or by the contract (a parameter left out, a value that is not
+ * taken, a body that is missing), is counted once, like one that reaches the handler, and past the limit the answer
+ * is 429.
+ */
+export const COUNTED: Record<string, (cx: Cx) => Promise<void>> = {
+  authorize: (cx) => limitPublic(cx, "oauth-authorize"),
+  token: (cx) => limitPublic(cx, "oauth-token", 10),
+  revoke: (cx) => limitPublic(cx, "oauth-revoke", 10),
+};
 
 export const registerClient: Handler = async (cx) => {
   await limitPublic(cx, "oauth-register");
@@ -215,7 +217,6 @@ async function resolveClient(env: Env, clientId: string): Promise<Client | null>
 
 /** Start of the flow: validate, remember the request for 10 minutes, send the browser to the allow page. */
 export const authorize: Handler = async (cx) => {
-  await countAuthorize(cx);
   const q = cx.query;
   const client = await resolveClient(cx.env, q.client_id);
   if (!client) throw err("bad_request", "不认识这个 client_id。", "Unknown client_id.");
@@ -360,7 +361,6 @@ async function liveAssistant(env: Env, userId: string, assistantId: string): Pro
 }
 
 export const token: Handler = async (cx) => {
-  await countToken(cx);
   const b = cx.body;
   if (b.grant_type === "authorization_code") {
     if (!b.code || !b.code_verifier) return oauthError("invalid_request", "code and code_verifier are required");
@@ -413,7 +413,6 @@ export const token: Handler = async (cx) => {
  *   leaves the lists, its claims go back, and the steps and waiting items it was the default for fall back.
  */
 export const revoke: Handler = async (cx) => {
-  await countRevoke(cx);
   const hash = await sha256Hex(String(cx.body.token ?? ""));
   const row =
     (await cx.env.DB.prepare("SELECT user_id, assistant_id FROM oauth_refresh WHERE credential_hash = ?").bind(hash).first<any>()) ??
