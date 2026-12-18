@@ -46,6 +46,12 @@ const dir = site({
   "[b].txt": "brackets",
   "café.txt": "accent",
   ".well-known/assetlinks.json": "[]",
+  ".well-known/deep/list.json": "{}",
+  "robots.txt": "User-agent: *\nDisallow:\n",
+  // What the build does not have, and would not be read if it had.
+  ".dotfile": "not for reading",
+  ".folder/file.txt": "not for reading",
+  "icons/.dotfile": "not for reading",
 });
 const app = new WebApp(dir);
 const CACHE = "public, max-age=0, must-revalidate";
@@ -66,6 +72,7 @@ describe("web app: files", () => {
       "/icons/favicon.svg": "image/svg+xml",
       "/icons/icon-180.png": "image/png",
       "/.well-known/assetlinks.json": "application/json",
+      "/robots.txt": "text/plain; charset=utf-8",
     };
     for (const [path, type] of Object.entries(types)) {
       const r = await ask(path);
@@ -200,6 +207,63 @@ describe("web app: under /assets/", () => {
       const res = app.fetch(new Request(`https://core.test${path}`));
       expect([path, res.status, await res.text()]).toEqual([path, 200, INDEX]);
     }
+  });
+});
+
+describe("web app: a path with a part that starts with a dot", () => {
+  const nothing = async (path: string, init: RequestInit = {}) => {
+    const res = app.fetch(new Request(`https://core.test${path}`, init));
+    expect([path, init.method ?? "GET", res.status]).toEqual([path, init.method ?? "GET", 404]);
+    expect(await res.text()).toBe("");
+    expect([...res.headers].sort()).toEqual([["cache-control", "no-store"]]);
+  };
+
+  it("is 404 with no body, never index.html, and is not to be kept by a cache", async () => {
+    const paths = ["/.env", "/.env.local", "/.env.production?x=1", "/.git/config", "/.git/HEAD", "/.git", "/.git/", "/.htaccess", "/.x", "/a/.b", "/today/.env", "/icons/.git/config", "/..x", "/.../x"];
+    for (const path of paths) {
+      await nothing(path);
+      await nothing(path, { method: "HEAD" });
+    }
+    // With the page's ETag in hand as well: what is not there is not "not modified".
+    const page = app.fetch(new Request("https://core.test/")).headers.get("etag")!;
+    await nothing("/.env", { headers: { "if-none-match": page } });
+  });
+
+  it("is 404 as well when the directory has a file there", async () => {
+    for (const path of ["/.dotfile", "/.folder/file.txt", "/.folder/file", "/icons/.dotfile"]) {
+      await nothing(path);
+      await nothing(path, { method: "HEAD" });
+    }
+  });
+
+  it("under /.well-known/ a file that is there is served as before, a path that names no file is the same 404", async () => {
+    for (const path of ["/.well-known/assetlinks.json", "/.well-known/deep/list.json"]) {
+      const r = await ask(path);
+      expect([path, r.status, r.headers["content-type"], r.headers["cache-control"]]).toEqual([path, 200, "application/json", CACHE]);
+      expect(r.headers.etag).toMatch(/^"[0-9a-f]{32}"$/);
+      expect((await ask(path, { method: "HEAD" })).status).toBe(200);
+    }
+    expect((await ask("/.well-known/assetlinks.json")).text).toBe("[]");
+    expect((await ask("/.well-known/deep/list.json")).text).toBe("{}");
+    for (const path of ["/.well-known/gone.txt", "/.well-known/", "/.well-known", "/.well-known/deep/", "/.well-known/assetlinks.json/x", "/.well-knownx/assetlinks.json", "/a/.well-known/assetlinks.json"]) {
+      await nothing(path);
+    }
+  });
+
+  it("the rules for paths and methods come first, and a dot that does not start a part is nothing special", async () => {
+    expect(app.fetch(new Request("https://core.test/.env", { method: "POST" })).status).toBe(405);
+    for (const [path, to] of [["//.env", "/.env"], ["/%2Eenv", "/.env"], ["/.well-known//assetlinks.json", "/.well-known/assetlinks.json"]]) {
+      const res = app.fetch(new Request(`https://core.test${path}`));
+      expect([path, res.status, res.headers.get("location")]).toEqual([path, 307, to]);
+    }
+    for (const path of ["/a.b", "/today.", "/a/b.c/d", "/env", "/git/config"]) {
+      const r = await ask(path);
+      expect([path, r.status, r.text]).toEqual([path, 200, INDEX]);
+    }
+    expect((await ask("/robots.txt")).text).toBe("User-agent: *\nDisallow:\n");
+    // "." and ".." are taken out of an address before it is read: what is left is the path of a page or a file.
+    expect((await ask("/./today")).text).toBe(INDEX);
+    expect((await ask("/icons/../sw.js")).text).toBe("self.x=1");
   });
 });
 
@@ -404,6 +468,21 @@ describe("web app behind the core's entry point", () => {
     }
     expect(await (await get("/today")).text()).toBe(INDEX);
     expect(await (await get("/.well-known/assetlinks.json")).text()).toBe("[]");
+    expect(await (await get("/robots.txt")).text()).toBe("User-agent: *\nDisallow:\n");
+  });
+
+  it("under /.well-known/ the core's own answers are the core's as before, and a path with a dot part is the web app's 404", async () => {
+    for (const path of ["/.well-known/oauth-authorization-server", "/.well-known/oauth-protected-resource"]) {
+      const r = await get(path);
+      expect([path, r.status, r.headers.get("content-type")?.split(";")[0]]).toEqual([path, 200, "application/json"]);
+      expect(Object.keys((await r.json()) as object).length).toBeGreaterThan(0);
+      expect(r.headers.get("strict-transport-security")).not.toBeNull();
+    }
+    for (const path of ["/.env", "/.git/config", "/.well-known/gone.txt"]) {
+      expect(isCorePath(path)).toBe(false);
+      const r = await get(path);
+      expect([path, r.status, await r.text(), r.headers.get("cache-control")]).toEqual([path, 404, "", "no-store"]);
+    }
   });
 
   it("the core still decides first: plain http is redirected, a share POST goes to the share page", async () => {

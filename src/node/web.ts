@@ -21,13 +21,18 @@
 // The directory is read once, when the server starts, and kept in memory: like a deploy of the Worker, what is
 // served is one version of the app as a whole. Files changed on disk afterwards are not seen until a restart.
 //
-// One thing is not the same as on Workers, on purpose:
+// Two things are not the same as on Workers, on purpose:
 //   /assets/…        a path under /assets/ that names no file is answered 404, with no body and `Cache-Control:
 //                    no-store`, not with /index.html. Every file there has the hash of its content in its name, so
 //                    such a path is a file of another version of the app, never a page: an answer of 200 and
 //                    text/html made a missing file look served to whoever checked a release. The web app's own
 //                    page treats both answers alike (it asks for the page again, once). no-store, because a cache
 //                    in front may otherwise keep a 404 for a file name that the next version does have.
+//   /.name           a path with a part that starts with a dot (/.name, /.folder/file, /a/.b) is answered the same
+//                    404, not with /index.html and not with a file: no page of the app has such an address, and
+//                    a file of that kind is not for reading. One folder is read as before, /.well-known/: a file
+//                    that is there is served; a path there that names no file is the same 404, since whoever
+//                    asks there asks for a file, never for a page.
 //
 // Three things are not the same as on Workers, by necessity:
 //   ETag             the platform's is its own hash of the file (BLAKE3 of the content and the extension, 32 hex
@@ -47,6 +52,14 @@ const CACHE_CONTROL = "public, max-age=0, must-revalidate";
 
 /** Under it, a path that names no file is 404: the files there are named after their content. */
 const HASHED_FILES = "/assets/";
+
+/** The one folder with a dot at the start of its name whose files are served. */
+const WELL_KNOWN = "/.well-known/";
+
+/** Whether a part of the path, decoded, starts with a dot. */
+function hasDotPart(pathname: string): boolean {
+  return pathname.split("/").some((part) => part.startsWith("."));
+}
 
 /** What a version in version.json may look like: 1.12.15, 1.13.0-beta.2, 0.0.0-development. */
 const VERSION = /^[0-9A-Za-z][0-9A-Za-z.+-]{0,63}$/;
@@ -209,7 +222,9 @@ export class WebApp {
     if (intent.redirect || destination !== pathname) {
       return new Response(null, { status: 307, headers: { location: destination + url.search } });
     }
-    if (intent.asset && intent.fallback && decoded.startsWith(HASHED_FILES)) {
+    const noFile = intent.asset && intent.fallback;
+    const notRead = hasDotPart(decoded) && (noFile || !decoded.startsWith(WELL_KNOWN));
+    if ((noFile && decoded.startsWith(HASHED_FILES)) || notRead) {
       return new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
     }
     const asset = this.byETag.get(intent.asset!.eTag)!;
