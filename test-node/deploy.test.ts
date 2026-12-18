@@ -430,7 +430,9 @@ describe("the proxy's access log (deploy/proxy/Caddyfile, deploy/docker-compose.
   it.skipIf(!hasCompose && !process.env.CI)(
     "run for real with made-up requests: every line of the log is those six things; nothing of a query string, a header, a body or a credential in a path is in the log, in a file rolled off it or in the container's output; after a roll no line of a file of one day is older than 13 x 24 h; after the cleaning no line at all is: while the proxy writes, after it was stopped 20 days, with the access log switched off",
     () => {
-      const r = spawnSync("bash", ["deploy/proxy-log-check.sh"], { encoding: "utf8", timeout: 170_000 });
+      // How long it takes is the machine's: 33 s to 36 s and 42 s to 43 s on two, 189 s and 191 s on a third
+      // (deploy/README.md names them). The limit is a little more than twice the slowest of those.
+      const r = spawnSync("bash", ["deploy/proxy-log-check.sh"], { encoding: "utf8", timeout: 420_000 });
       const told = `${r.stdout}${r.stderr}`;
       expect(told).toContain("proxy-log-check: all hold, on caddy:");
       expect(told).not.toContain("FAIL");
@@ -441,7 +443,7 @@ describe("the proxy's access log (deploy/proxy/Caddyfile, deploy/docker-compose.
       expect(r.stdout).not.toMatch(/^known/m);
       expect(r.stdout.match(/^ok {4}.*no line (in the directory )?is older than 13 x 24 h/gm)!.length).toBeGreaterThanOrEqual(4);
     },
-    180_000,
+    430_000,
   );
 });
 

@@ -24,8 +24,8 @@
 # Two numbers of the Caddyfile are others in the copy it runs on: the proxy holds a request for an application it
 # cannot reach for 2 s, not 90 s, so that the requests it answers 502 itself do not take minutes; and the log is
 # rolled at 1 MiB, not 100 MiB, so that a roll can be had by writing 1 MiB. How long a file is kept is as it is.
-# To be run again whenever the proxy's image, its `log` block or the cleaning script changes. It takes about a
-# minute.
+# To be run again whenever the proxy's image, its `log` block or the cleaning script changes. It takes from half
+# a minute to more than three, by the machine (deploy/README.md has the times that were measured, and where).
 #
 # Everything it starts is its own: a compose project of another name, from a copy of the two files in a temporary
 # directory, with an .env of made-up values, a port of the host that docker picks, a volume for the log, and for
@@ -394,6 +394,13 @@ check "$(printf '%s\n' "$log" | sed -E 's/.*"path":"(.*)"\}$/\1/' | LC_ALL=C sor
 # 3. How long a line is kept. The application is back; files of other days are put beside the log, and 1 MiB of
 # requests is written, which rolls it (1 MiB in the copy): at a roll the files that are too old are deleted.
 application
+# Started again, it is not there at once: the proxy has to find it under its name and reach it, and in the copy it
+# holds a request 2 s only. So it is asked for through the proxy first, as after the first start (from inside the
+# proxy's container: a request that leaves no line), until the answer is 200; only then is anything sent.
+for _ in $(seq 1 30); do
+  compose exec -T app wget -q -O /dev/null -T 2 --header 'x-forwarded-proto: https' http://127.0.0.1:8801/v1/meta 2> /dev/null && break
+  sleep 1
+done
 began=$(date +%s)
 docker run --rm --network none --user 10001:10001 -v "$volume:/log" -v "$work/tools:/tools:ro" "$image" sh /tools/seed.sh "$began" "$keep" > "$work/seeded"
 check "$(docker run --rm --network "${project}_default" "$image" curl -sS -o /dev/null -w '%{http_code}\n' -A "$agent" "http://app:8801/made-up/to-roll/[1-300]/$long" | grep -c '^200$' || true)" 300 "sent: 300 requests of 4 kB each, 1 MiB and more: the log is rolled"
