@@ -16,6 +16,17 @@ info:
       returns the first response.
     - Errors are `{ "error": { "code", "message" } }`. `code` is one of `x-error-codes`.
       `message` is written for the user in the language of `Accept-Language` (zh or en).
+    - Any operation answers 400 `bad_request` to a request it cannot read: a parameter or a body
+      that does not fit this contract (one that is required is left out, a value is of the wrong
+      kind or outside what is allowed, the body is not in the format the operation takes), or
+      percent-encoding in the path that cannot be decoded. Three such refusals have a code of
+      their own: a missing `Idempotency-Key` is `idempotency_key_required`; a body of
+      `submitResult` that breaks its field rules is `invalid_result` (`submit_result`, below); a
+      file announced to `requestUpload` with more bytes than one file may have, or of a type that
+      is not taken, is 413 `too_large` or 415 `unsupported_type`. The assistant endpoint is
+      outside this rule: it reads its body itself, as JSON-RPC. An operation that asks for a
+      device or an assistant credential checks it first: without a valid one the answer is 401,
+      and with a device credential whose tier does not allow the operation it is 403.
     - Operations marked `x-mcp-tool` are also offered as tools on the assistant endpoint, with
       the same input and output.
     - `x-tier` is the client permission an operation needs: `save`, `read` or `manage`.
@@ -2129,6 +2140,7 @@ paths:
       tags: [authorization]
       operationId: registerClient
       summary: Dynamic client registration (RFC 7591). Public clients only.
+      description: Rate limited by the caller's address, then 429 `rate_limited` with `Retry-After`.
       security: []
       requestBody:
         required: true
@@ -2144,6 +2156,7 @@ paths:
       responses:
         "201": { description: Registered, content: { application/json: { schema: { type: object } } } }
         "400": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
 
   /oauth/authorize:
     get:
@@ -2191,7 +2204,12 @@ paths:
                 refresh_token: { type: string }
       responses:
         "200": { description: Credentials, content: { application/json: { schema: { type: object } } } }
-        "400": { description: OAuth error, content: { application/json: { schema: { type: object } } } }
+        "400":
+          description: >
+            Two shapes. A request that cannot be read at all (no body, no `grant_type`, a
+            `grant_type` that is not in the list) is `bad_request` in the error shape of every other
+            operation. Every other refusal is an OAuth error, `{ "error", "error_description" }`.
+          content: { application/json: { schema: { type: object } } }
         "429": { $ref: "#/components/responses/Error" }
 
   /oauth/revoke:
@@ -2212,6 +2230,7 @@ paths:
                 token: { type: string }
       responses:
         "200": { description: Done }
+        "400": { $ref: "#/components/responses/Error" }
         "429": { $ref: "#/components/responses/Error" }
 
   /mcp:
