@@ -217,11 +217,13 @@ async function run(op: ContractOperation, handler: Handler, env: Env, request: R
     } else if (op.auth === "assistant" && op.operationId !== "assistantEndpoint") {
       cx.assistant = await authAssistant(env, cx.bearer ?? null);
     }
+    // The operations that count the requests of one address (handlers/oauth.ts) count here, before anything of the
+    // request is looked at: a request that is refused below is counted like one that reaches its handler.
+    await oauth.COUNTED[op.operationId]?.(cx);
     // A name given more than once, in the query string or in a form: the operations that take a parameter once only
-    // (handlers/oauth.ts) answer here, before the contract is asked and before anything is looked up. The request is
-    // counted first, as the handler counts any other.
+    // (handlers/oauth.ts) answer here, before the contract is asked and before anything is looked up.
     const repeated = oauth.REPEATED_PARAMETER[op.operationId];
-    if (repeated && hasRepeatedName(url.searchParams)) return respond(await repeated(cx));
+    if (repeated && hasRepeatedName(url.searchParams)) return respond(repeated());
     // Parameters, checked against the contract.
     for (const p of op.params) {
       if (p.in === "path") {
@@ -255,7 +257,7 @@ async function run(op: ContractOperation, handler: Handler, env: Env, request: R
     // The assistant endpoint reads its own body: JSON-RPC has its own error shape.
     if (op.operationId !== "assistantEndpoint") {
       const read = await readBody(op, request);
-      if (repeated && read.repeated) return respond(await repeated(cx));
+      if (repeated && read.repeated) return respond(repeated());
       cx.body = read.body;
     }
     try {
