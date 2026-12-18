@@ -20,7 +20,9 @@
 #   - Nothing is cached, rewritten or compressed, and there is no limit on a body or on how long a response takes.
 #   - It writes an access log, one line for each request, to a directory of the host (`log` below, and
 #     deploy/README.md, "代理的访问日志"): when, the status code, the path, the User-Agent, the caller's address as
-#     Cloudflare gives it, and the address the connection came from. No query string, no other header, no body.
+#     Cloudflare gives it, and the address the connection came from. No query string, no other header, no body;
+#     and of a path that carries a credential, only the route's own words. A line is kept 11 to 13 days while
+#     the proxy rolls its log every day; the README says when it does not, and what a line is kept then.
 {
 	auto_https off
 	persist_config off
@@ -58,7 +60,8 @@
 	# Never in the container's output. A line is put together here, field by field, and holds these six, nothing else:
 	#   ts                when it was answered, UTC, to the millisecond
 	#   status            the status code of the answer
-	#   path              the path that was asked for, decoded. Never the query string
+	#   path              the path that was asked for, as Caddy reads it: decoded, `.` and `..` resolved. Never the
+	#                     query string, and never a credential: see "What is written as `path`" below
 	#   user_agent        the User-Agent header
 	#   cf_connecting_ip  the Cf-Connecting-IP header: the caller's address, as Cloudflare gives it to the tunnel.
 	#                     Empty when the request has none: it did not come through the tunnel
@@ -67,10 +70,39 @@
 	# Everything Caddy would write of a request by itself is deleted under `fields`, `request` as a whole: no query
 	# string, no other request header (Authorization, Cookie, Referer, …), no response header, no method, host, size
 	# or duration. A body is never logged by Caddy.
-	log_append path {http.request.uri.path}
+	log_append path {vars.ke_logged_path}
 	log_append user_agent {http.request.header.User-Agent}
 	log_append cf_connecting_ip {http.request.header.Cf-Connecting-IP}
 	log_append peer {http.request.remote.host}
+	# What is written as `path`. Three kinds of address carry a credential in the path itself. Of such a path the
+	# line has the route's own words and then, in place of everything that follows them, the fixed word [cred]:
+	# nothing that is taken from what was sent, so not one character of the credential, well-formed or not.
+	#   /c/{secret}.svg                       the address of a calendar picture    -> /c/[cred]
+	#   /v1/device-codes/{code}…              a pairing code                       -> /v1/device-codes/[cred]
+	#   /v1/oauth/requests/{request_id}…      an authorisation request's number    -> /v1/oauth/requests/[cred]
+	# A path is one of these by how it begins, read the way Caddy reads a path for a matcher: decoded once, `.` and
+	# `..` segments resolved, slashes that follow each other taken as one; and here without regard to case and with
+	# `\` taken for `/`. So /C/…, //c/…, /%63/…, /x/../c/… and /c\… are written the same way as /c/….
+	# Every other path is written in that same reading, not as it was sent (`as_read`: the whole of what a matcher
+	# is given). What the three rules look at and what is written are then one string: a path that begins at a
+	# credential's place and leaves it by `..` (/c/{secret}.svg/..) is written as where it leads (/c), without what
+	# it went through. A path with a `\` that none of the three took is written as the word [backslash]: Caddy does
+	# not resolve `\..\`, the application answers every such request 400, and so no spelling with a `\` in it
+	# gets a credential past the three rules.
+	# One more address of this kind is one more matcher here and one more line in `route`, the last that fits wins;
+	# deploy/proxy-log-check.sh sends each of them in every spelling and looks for what it sent.
+	@cred_calendar path_regexp (?i)^[/\\]+c[/\\]
+	@cred_pairing path_regexp (?i)^[/\\]+v1[/\\]+device-codes[/\\]
+	@cred_authorisation path_regexp (?i)^[/\\]+v1[/\\]+oauth[/\\]+requests[/\\]
+	@backslash path_regexp \\
+	@as_read path_regexp as_read (?s)^.*$
+	route {
+		vars @as_read ke_logged_path {re.as_read.0}
+		vars @backslash ke_logged_path [backslash]
+		vars @cred_calendar ke_logged_path /c/[cred]
+		vars @cred_pairing ke_logged_path /v1/device-codes/[cred]
+		vars @cred_authorisation ke_logged_path /v1/oauth/requests/[cred]
+	}
 	# Not written: this container's own health check (docker-compose.yml: every 30 s) and the question the upgrade
 	# asks through the proxy, which are /v1/meta asked from the container's own 127.0.0.1. Nobody else connects from
 	# there; /v1/meta asked from anywhere else is written like every other request.
@@ -89,9 +121,16 @@
 			# access-2026-12-18T00-00-00.000-time.log, …-size.log.
 			roll_at 00:00
 			roll_size 100MiB
-			# A rolled-off file is deleted at the first roll after it is 14 days old. And at most 30 of them are kept,
-			# the oldest going first: 31 files of 100 MiB, about 3 GiB, is the most this can take, whatever arrives.
-			roll_keep_for 14d
+			# So that no line is kept longer than 14 days while the proxy rolls every day. A rolled-off file is deleted
+			# by the time in its name, the moment it was rolled off, which is later than its last line: at the first
+			# roll, or the first line written after a start, at which that is more than 11 days ago. Its name can be
+			# 11 days old to the millisecond and the next roll is a day later; its first line is a day older than its
+			# name: 11 + 1 + 1 = 13 days at the most. (12d would be 14 days give or take the milliseconds of the
+			# timer.) When a daily roll does not happen, a file holds more than a day and a line in it is kept a day
+			# longer for each roll missed; while the proxy is stopped nothing is deleted: deploy/README.md.
+			# And at most 30 of them are kept, the oldest going first: 31 files of 100 MiB, about 3 GiB, is the most
+			# this can take, whatever arrives.
+			roll_keep_for 11d
 			roll_keep 30
 			roll_uncompressed
 		}

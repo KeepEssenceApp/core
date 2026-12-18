@@ -205,13 +205,14 @@ describe("the proxy's access log (deploy/proxy/Caddyfile, deploy/docker-compose.
   const block = caddyfile.slice(from, to);
   /** What a text of the Caddyfile says to Caddy: its lines that are not comments. */
   const said = (text: string) => text.split("\n").filter((line) => !line.trim().startsWith("#")).join("\n");
+  const check = readFileSync("deploy/proxy-log-check.sh", "utf8");
 
   it("a line is six things named one by one, and what Caddy writes of a request by itself is deleted whole", () => {
     expect(from).toBeGreaterThan(0);
     expect(to).toBeGreaterThan(from);
     const appended = [...said(block).matchAll(/^\tlog_append (\S+) (\S+)$/gm)].map((m) => [m[1], m[2]]);
     expect(appended).toEqual([
-      ["path", "{http.request.uri.path}"],
+      ["path", "{vars.ke_logged_path}"],
       ["user_agent", "{http.request.header.User-Agent}"],
       ["cf_connecting_ip", "{http.request.header.Cf-Connecting-IP}"],
       ["peer", "{http.request.remote.host}"],
@@ -225,6 +226,67 @@ describe("the proxy's access log (deploy/proxy/Caddyfile, deploy/docker-compose.
     expect(block).toMatch(/\n\t\t\twrap json \{\n\t\t\t\ttime_format iso8601\n\t\t\t\tmessage_key ""\n\t\t\t\tlevel_key ""\n\t\t\t\tname_key ""\n\t\t\t\}\n/);
     // Nothing asks Caddy to write the whole address, the query string, another header, or what it masks by itself.
     expect(said(caddyfile)).not.toMatch(/\{(http\.request\.)?(orig_)?uri\}|uri\.query|\{\??query\}|header\.(?!User-Agent\}|Cf-Connecting-IP\})|log_credentials|time_local/i);
+  });
+
+  it("a path that carries a credential is written as the route's own words and one fixed word, whatever was sent after them", () => {
+    // What is written as `path` is settled in one place, in this order: the path as Caddy reads it for a matcher
+    // (decoded, `.` and `..` resolved, slashes merged: the whole of what `as_read` matched), then the rules, the
+    // last that fits winning.
+    const settled = /\n\troute \{\n((?:\t\tvars .*\n)+)\t\}\n/.exec(said(block))![1]!.trim().split("\n").map((line) => line.trim().split(" ").slice(1));
+    expect(settled).toEqual([
+      ["@as_read", "ke_logged_path", "{re.as_read.0}"],
+      ["@backslash", "ke_logged_path", "[backslash]"],
+      ["@cred_calendar", "ke_logged_path", "/c/[cred]"],
+      ["@cred_pairing", "ke_logged_path", "/v1/device-codes/[cred]"],
+      ["@cred_authorisation", "ke_logged_path", "/v1/oauth/requests/[cred]"],
+    ]);
+    // The path as it was sent is named nowhere: what the rules look at and what is written are one string, so a
+    // path that begins at a credential's place and leaves it by `..` is written as where it leads. And what a rule
+    // writes is a constant: no placeholder in it, so nothing of the request, not a part of it and not a hash of it.
+    expect(said(block)).toContain("\n\t@as_read path_regexp as_read (?s)^.*$\n");
+    expect(said(caddyfile)).not.toMatch(/uri\.path|\{path\}|\{re\.(?!as_read\.0\})/);
+    for (const [, , written] of settled.slice(1)) expect(written).not.toMatch(/[{}]/);
+    const rules = Object.fromEntries([...said(block).matchAll(/^\t(@\w+) path_regexp (\S+)$/gm)].map((m) => [m[1], m[2]]));
+    expect(rules).toEqual({
+      "@cred_calendar": "(?i)^[/\\\\]+c[/\\\\]",
+      "@cred_pairing": "(?i)^[/\\\\]+v1[/\\\\]+device-codes[/\\\\]",
+      "@cred_authorisation": "(?i)^[/\\\\]+v1[/\\\\]+oauth[/\\\\]+requests[/\\\\]",
+      "@backslash": "\\\\",
+    });
+    // A rule is by how the path begins, without regard to case, a `\` taken for a `/`: whatever follows the route's
+    // own words is not looked at. (Caddy has decoded the path, resolved `.` and `..` and merged slashes before it
+    // matches: deploy/proxy-log-check.sh sends those spellings to the real thing.)
+    const fits = (rule: string, path: string) => new RegExp(rules[rule]!.replace(/^\(\?i\)/, ""), "i").test(path);
+    for (const path of ["/c/x.svg", "/C/x", "/c/", "/c\\x", "/c/x/more", "/c/" + "x".repeat(5000)]) expect(fits("@cred_calendar", path), path).toBe(true);
+    for (const path of ["/c", "/calendar/2026-12", "/v1/c/x", "/item/c"]) expect(fits("@cred_calendar", path), path).toBe(false);
+    for (const path of ["/v1/device-codes/ABC-DEF", "/v1/device-codes/ABC-DEF/approve", "/V1/Device-Codes/x", "/v1\\device-codes\\x"]) expect(fits("@cred_pairing", path), path).toBe(true);
+    for (const path of ["/v1/device-codes", "/v1/devices/x", "/v1/device-codesx/y"]) expect(fits("@cred_pairing", path), path).toBe(false);
+    for (const path of ["/v1/oauth/requests/req_x", "/v1/oauth/requests/req_x/decision", "/V1/OAUTH/REQUESTS/x"]) expect(fits("@cred_authorisation", path), path).toBe(true);
+    for (const path of ["/v1/oauth/requests", "/oauth/authorize", "/oauth/token", "/v1/oauth/request/x"]) expect(fits("@cred_authorisation", path), path).toBe(false);
+    // Every path of the contract with a parameter that is a credential by its name begins with the words of one of
+    // the rules: a new one of that kind is a new rule here, a new case in deploy/proxy-log-check.sh and a new row in
+    // the steps. (The signed upload and download addresses carry theirs in the query string, which is never written.)
+    const contract = readFileSync("contract/openapi.yaml", "utf8");
+    const withOne = [...contract.matchAll(/^ {2}(\/\S*\{\w*(?:secret|code|token|key|sig|password|request_id)\w*\}\S*):$/gim)].map((m) => m[1]!);
+    expect(withOne).toEqual([
+      "/v1/device-codes/{code}",
+      "/v1/device-codes/{code}/request",
+      "/v1/device-codes/{code}/approve",
+      "/v1/device-codes/{code}/deny",
+      "/v1/oauth/requests/{request_id}",
+      "/v1/oauth/requests/{request_id}/decision",
+      "/c/{secret}.svg",
+    ]);
+    for (const path of withOne) expect(Object.keys(rules).filter((rule) => rule !== "@backslash" && fits(rule, path)), path).toHaveLength(1);
+    // The check sends paths that leave each of the three places by `..`, and one that names Caddy's placeholders.
+    for (const sent of ['leave "/c/$secret.svg/.." /c', 'leave "/v1/device-codes/$code/.." /v1/device-codes', 'leave "/v1/oauth/requests/$number/.." /v1/oauth/requests']) expect(check).toContain(sent);
+    expect(check).toContain("named='/made-up/{http.request.header.Authorization}/{http.request.uri.query}'");
+    // Each rule has its made-up case in the check, and its row in the steps.
+    for (const written of ["/c/[cred]", "/v1/device-codes/[cred]", "/v1/oauth/requests/[cred]"]) {
+      expect(check, written).toContain(`check "$(paths '${written}')"`);
+      expect(check, written).toContain(`check "$(hits '${written}' `);
+      expect(steps, written).toContain(`\`${written}\``);
+    }
   });
 
   it("goes to one file in a directory of the host that only the proxy mounts, never to the container's output; the file is the proxy's user's alone", () => {
@@ -251,10 +313,15 @@ describe("the proxy's access log (deploy/proxy/Caddyfile, deploy/docker-compose.
     expect(live).toContain("sudo install -d -o 10001 -g 10001 -m 700 /srv/keepessence/proxy-logs");
   });
 
-  it("a new file at 00:00 every day and at 100 MiB; a rolled-off file goes after 14 days and at most 30 are kept: the numbers the steps give", () => {
+  it("a new file at 00:00 every day and at 100 MiB; a rolled-off file goes when its name is 11 days old, so that no line is kept 14 days; at most 30 are kept: the numbers the steps give", () => {
     const writer = /\n\t\toutput file \/var\/log\/caddy\/access\.log \{\n([\s\S]*?)\n\t\t\}\n/.exec(block)![1]!;
-    expect(said(writer).split("\n").map((line) => line.trim()).filter(Boolean)).toEqual(["mode 0600", "roll_at 00:00", "roll_size 100MiB", "roll_keep_for 14d", "roll_keep 30", "roll_uncompressed"]);
-    for (const told of ["每天 00:00 UTC", "满 100 MiB", "已经满 14 天", "最多留 30 个", "约 3 GiB"]) expect(steps, told).toContain(told);
+    expect(said(writer).split("\n").map((line) => line.trim()).filter(Boolean)).toEqual(["mode 0600", "roll_at 00:00", "roll_size 100MiB", "roll_keep_for 11d", "roll_keep 30", "roll_uncompressed"]);
+    // A file is deleted by the time in its name, at a roll: it can be kept until that is `keep` days ago to the
+    // millisecond, and then until the next daily roll; and its first line is a day older than its name. So a line
+    // lives keep + 2 days at the most, and that has to be less than 14, not 14 give or take a timer's milliseconds.
+    const keep = Number(/^\t\t\troll_keep_for (\d+)d$/m.exec(writer)![1]);
+    expect(keep + 2).toBeLessThan(14);
+    for (const told of ["每天 00:00 UTC", "满 100 MiB", `超过 ${keep} 天`, `最多 ${keep + 2} 天`, "最多留 30 个", "约 3 GiB"]) expect(steps, told).toContain(told);
   });
 
   it("the health check of the proxy's own container is the one request that is not written", () => {
@@ -277,7 +344,7 @@ describe("the proxy's access log (deploy/proxy/Caddyfile, deploy/docker-compose.
     expect(caddyfile.match(/# The access log: from here/g)).toHaveLength(1);
     expect(caddyfile.match(/# The access log: to here/g)).toHaveLength(1);
     const without = caddyfile.slice(0, from) + caddyfile.slice(to + TO.length);
-    expect(said(without)).not.toMatch(/log_append|log_skip|@own_check|output file|\/var\/log/);
+    expect(said(without)).not.toMatch(/log_append|log_skip|@own_check|output file|\/var\/log|ke_logged_path|path_regexp|\[cred\]/);
     expect(without).toMatch(/\n\treverse_proxy \{\n\t\t# One line/);
     expect(without).toContain("import /etc/caddy/upstream");
     // The steps give the command that takes exactly those lines out, and the one that makes the proxy read the file.
@@ -285,14 +352,17 @@ describe("the proxy's access log (deploy/proxy/Caddyfile, deploy/docker-compose.
     expect(steps).toContain("$C exec -T app caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile");
   });
 
-  const check = readFileSync("deploy/proxy-log-check.sh", "utf8");
   it("deploy/proxy-log-check.sh can be run, takes the image and the two files from the deployment's, and writes nothing into the checkout", () => {
     expect(statSync("deploy/proxy-log-check.sh").mode & 0o111).toBe(0o111);
     expect(check).toContain(`image=$(sed -n 's/^    image: \\(caddy:[^ ]*\\)$/\\1/p' "$here/docker-compose.yml" | head -n 1)`);
     expect(check).toContain('cp "$here/docker-compose.yml" "$work/deploy/docker-compose.yml"');
-    expect(check).toContain(`sed 's/^\\(\\t\\tlb_try_duration\\) 90s$/\\1 2s/' "$here/proxy/Caddyfile" > "$work/deploy/proxy/Caddyfile"`);
-    // The one line of the Caddyfile its copy changes is there to be changed.
+    expect(check).toContain(`sed -e 's/^\\(\\t\\tlb_try_duration\\) 90s$/\\1 2s/' -e 's/^\\(\\t\\t\\troll_size\\) 100MiB$/\\1 1MiB/' "$here/proxy/Caddyfile" > "$work/deploy/proxy/Caddyfile"`);
+    // The two lines of the Caddyfile its copy changes are there to be changed; how long a file is kept is read from
+    // the Caddyfile and left as it is.
     expect(caddyfile.match(/^\t\tlb_try_duration 90s$/gm)).toHaveLength(1);
+    expect(caddyfile.match(/^\t\t\troll_size 100MiB$/gm)).toHaveLength(1);
+    expect(check).toContain(`keep=$(sed -n 's/^\\t\\t\\troll_keep_for \\([0-9][0-9]*\\)d$/\\1/p' "$here/proxy/Caddyfile")`);
+    expect(check).not.toMatch(/roll_keep_for[^\n]*\/[^\n]*> "\$work/);
     // $here is read from, never written to: not deploy/.env, not proxy/upstream. A project and a port of its own.
     expect(check).not.toMatch(/>{1,2} ?"?\$here|\$here\/\.env|\$here\/proxy\/upstream|\$here\/app\.env/);
     expect(check).toContain("COMPOSE_PROJECT_NAME=$project");
@@ -310,14 +380,16 @@ describe("the proxy's access log (deploy/proxy/Caddyfile, deploy/docker-compose.
   // CI there is one, and without it the test fails instead.
   const hasCompose = spawnSync("docker", ["compose", "version"]).status === 0 && spawnSync("docker", ["info"]).status === 0;
   it.skipIf(!hasCompose && !process.env.CI)(
-    "run for real with made-up requests: every line of the log is those six things, and nothing of a query string, a header or a body is in the log or in the container's output",
+    "run for real with made-up requests: every line of the log is those six things; nothing of a query string, a header, a body or a credential in a path is in the log, in a file rolled off it or in the container's output; after a roll no line of a file of one day is older than 13 x 24 h",
     () => {
       const r = spawnSync("bash", ["deploy/proxy-log-check.sh"], { encoding: "utf8", timeout: 170_000 });
       const told = `${r.stdout}${r.stderr}`;
       expect(told).toContain("proxy-log-check: all hold, on caddy:");
       expect(told).not.toContain("FAIL");
       expect(r.status, told).toBe(0);
-      expect(r.stdout.match(/^ok {4}/gm)).toHaveLength(19);
+      expect(r.stdout.match(/^ok {4}/gm)).toHaveLength(43);
+      // The two cases in which the proxy does not keep a line under 14 days, shown as the steps describe them.
+      expect(r.stdout.match(/^known not kept to: /gm)).toHaveLength(2);
     },
     180_000,
   );
