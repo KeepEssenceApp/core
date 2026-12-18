@@ -157,14 +157,28 @@ export function errorResponse(e: unknown, lang: Lang, request: Request): Respons
   return Response.json(err("server_error").body(lang), { status: 500 });
 }
 
-async function readBody(op: ContractOperation, request: Request): Promise<Record<string, any>> {
-  if (!op.bodyType) return {};
+/** A name that stands more than once in a query string or in a form. */
+function hasRepeatedName(params: URLSearchParams): boolean {
+  const seen = new Set<string>();
+  for (const name of params.keys()) {
+    if (seen.has(name)) return true;
+    seen.add(name);
+  }
+  return false;
+}
+
+/** The request's body as an object. `repeated`: it is a form, and a name stands in it more than once (the object then holds the last). */
+async function readBody(op: ContractOperation, request: Request): Promise<{ body: Record<string, any>; repeated: boolean }> {
+  if (!op.bodyType) return { body: {}, repeated: false };
   const text = new TextDecoder().decode(await request.arrayBuffer());
   if (!text.trim()) {
     if (op.bodyRequired) throw err("bad_request", "缺少请求内容。", "The request body is missing.");
-    return {};
+    return { body: {}, repeated: false };
   }
-  if (op.bodyType === "application/x-www-form-urlencoded") return Object.fromEntries(new URLSearchParams(text));
+  if (op.bodyType === "application/x-www-form-urlencoded") {
+    const form = new URLSearchParams(text);
+    return { body: Object.fromEntries(form), repeated: hasRepeatedName(form) };
+  }
   let body: unknown;
   try {
     body = JSON.parse(text);
@@ -172,7 +186,7 @@ async function readBody(op: ContractOperation, request: Request): Promise<Record
     throw err("bad_request", "请求内容不是合法的 JSON。", "The request body is not valid JSON.");
   }
   if (typeof body !== "object" || body === null || Array.isArray(body)) throw err("bad_request", "请求内容应为 JSON 对象。", "The request body must be a JSON object.");
-  return body as Record<string, any>;
+  return { body: body as Record<string, any>, repeated: false };
 }
 
 async function run(op: ContractOperation, handler: Handler, env: Env, request: Request, pathParams: Record<string, string>, exec?: ExecutionContext): Promise<Response> {
@@ -203,6 +217,11 @@ async function run(op: ContractOperation, handler: Handler, env: Env, request: R
     } else if (op.auth === "assistant" && op.operationId !== "assistantEndpoint") {
       cx.assistant = await authAssistant(env, cx.bearer ?? null);
     }
+    // A name given more than once, in the query string or in a form: the operations that take a parameter once only
+    // (handlers/oauth.ts) answer here, before the contract is asked and before anything is looked up. The request is
+    // counted first, as the handler counts any other.
+    const repeated = oauth.REPEATED_PARAMETER[op.operationId];
+    if (repeated && hasRepeatedName(url.searchParams)) return respond(await repeated(cx));
     // Parameters, checked against the contract.
     for (const p of op.params) {
       if (p.in === "path") {
@@ -225,7 +244,11 @@ async function run(op: ContractOperation, handler: Handler, env: Env, request: R
       }
     }
     // The assistant endpoint reads its own body: JSON-RPC has its own error shape.
-    if (op.operationId !== "assistantEndpoint") cx.body = await readBody(op, request);
+    if (op.operationId !== "assistantEndpoint") {
+      const read = await readBody(op, request);
+      if (repeated && read.repeated) return respond(await repeated(cx));
+      cx.body = read.body;
+    }
     try {
       PRECHECKS[op.operationId]?.(cx.body);
       if (op.body && op.operationId !== "assistantEndpoint") assertValid(cx.body, op.body, op.operationId === "submitResult" ? "invalid_result" : "bad_request");

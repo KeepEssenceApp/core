@@ -47,33 +47,55 @@ export const getProtectedResourceMetadata: Handler = async (cx) =>
     bearer_methods_supported: ["header"],
   });
 
-/** Something stands before an `@` in the part that names the host: `https://name@host/`, also with nothing before the `@`. */
+/** A control character: U+0000 to U+001F, and U+007F. */
+const CONTROL = /[\u0000-\u001f\u007f]/;
+/** Schemes a redirect address may not have, written with the colon. Any other is an app's own. Names are added to this list, never taken off it. */
+const REFUSED_SCHEMES = ["javascript:", "data:", "file:", "vbscript:", "blob:", "about:", "ftp:", "ws:", "wss:", "view-source:", "jar:", "filesystem:", "mailto:", "tel:"];
+
+/**
+ * An `@` in the part that names the host, with something before it or with nothing: `https://name@host/`,
+ * `https://@host/`. For http and https that part starts after the colon and any run of slashes of either kind, none
+ * included, as a browser reads it (`https:@host`, `https:/@host`, `https:///@host`). For an app's own scheme there is
+ * such a part only after two of them (`app://@host`): `app:path@x` and `app:/path@x` have the `@` in the path. An `@`
+ * in the path or in the query is not one.
+ */
 function hasUserInfo(uri: string, url: URL): boolean {
-  return url.username !== "" || url.password !== "" || /^[a-z][a-z0-9+.-]*:[\\/]{2}[^\\/?#]*@/i.test(uri);
+  if (url.username !== "" || url.password !== "") return true;
+  const web = url.protocol === "http:" || url.protocol === "https:";
+  const host = (web ? /^[\u0000-\u0020]*[a-z][a-z0-9+.-]*:[\\/]*([^\\/?#]*)/i : /^[\u0000-\u0020]*[a-z][a-z0-9+.-]*:[\\/]{2}([^\\/?#]*)/i).exec(uri);
+  return host !== null && host[1].includes("@");
 }
 
 /**
- * https anywhere, http only on the loopback interface, or an app's own scheme. Never with user information before
- * the host, and never longer than URI_MAX.
+ * https anywhere, http only on the loopback interface, or an app's own scheme. Never with an `@` in the part that
+ * names the host, never with a `#` (an empty one at the end is one), never with a control character, and never longer
+ * than URI_MAX.
  */
 function redirectAllowed(uri: string): boolean {
   if (uri.length > URI_MAX) return false;
+  if (uri.includes("#") || CONTROL.test(uri)) return false;
   let url: URL;
   try {
     url = new URL(uri);
   } catch {
     return false;
   }
-  if (url.hash) return false;
   if (hasUserInfo(uri, url)) return false;
   if (url.protocol === "https:") return true;
   if (url.protocol === "http:") return ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
-  return !["javascript:", "data:", "file:", "vbscript:", "blob:", "about:"].includes(url.protocol) && /^[a-z][a-z0-9+.-]*:$/.test(url.protocol);
+  return !REFUSED_SCHEMES.includes(url.protocol) && /^[a-z][a-z0-9+.-]*:$/.test(url.protocol);
 }
 
-/** An address with one of these schemes (written with the colon), URI_MAX characters at most. */
+/**
+ * An address on the web, written the plain way: one of these schemes (written with the colon), then `//`, then a host
+ * with no `@` before it; no backslash, no white space and no control character anywhere; URI_MAX characters at most.
+ * `https:/path` and `https:path` are not: a browser reads those as a path on the page they stand on.
+ */
 function addressWith(schemes: string[], value: unknown): value is string {
   if (typeof value !== "string" || value.length > URI_MAX) return false;
+  if (/[\s\\]/.test(value) || CONTROL.test(value)) return false;
+  const host = /^[a-z][a-z0-9+.-]*:\/\/([^/?#]*)/i.exec(value);
+  if (host === null || host[1] === "" || host[1].includes("@")) return false;
   try {
     return schemes.includes(new URL(value).protocol);
   } catch {
@@ -85,9 +107,38 @@ const httpsAddress = (value: unknown) => addressWith(["https:"], value);
 /** What a client_uri may be: where the client's own page is, on the web. */
 const webAddress = (value: unknown) => addressWith(["http:", "https:"], value);
 
-async function limitPublic(cx: Cx, name: string): Promise<void> {
-  await rateLimit(cx.env, `${name}:${await ipKey(cx.env, cx.request)}`, num(cx.env.PUBLIC_RATE_PER_10_MIN, 30), 10 * MINUTE);
+/**
+ * RFC 6749 3.1: a parameter is given once. What each of these operations answers when a name stands more than once in
+ * its query string or in its form, whatever the name (one this server reads or not) and whatever the values (the
+ * same one twice too). It is asked before the contract and before the handler (app.ts), so nothing has been looked
+ * up, and nothing is kept but the count: such a request is counted like any other request to the operation, in the
+ * count its handler keeps, and past that limit it gets the handler's 429. The words are fixed: nothing of the
+ * request is in them.
+ */
+export const REPEATED_PARAMETER: Record<string, (cx: Cx) => Promise<Result>> = {
+  authorize: async (cx) => {
+    await countAuthorize(cx);
+    throw repeatedParameter();
+  },
+  token: async (cx) => {
+    await countToken(cx);
+    return oauthError("invalid_request", "a parameter is given more than once");
+  },
+  revoke: async (cx) => {
+    await countRevoke(cx);
+    throw repeatedParameter();
+  },
+};
+const repeatedParameter = () => err("bad_request", "同一个参数出现了不止一次。", "A parameter is given more than once.");
+
+/** Counts a request to a public operation by the address it comes from; `times` the public limit in 10 minutes, then 429. */
+async function limitPublic(cx: Cx, name: string, times = 1): Promise<void> {
+  await rateLimit(cx.env, `${name}:${await ipKey(cx.env, cx.request)}`, num(cx.env.PUBLIC_RATE_PER_10_MIN, 30) * times, 10 * MINUTE);
 }
+/** The count of each operation that takes a parameter once only: its handler starts with it, and so does REPEATED_PARAMETER. */
+const countAuthorize = (cx: Cx) => limitPublic(cx, "oauth-authorize");
+const countToken = (cx: Cx) => limitPublic(cx, "oauth-token", 10);
+const countRevoke = (cx: Cx) => limitPublic(cx, "oauth-revoke", 10);
 
 export const registerClient: Handler = async (cx) => {
   await limitPublic(cx, "oauth-register");
@@ -164,7 +215,7 @@ async function resolveClient(env: Env, clientId: string): Promise<Client | null>
 
 /** Start of the flow: validate, remember the request for 10 minutes, send the browser to the allow page. */
 export const authorize: Handler = async (cx) => {
-  await limitPublic(cx, "oauth-authorize");
+  await countAuthorize(cx);
   const q = cx.query;
   const client = await resolveClient(cx.env, q.client_id);
   if (!client) throw err("bad_request", "不认识这个 client_id。", "Unknown client_id.");
@@ -309,7 +360,7 @@ async function liveAssistant(env: Env, userId: string, assistantId: string): Pro
 }
 
 export const token: Handler = async (cx) => {
-  await rateLimit(cx.env, `oauth-token:${await ipKey(cx.env, cx.request)}`, num(cx.env.PUBLIC_RATE_PER_10_MIN, 30) * 10, 10 * MINUTE);
+  await countToken(cx);
   const b = cx.body;
   if (b.grant_type === "authorization_code") {
     if (!b.code || !b.code_verifier) return oauthError("invalid_request", "code and code_verifier are required");
@@ -362,7 +413,7 @@ export const token: Handler = async (cx) => {
  *   leaves the lists, its claims go back, and the steps and waiting items it was the default for fall back.
  */
 export const revoke: Handler = async (cx) => {
-  await rateLimit(cx.env, `oauth-revoke:${await ipKey(cx.env, cx.request)}`, num(cx.env.PUBLIC_RATE_PER_10_MIN, 30) * 10, 10 * MINUTE);
+  await countRevoke(cx);
   const hash = await sha256Hex(String(cx.body.token ?? ""));
   const row =
     (await cx.env.DB.prepare("SELECT user_id, assistant_id FROM oauth_refresh WHERE credential_hash = ?").bind(hash).first<any>()) ??
