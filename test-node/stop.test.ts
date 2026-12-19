@@ -976,7 +976,7 @@ describe("KEY_COPY at the start", () => {
   it.each<Record<string, string>>([{ KEY_COPY: "1" }, { KEY_COPY: "on", KEY_MASTER_KEYS: "1:mistyped" }])("%j: one warning, that copying is asked for and there is no master key", async (settings) => {
     const s = await start(settings);
     const lines = s.out().split("\n").filter((l) => l.includes("KEY_COPY"));
-    expect(lines).toEqual(["KEY_COPY is on but KEY_MASTER_KEYS holds no usable master key: keys cannot be copied and no copy is made of a new key; the copies kept so far are left as they are"]);
+    expect(lines).toEqual(["KEY_COPY is on but KEY_MASTER_KEYS holds no usable master key: the switch is off, keys cannot be copied, no copy is made of a new key, and the copies kept so far are removed"]);
     expect(s.out()).not.toContain("mistyped");
   });
 
@@ -995,7 +995,7 @@ describe("the switches of keys at the start", () => {
   const MISTYPED = "made-up-value-that-is-no-switch";
   const sentence = (setting: string, name: string) =>
     `${setting} is set to a value that is neither on (1, true, on) nor off (0, false, off): it is taken as not set, so ${name} is off, the default of the contract` +
-    (name === "key_copy" ? "; the copies of keys kept so far are left as they are" : "");
+    (name === "key_copy" ? "; the copies of keys kept so far are removed" : "");
   const about = (out: string) => out.split("\n").filter((l) => /KEY_COPY|ANALYZER_KEY_DELETE|KEY_DELETE_KEEPS_TITLE/.test(l));
 
   it.each([

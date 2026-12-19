@@ -225,6 +225,33 @@ export function modelStub(answer: (request: any) => unknown, calls: any[] = []):
 
 export const LLM = { LLM_API_KEY: "test-model-key", LLM_BASE_URL: "https://model.test" };
 
+/**
+ * The same environment with its database watched: every statement that is prepared is noted in `seen`, and
+ * `beforeBatch`, when given, runs once, just before the first batch is handed to the database. That is where
+ * another request would land that arrives while this one is under way.
+ */
+export function watchedDb(env: Env, beforeBatch?: () => Promise<void>): { env: Env; seen: string[] } {
+  const seen: string[] = [];
+  let waiting = beforeBatch;
+  const real = env.DB as any;
+  const DB = new Proxy(real, {
+    get(target, prop) {
+      if (prop === "prepare") return (sql: string) => (seen.push(sql), target.prepare(sql));
+      if (prop === "batch") {
+        return async (statements: D1PreparedStatement[]) => {
+          const hook = waiting;
+          waiting = undefined;
+          if (hook) await hook();
+          return target.batch(statements);
+        };
+      }
+      const value = target[prop];
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  }) as D1Database;
+  return { env: { ...env, DB }, seen };
+}
+
 export async function db(env: Env, sql: string, ...binds: unknown[]): Promise<any[]> {
   return (await env.DB.prepare(sql).bind(...binds).all()).results;
 }

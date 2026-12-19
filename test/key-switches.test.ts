@@ -9,7 +9,7 @@ import { describe, expect, it } from "vitest";
 import { runHourly } from "../src/cron";
 import type { Env } from "../src/env";
 import { CONTRACT } from "../src/generated/contract";
-import { SWITCH_NAMES, switchSetting, switchWarnings, type SwitchName } from "../src/services/keys";
+import { keyCopyWarning, SWITCH_NAMES, switchSetting, switchWarnings, type SwitchName } from "../src/services/keys";
 import { b64url } from "../src/util";
 import { call, db, makeEnv, makeKey, rpc, saveText, signIn, type Session } from "./helpers";
 
@@ -64,7 +64,7 @@ const WHEN: Record<SwitchName, { on: string; off: string }> = {
 };
 const warningOf = (name: SwitchName, state: "on" | "off") =>
   `${SETTING[name]} is set to a value that is neither on (1, true, on) nor off (0, false, off): it is taken as not set, so ${name} is ${state}, the default of the contract` +
-  (name === "key_copy" ? "; the copies of keys kept so far are left as they are" : "");
+  (name === "key_copy" && state === "off" ? "; the copies of keys kept so far are removed" : "");
 
 describe.each(SWITCH_NAMES)("K33 switches: %s and the deployment's own setting", (name) => {
   it(`K33 switches: ${name} not set: the default of the contract, which is off; no warning`, async () => {
@@ -132,37 +132,66 @@ describe("K33 switches: how a setting is read", () => {
     expect(switchWarnings(makeEnv())).toEqual([]);
   });
 
-  it("K33 switches: an unreadable KEY_COPY stops copying and removes no copy; one that says off, or none, removes them", async () => {
+  it("K33 switches: while key_copy is off the server keeps no copy of any key, whatever made it off; while it is on the copies stay", async () => {
     const on = makeEnv({ KEY_COPY: "1", KEY_MASTER_KEYS: master } as Partial<Env>);
     const user = await signIn(on);
     // With the switch on the answer of making a key does not hold it: its text is what copying hands out.
     const textOf = async (id: string): Promise<string> => (await call(on, "POST", `/v1/keys/${id}/copy`, { token: user.token })).json.key;
-    const made = await makeKey(on, user, "writer");
-    const key = await textOf(made.id);
-    expect(key.startsWith("kw_")).toBe(true);
-    const copies = async (env: Env) => (await db(env, "SELECT COUNT(*) AS n FROM keys WHERE cipher IS NOT NULL"))[0].n;
+    const copies = async () => (await db(on, "SELECT COUNT(*) AS n FROM keys WHERE cipher IS NOT NULL OR cipher_version IS NOT NULL"))[0].n;
+    const texts: string[] = [];
+    let made = 0;
+    /** A key with a copy, made while the switch is on. */
+    const withCopy = async () => {
+      const key = await makeKey(on, user, "writer", `Clipper ${++made}`);
+      texts.push(await textOf(key.id));
+      expect(await copies()).toBe(1);
+      return key;
+    };
 
-    // A slip in the setting: copying is off, as the default has it, and the copy is still in its row afterwards,
-    // also after the hourly run that removes the copies of a switch that is off.
-    const slip = makeEnv({ KEY_COPY: MISTYPED, KEY_MASTER_KEYS: master } as Partial<Env>);
-    const listed = (await call(slip, "GET", "/v1/keys", { token: user.token })).json;
-    expect([listed.switches.key_copy, listed.keys[0].can_copy]).toEqual([false, false]);
-    expect((await call(slip, "POST", `/v1/keys/${made.id}/copy`, { token: user.token })).status).toBe(409);
-    await runHourly(slip);
-    expect(await copies(slip)).toBe(1);
-    // The slip put right: the same key is copied again.
-    expect((await textOf(made.id)) === key).toBe(true);
+    // Off, each way a deployment gets there. The copies go at the hourly run, and before anything of the keys is
+    // answered; the list reports off and no key can be copied, and nothing brings a copy back.
+    const OFF: [string, Partial<Env>][] = [
+      ["set off", { KEY_COPY: "0", KEY_MASTER_KEYS: master }],
+      ["not set", { KEY_MASTER_KEYS: master }],
+      ["a setting that cannot be read", { KEY_COPY: MISTYPED, KEY_MASTER_KEYS: master }],
+      ["set on, no master key", { KEY_COPY: "1" }],
+      ["set on, a master key that cannot be used", { KEY_COPY: "1", KEY_MASTER_KEYS: "1:mistyped" }],
+      ["set on, a master key of the wrong length", { KEY_COPY: "1", KEY_MASTER_KEYS: `1:${b64url(crypto.getRandomValues(new Uint8Array(16)))}` }],
+    ] as [string, Partial<Env>][];
+    for (const [how, settings] of OFF) {
+      const off = makeEnv(settings);
+      const first = await withCopy();
+      await runHourly(off);
+      expect(`${how}, after the hourly run: ${await copies()}`).toBe(`${how}, after the hourly run: 0`);
+      const second = await withCopy();
+      const listed = (await call(off, "GET", "/v1/keys", { token: user.token })).json;
+      expect(`${how}, after the list was read: ${await copies()}`).toBe(`${how}, after the list was read: 0`);
+      expect([how, listed.switches.key_copy, listed.keys.some((k: any) => k.can_copy)]).toEqual([how, false, false]);
+      const third = await withCopy();
+      expect(`${how}: ${(await call(off, "POST", `/v1/keys/${third.id}/copy`, { token: user.token })).status}, ${await copies()}`).toBe(`${how}: 409, 0`);
+      // On again: the keys made before have no copy and get none.
+      expect(`${how}: ${(await call(on, "POST", `/v1/keys/${third.id}/copy`, { token: user.token })).status}`).toBe(`${how}: 409`);
+      const again = (await call(on, "GET", "/v1/keys", { token: user.token })).json.keys;
+      expect([first, second, third].map((k) => again.find((x: any) => x.id === k.id).can_copy)).toEqual([false, false, false]);
+    }
+    // What the server says of it as it starts.
+    expect(keyCopyWarning(makeEnv({ KEY_COPY: "1" } as Partial<Env>))).toBe(
+      "KEY_COPY is on but KEY_MASTER_KEYS holds no usable master key: the switch is off, keys cannot be copied, no copy is made of a new key, and the copies kept so far are removed",
+    );
+    expect(switchWarnings(makeEnv({ KEY_COPY: MISTYPED, KEY_MASTER_KEYS: master } as Partial<Env>))).toEqual([warningOf("key_copy", "off")]);
 
-    // A setting that says off is the deployment's word, and the copies go, as they do where nothing is set.
-    const off = makeEnv({ KEY_COPY: "off", KEY_MASTER_KEYS: master } as Partial<Env>);
-    await runHourly(off);
-    expect(await copies(off)).toBe(0);
-    const again = await textOf((await makeKey(on, user, "writer", "Second")).id);
-    expect(await copies(on)).toBe(1);
-    await call(makeEnv({ KEY_MASTER_KEYS: master } as Partial<Env>), "GET", "/v1/keys", { token: user.token });
-    expect(await copies(on)).toBe(0);
-    // Both keys go on working by their hash.
-    expect(await saveText(on, key, "Saved with the first key.")).toMatch(/^itm_/);
-    expect(await saveText(on, again, "Saved with the second key.")).toMatch(/^itm_/);
+    // On, each way it is on: the copy stays through the hourly run and the reading of the list, and is handed out.
+    const kept = await withCopy();
+    const text = texts.at(-1)!;
+    const second = `2:${b64url(crypto.getRandomValues(new Uint8Array(32)))}`;
+    for (const settings of [{ KEY_COPY: "1", KEY_MASTER_KEYS: master }, { KEY_COPY: " ON ", KEY_MASTER_KEYS: master }, { KEY_COPY: "true", KEY_MASTER_KEYS: `${master},${second}` }] as Partial<Env>[]) {
+      const still = makeEnv(settings);
+      await runHourly(still);
+      const listed = (await call(still, "GET", "/v1/keys", { token: user.token })).json;
+      expect([listed.switches.key_copy, listed.keys.find((k: any) => k.id === kept.id).can_copy, await copies()]).toEqual([true, true, 1]);
+      expect(((await call(still, "POST", `/v1/keys/${kept.id}/copy`, { token: user.token })).json.key as string) === text).toBe(true);
+    }
+    // Every key made here goes on working by its hash, with a copy or without.
+    for (const [i, t] of texts.entries()) expect(await saveText(on, t, `Saved with key ${i + 1}.`)).toMatch(/^itm_/);
   });
 });

@@ -109,13 +109,15 @@ export function switchWarnings(env: Env): string[] {
   return SWITCH_NAMES.filter((name) => switchSetting(env, name) === "unreadable").map(
     (name) =>
       `${SWITCH_ENV[name]} is set to a value that is neither on (1, true, on) nor off (0, false, off): it is taken as not set, so ${name} is ${CONTRACT.switches[name] === true ? "on" : "off"}, the default of the contract` +
-      (name === "key_copy" ? "; the copies of keys kept so far are left as they are" : ""),
+      (name === "key_copy" && !switchOn(env, "key_copy") ? "; the copies of keys kept so far are removed" : ""),
   );
 }
 
 /**
  * Whether a switch is on in this deployment: what it asks for (`switchAsked`), and for `key_copy` a master key to
- * encrypt with as well. Asked for without one, copying does not work (`keyCopyWarning` says so as the server starts).
+ * encrypt with as well. Asked for without one, the switch is off (`keyCopyWarning` says so as the server starts):
+ * this is what `listKeys` reports, and while it is off the server keeps no copy of any key
+ * (`removeKeyCopiesWhenOff`).
  */
 export function switchOn(env: Env, name: SwitchName): boolean {
   const on = switchAsked(env, name);
@@ -126,7 +128,7 @@ export function switchOn(env: Env, name: SwitchName): boolean {
 /** The sentence for the log when copying is asked for and there is no master key it could work with; else null. */
 export function keyCopyWarning(env: Env): string | null {
   if (!switchAsked(env, "key_copy") || masterKeys(env).length > 0) return null;
-  return "KEY_COPY is on but KEY_MASTER_KEYS holds no usable master key: keys cannot be copied and no copy is made of a new key; the copies kept so far are left as they are";
+  return "KEY_COPY is on but KEY_MASTER_KEYS holds no usable master key: the switch is off, keys cannot be copied, no copy is made of a new key, and the copies kept so far are removed";
 }
 
 export function switchesView(env: Env): Record<SwitchName, boolean> {
@@ -160,10 +162,6 @@ export function keyMayUseTool(env: Env, op: Pick<ContractOperation, "key" | "key
 
 // ---------------------------------------------------------------- who is calling
 
-export function looksLikeKey(bearer: string | null | undefined): bearer is string {
-  return typeof bearer === "string" && (bearer.startsWith(KEY_PREFIX.writer) || bearer.startsWith(KEY_PREFIX.analyzer));
-}
-
 export interface KeyCaller {
   key: KeyRow;
   user: UserRow;
@@ -172,13 +170,18 @@ export interface KeyCaller {
 }
 
 /**
- * The key a bearer value is, when it is one that works. Null for anything else: not a key by its prefix, unknown,
- * revoked, of a suspended account, or an `analyzer` key whose assistant is gone. The caller then goes on to the
- * credentials there were before keys, which answer 401 for a value they do not know.
+ * The key a bearer value is, when it is one that works. Null for anything else: unknown, revoked, of a suspended
+ * account, or an `analyzer` key whose assistant is gone. The caller then goes on to the credentials there were
+ * before keys, which answer 401 for a value they do not know.
+ *
+ * Whether a value is a key is asked of the table, by its hash, for every value that comes: a credential is
+ * recognised by being found, never by how it begins. What kind of key it is, is what its row says.
  */
 export async function authKey(env: Env, bearer: string | null | undefined): Promise<KeyCaller | null> {
-  if (!looksLikeKey(bearer)) return null;
+  if (typeof bearer !== "string" || bearer === "") return null;
   const key = await env.DB.prepare("SELECT * FROM keys WHERE key_hash = ? AND revoked_at IS NULL").bind(await sha256Hex(bearer)).first<KeyRow>();
+  // Found, and so a key. One more thing is held of it, and it can only refuse: the value begins as a key of the
+  // kind its row says begins, as it did when it was made.
   if (!key || key.key_hash === null || !bearer.startsWith(KEY_PREFIX[key.kind])) return null;
   const user = await env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(key.user_id).first<UserRow>();
   if (!user || user.suspended_at !== null) return null;
@@ -536,16 +539,13 @@ export function revokeDeviceKeyStatement(env: Env, device: Pick<DeviceRow, "id" 
  * copy of any key that could be decrypted. The keys go on working by their hash. Run when the server starts, every
  * hour, and before anything of the keys is answered; when there is nothing to remove it is one statement.
  *
- * Off is what the deployment asks for (`switchAsked`), not "copying cannot work now": a master key that is missing
- * or mistyped while the switch is asked on removes nothing, and neither does a setting of the switch that cannot be
- * read. Those copies cannot be opened (the first) or given out (the second) until the configuration is put right,
- * and a slip in it does not cost every user the copies of their keys.
+ * Off is what `switchOn` says and `listKeys` reports, whatever made it so: a setting that says off, no setting where
+ * the default is off, a setting that cannot be read, or a setting that says on with no master key that can be used.
+ * In each of them the copies go, and nothing brings them back: a copy is made again only of a key made after the
+ * switch is on again.
  */
 export async function removeKeyCopiesWhenOff(env: Env): Promise<number> {
-  if (switchAsked(env, "key_copy")) return 0;
-  // Removing cannot be taken back, so it is done on a setting that says off or on none at all, and not on one that
-  // cannot be read: that one is a slip to be put right, and says nothing of what the deployment wants.
-  if (switchSetting(env, "key_copy") === "unreadable") return 0;
+  if (switchOn(env, "key_copy")) return 0;
   const done = await env.DB.prepare("UPDATE keys SET cipher = NULL, cipher_version = NULL WHERE cipher IS NOT NULL").run();
   const n = done.meta.changes ?? 0;
   if (n > 0) console.log(`key copies: the switch is off, ${n} removed`);

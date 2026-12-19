@@ -237,8 +237,9 @@ async function run(op: ContractOperation, handler: Handler, env: Env, request: R
       body: {},
     };
     // Who is calling, and may they.
-    // A key first (core#186): it is told from every other credential by its prefix, and a value that is no key
-    // that works goes on to the credentials there were before, which answer 401 for what they do not know.
+    // A key first (core#186): whether the value is a key is asked of the table of keys, by its hash. One that is
+    // not found there, or is found and does not work, goes on to the credentials there were before, which answer
+    // 401 for what they do not know. No credential is told from another by how it begins.
     const caller = op.auth === "device" || (op.auth === "assistant" && op.operationId !== "assistantEndpoint") ? await authKey(env, cx.bearer) : null;
     if (caller) {
       cx.key = caller.key;

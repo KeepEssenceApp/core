@@ -9,7 +9,7 @@ import { err } from "../errors";
 import { CONTRACT } from "../generated/contract";
 import { NO_CONTENT, ok, type AssistantRow, type Cx, type DeviceRow, type Handler, type UserRow } from "../types";
 import { charLen, decodeCursor, encodeCursor, iso, newId, sha256Hex } from "../util";
-import { builtinActor, deviceIsLive, revokeAssistantStatements } from "../services/accounts";
+import { builtinActor, deviceIsLive, revokeAssistantStatements, revokeKeyAssistantsStatements } from "../services/accounts";
 import { rateLimit } from "../services/guard";
 import {
   ANALYZER_STEPS,
@@ -315,36 +315,24 @@ export async function revokeMadeKey(env: Env, user: UserRow, key: KeyRow): Promi
 }
 
 /**
- * The statements that revoke every key the user made and that still works, and how many keys that is: what the
- * operator's sign-out of an account does besides revoking its devices (core PR #198, cto's third point). Each key
- * goes as it does when its user revokes it (`revokeMadeKey`): the hash and the encrypted copy leave the row, the row
- * stays as what the record of its use hangs on, and an `analyzer` key takes the assistant that stands for it with
- * it: what that assistant had claimed is released, and a role it held falls back as for any assistant that is
- * disconnected. Keys of other accounts, keys revoked earlier and devices listed as keys are not touched here.
+ * The statements that revoke every key the user made and that still works: what the operator's sign-out of an
+ * account does besides revoking its devices. Each key goes as it does when its user revokes it (`revokeMadeKey`):
+ * the hash and the encrypted copy leave the row, the row stays as what the record of its use hangs on, and an
+ * `analyzer` key takes the assistant that stands for it with it: what that assistant had claimed is released, and a
+ * role it held falls back as for any assistant that is disconnected. Keys of other accounts, keys revoked earlier
+ * and devices listed as keys are not touched here.
+ *
+ * Nothing is read beforehand. Which keys and which assistants there are is asked inside the statements, so in the
+ * one batch they run in, which is one transaction, they are the ones there are at that moment. The assistants go
+ * first, found by their keys; the keys last.
  *
  * No line is written into the record of a key's use: the contract has no word for a revocation yet (spec#74).
  */
-export async function revokeMadeKeysStatements(env: Env, user: Pick<UserRow, "id">, t: number): Promise<{ statements: D1PreparedStatement[]; keys: number }> {
-  const made = (
-    await env.DB.prepare(
-      `SELECT k.id, a.id AS assistant_id FROM keys k
-       LEFT JOIN assistants a ON a.id = k.assistant_id AND a.user_id = k.user_id AND a.revoked_at IS NULL
-       WHERE k.user_id = ? AND k.device_id IS NULL AND k.revoked_at IS NULL`,
-    )
-      .bind(user.id)
-      .all<{ id: string; assistant_id: string | null }>()
-  ).results;
-  if (made.length === 0) return { statements: [], keys: 0 };
-  // The built-in assistant a role falls back to. Read from its row and not through `builtinActor`, which has none
-  // for a suspended account: an account that is suspended and then signed out gets the same fallback.
-  const worker = await env.DB.prepare("SELECT id FROM assistants WHERE user_id = ? AND built_in = 'worker' AND revoked_at IS NULL").bind(user.id).first<{ id: string }>();
-  const statements = [
-    env.DB.prepare("UPDATE keys SET revoked_at = ?1, key_hash = NULL, cipher = NULL, cipher_version = NULL WHERE device_id IS NULL AND user_id = ?2 AND revoked_at IS NULL").bind(t, user.id),
+export function revokeMadeKeysStatements(env: Env, userId: string, t: number): D1PreparedStatement[] {
+  return [
+    ...revokeKeyAssistantsStatements(env, userId, t),
+    env.DB.prepare("UPDATE keys SET revoked_at = ?1, key_hash = NULL, cipher = NULL, cipher_version = NULL WHERE device_id IS NULL AND user_id = ?2 AND revoked_at IS NULL").bind(t, userId),
   ];
-  for (const key of made) {
-    if (key.assistant_id !== null) statements.push(...revokeAssistantStatements(env, user, { id: key.assistant_id }, worker?.id ?? null, t));
-  }
-  return { statements, keys: made.length };
 }
 
 export const revokeKey: Handler = async (cx) => {

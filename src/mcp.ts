@@ -196,7 +196,7 @@ export async function handleMcp(env: Env, request: Request, lang: Lang, origin: 
   let caller: Caller;
   try {
     const bearer = bearerOf(request);
-    // A key first: by its prefix it is none of the credentials there were before. One that does not work (unknown,
+    // A key first: whether the value is one is asked of the table of keys, by its hash. One that does not work (unknown,
     // revoked, of a suspended account) is answered by them, with the 401 they give for a value they do not know.
     const key = await authKey(env, bearer);
     caller = key ? { key } : { actor: await authAssistant(env, bearer) };

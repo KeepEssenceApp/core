@@ -835,19 +835,23 @@ const signOutUser: AdminHandler = async (env, _request, params) => {
   const user = await env.DB.prepare("SELECT id, email FROM users WHERE id = ?").bind(params.id).first<{ id: string; email: string }>();
   if (!user) throw err("not_found");
   const t = now();
-  const made = await revokeMadeKeysStatements(env, user, t);
+  // One batch, which is one transaction: the devices and the keys go together or not at all, and what is counted
+  // and what is revoked is what there is at that moment. Nothing of the keys is read before it.
   const res = await env.DB.batch([
-    // First, while the devices still count as live: the entry says how many were signed out.
+    // First, while the devices and the keys still count as live: the entry says how many were signed out.
     env.DB.prepare(
       `INSERT INTO admin_audit (id, at, action, target, detail, source)
-       SELECT ?1, ?2, 'user.sign_out', ?3, ?4 || '; devices: ' || COUNT(*) || ?5, 'core' FROM devices WHERE user_id = ?3 AND revoked_at IS NULL`,
-    ).bind(newId("aud"), t, user.id, user.email, made.keys > 0 ? `; keys: ${made.keys}` : ""),
+       SELECT ?1, ?2, 'user.sign_out', ?3,
+              ?4 || '; devices: ' || (SELECT COUNT(*) FROM devices WHERE user_id = ?3 AND revoked_at IS NULL)
+                 || (SELECT CASE WHEN COUNT(*) > 0 THEN '; keys: ' || COUNT(*) ELSE '' END FROM keys WHERE user_id = ?3 AND device_id IS NULL AND revoked_at IS NULL),
+              'core'`,
+    ).bind(newId("aud"), t, user.id, user.email),
     env.DB.prepare("UPDATE devices SET revoked_at = ?, credential_hash = NULL WHERE user_id = ? AND revoked_at IS NULL").bind(t, user.id),
     env.DB.prepare("DELETE FROM push_targets WHERE user_id = ?").bind(user.id),
     // A device that was listed as a key (core#186): what the record of its use hangs on is marked revoked with it.
     env.DB.prepare("UPDATE keys SET revoked_at = ? WHERE user_id = ? AND device_id IS NOT NULL AND revoked_at IS NULL").bind(t, user.id),
-    // The keys the user made: each as when its user revokes it.
-    ...made.statements,
+    // The keys the user made, and the assistants that stand for them: each as when its user revokes it.
+    ...revokeMadeKeysStatements(env, user.id, t),
   ]);
   return json({ revoked: res[1].meta.changes ?? 0 });
 };

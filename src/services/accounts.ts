@@ -292,6 +292,44 @@ export function revokeAssistantStatements(env: Env, user: Pick<UserRow, "id">, a
 }
 
 /**
+ * What `revokeAssistantStatements` does, for every assistant that stands for a key the user made and that works,
+ * all of them at once. Nothing is read beforehand: which assistants those are is asked inside each statement, so
+ * in one batch, which is one transaction, they are the ones there are at that moment. The keys themselves are
+ * revoked by the caller, in the same batch and after these statements, which find the assistants by their keys.
+ *
+ * A role falls back to the built-in assistant by its row, whether the account is suspended or not.
+ */
+export function revokeKeyAssistantsStatements(env: Env, userId: string, t: number): D1PreparedStatement[] {
+  const them = "(SELECT assistant_id FROM keys WHERE user_id = ?1 AND device_id IS NULL AND assistant_id IS NOT NULL AND revoked_at IS NULL)";
+  const held = `(SELECT id FROM claims WHERE user_id = ?1 AND assistant_id IN ${them} AND status = 'active')`;
+  const fallback = "(SELECT id FROM assistants WHERE user_id = ?1 AND built_in = 'worker' AND revoked_at IS NULL)";
+  return [
+    env.DB.prepare(`UPDATE assistants SET revoked_at = ?2 WHERE user_id = ?1 AND revoked_at IS NULL AND id IN ${them}`).bind(userId, t),
+    env.DB.prepare(`DELETE FROM oauth_access WHERE user_id = ?1 AND assistant_id IN ${them}`).bind(userId),
+    env.DB.prepare(`DELETE FROM oauth_refresh WHERE user_id = ?1 AND assistant_id IN ${them}`).bind(userId),
+    env.DB.prepare(`DELETE FROM oauth_codes WHERE user_id = ?1 AND assistant_id IN ${them}`).bind(userId),
+    // What they hold goes back, as in `releaseClaimsStatements`.
+    env.DB.prepare(`UPDATE items SET claim_id = NULL, claim_expires_at = NULL WHERE user_id = ?1 AND claim_id IN ${held}`).bind(userId),
+    env.DB.prepare(`UPDATE digests SET claim_id = NULL, claim_expires_at = NULL WHERE user_id = ?1 AND claim_id IN ${held}`).bind(userId),
+    env.DB.prepare(`UPDATE deep_read_queue SET claim_id = NULL, claim_expires_at = NULL WHERE user_id = ?1 AND claim_id IN ${held}`).bind(userId),
+    env.DB.prepare(`UPDATE claims SET status = 'released' WHERE user_id = ?1 AND status = 'active' AND assistant_id IN ${them}`).bind(userId),
+    env.DB.prepare(
+      `UPDATE users SET
+         role_analysis = CASE WHEN role_analysis IN ${them} THEN ${fallback} ELSE role_analysis END,
+         role_digest = CASE WHEN role_digest IN ${them} THEN ${fallback} ELSE role_digest END,
+         role_deep_read = CASE WHEN role_deep_read IN ${them} THEN NULL ELSE role_deep_read END,
+         role_deep_dive = CASE WHEN role_deep_dive IN ${them} THEN NULL ELSE role_deep_dive END
+       WHERE id = ?1`,
+    ).bind(userId),
+    // Items still waiting for one of them go to whoever analyses by default now.
+    env.DB.prepare(
+      `UPDATE items SET dispatch_to = (SELECT role_analysis FROM users WHERE id = ?1), analysis_retry_at = NULL
+       WHERE user_id = ?1 AND dispatch_to IN ${them} AND analysed_at IS NULL AND archived_at IS NULL`,
+    ).bind(userId),
+  ];
+}
+
+/**
  * An assistant created with a connect credential. No column says so: it is the one that is neither
  * built in nor connected through the allow page (which always records the client that asked).
  */
