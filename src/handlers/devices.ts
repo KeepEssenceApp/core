@@ -40,7 +40,7 @@ interface CodeRow {
   device_name: string;
   client: string;
   requested_tier: Tier;
-  status: "pending" | "approved" | "denied" | "used";
+  status: "pending" | "approving" | "approved" | "denied" | "used";
   user_id: string | null;
   device_id: string | null;
   expires_at: number;
@@ -75,7 +75,9 @@ export const pollDeviceCode: Handler = async (cx) => {
   if (!cx.bearer || !(await safeEqual(await sha256Hex(cx.bearer), row.poll_secret_hash))) throw err("unauthorized");
   if (row.status === "denied") return ok({ status: "denied" });
   if (row.status === "used") throw err("gone");
-  if (row.status === "pending") {
+  // `approving` is the code between the two writes of an approval (core#202): the client that asks just then is
+  // still waiting, as it was a moment before, and gets its credential at the next poll.
+  if (row.status === "pending" || row.status === "approving") {
     if (row.expires_at <= now()) throw err("gone");
     return ok({ status: "pending" });
   }
