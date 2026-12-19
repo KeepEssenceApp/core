@@ -8,6 +8,8 @@ import { iso, newId, parseJson, randomToken, sha256Hex } from "../util";
 import { getUser, hasConnectCredential, listAssistants, revokeAssistant } from "../services/accounts";
 import { storageOf } from "../services/assets";
 import { rateLimit } from "../services/guard";
+import type { KeyRow } from "../services/keys";
+import { renameMadeKey } from "./keys";
 import { calendarMonth, type CalendarMonth } from "./reading";
 
 /**
@@ -99,17 +101,54 @@ export const rotateCalendarImage: Handler = async (cx) => {
 
 // ---------------------------------------------------------------- assistants
 
-export function assistantView(a: AssistantRow) {
+/** What else a list says of an assistant, beside its own row (core#186). */
+export interface AssistantExtra {
+  /** The `analyzer` key it stands for. */
+  key?: Pick<KeyRow, "id" | "name" | "last_used_at"> | null;
+  clientName?: string | null;
+  status?: "in_use" | "renewal_only" | "ended";
+}
+
+export function assistantView(a: AssistantRow, extra: AssistantExtra = {}) {
+  const key = extra.key ?? null;
   return {
     id: a.id,
-    name: a.name,
+    // The assistant of a key is listed under the key's name.
+    name: key?.name ?? a.name,
     kind: a.kind,
     steps: stepsOf(a),
     built_in: a.built_in !== null,
     connected_at: iso(a.connected_at),
-    last_seen_at: iso(a.last_seen_at),
+    last_seen_at: iso(key ? key.last_used_at : a.last_seen_at),
     runs_at: a.runs_at,
-    fixed_credential: hasConnectCredential(a),
+    // Whether it stands for a key is what the table of keys says. A key's assistant looks like one with a connect
+    // credential by its own row (not built in, no client), and is none.
+    fixed_credential: key === null && hasConnectCredential(a),
+    key_id: key?.id ?? null,
+    client_name: extra.clientName ?? null,
+    status: extra.status ?? "in_use",
+  };
+}
+
+/** The key an assistant stands for, when it stands for one that works. */
+async function keyOf(env: Env, a: Pick<AssistantRow, "id" | "user_id">): Promise<KeyRow | null> {
+  return env.DB.prepare("SELECT * FROM keys WHERE assistant_id = ? AND user_id = ? AND revoked_at IS NULL").bind(a.id, a.user_id).first<KeyRow>();
+}
+
+/** One assistant with what a list says of it: its key, the name its own side gave, whether it can still come. */
+async function assistantExtra(env: Env, a: AssistantRow): Promise<AssistantExtra> {
+  const key = await keyOf(env, a);
+  if (key || a.built_in !== null) return { key, clientName: null, status: "in_use" };
+  const [client, access, refresh] = await env.DB.batch<any>([
+    env.DB.prepare("SELECT client_name FROM oauth_clients WHERE client_id = ?").bind(a.client_id),
+    env.DB.prepare("SELECT 1 AS yes FROM oauth_access WHERE assistant_id = ? AND user_id = ? AND expires_at > ? LIMIT 1").bind(a.id, a.user_id, now()),
+    // One that was exchanged already is kept for a while and opens nothing more: it is not one the assistant holds.
+    env.DB.prepare("SELECT 1 AS yes FROM oauth_refresh WHERE assistant_id = ? AND user_id = ? AND rotated_at IS NULL LIMIT 1").bind(a.id, a.user_id),
+  ]);
+  return {
+    key: null,
+    clientName: (client.results[0]?.client_name as string | null | undefined) ?? null,
+    status: access.results.length > 0 ? "in_use" : refresh.results.length > 0 ? "renewal_only" : "ended",
   };
 }
 
@@ -189,7 +228,9 @@ export const createConnectCredential: Handler = async (cx) => {
 
 export const listAssistantsHandler: Handler = async (cx) => {
   const assistants = (await listAssistants(cx.env, cx.user!.id)).filter((a) => a.built_in !== "dispatch");
-  return ok({ assistants: assistants.map(assistantView), connect_url: `${cx.origin}/mcp` });
+  const views = [];
+  for (const a of assistants) views.push(assistantView(a, await assistantExtra(cx.env, a)));
+  return ok({ assistants: views, connect_url: `${cx.origin}/mcp` });
 };
 
 async function ownAssistant(cx: Cx): Promise<AssistantRow> {
@@ -203,6 +244,20 @@ async function ownAssistant(cx: Cx): Promise<AssistantRow> {
 export const updateAssistant: Handler = async (cx) => {
   const a = await ownAssistant(cx);
   const user = cx.user!;
+  const key = await keyOf(cx.env, a);
+  if (key) {
+    // The assistant of an `analyzer` key. What such a key may do is what the contract marks for its kind, for
+    // every key of the kind alike: it cannot be taken away step by step. Its name is the key's name.
+    if (cx.body.steps !== undefined) {
+      const steps = new Set<Step>(cx.body.steps);
+      const has = stepsOf(a);
+      if (steps.size !== has.length || has.some((s) => !steps.has(s))) {
+        throw err("bad_request", "解读钥匙能做什么是固定的，不能逐步改。", "What an analyzer key may do is fixed; its steps cannot be changed.");
+      }
+    }
+    if (cx.body.name !== undefined && cx.body.name.trim() !== key.name) await renameMadeKey(cx.env, user, key, cx.body.name);
+    return ok(assistantView(a, { key, status: "in_use" }));
+  }
   const statements: D1PreparedStatement[] = [];
   if (cx.body.steps !== undefined) {
     const steps = [...new Set<Step>(cx.body.steps)];
@@ -231,7 +286,7 @@ export const updateAssistant: Handler = async (cx) => {
       throw e;
     }
   }
-  return ok(assistantView(a));
+  return ok(assistantView(a, await assistantExtra(cx.env, a)));
 };
 
 export const revokeAssistantHandler: Handler = async (cx) => {

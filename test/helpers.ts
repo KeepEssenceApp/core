@@ -180,6 +180,20 @@ export async function connectAssistant(
   return { access: tok.json.access_token, refresh: tok.json.refresh_token, assistantId, clientId, redirectUri };
 }
 
+export interface MadeKey {
+  id: string;
+  /** The key itself, as the answer of making it gave it. Made by the core while the test runs; never written in a test. */
+  key: string;
+  view: any;
+}
+
+/** A key the user makes on a manage device (core#186). While no copy is kept, the answer carries the key. */
+export async function makeKey(env: Env, user: Session, kind: "writer" | "analyzer", name = kind === "writer" ? "Clipper" : "Reader"): Promise<MadeKey> {
+  const r = await call(env, "POST", "/v1/keys", { token: user.token, body: { kind, name } });
+  if (r.status !== 201) throw new Error("key failed " + r.text);
+  return { id: r.json.id, key: r.json.key, view: r.json };
+}
+
 export async function saveText(env: Env, token: string, text: string, title?: string): Promise<string> {
   const r = await call(env, "POST", "/v1/items", { token, body: { kind: "text", text, ...(title ? { title } : {}) }, idem: idem() });
   if (r.status !== 201) throw new Error("save failed " + r.text);

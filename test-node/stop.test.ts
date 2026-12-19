@@ -1,7 +1,7 @@
 // Stopping the server (SIGTERM) while requests keep coming in on connections that stay open: it exits by itself,
 // soon, with status 0, and what it answered 201 is in the database (the end of src/node/server.ts).
 import { spawn, type ChildProcess } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { connect, type AddressInfo, type Socket } from "node:net";
@@ -964,5 +964,25 @@ describe("ARCHIVE_RETENTION_DAYS at the start", () => {
   it.each([undefined, "", "7"])("%j: no warning", async (value) => {
     const s = await start(value === undefined ? {} : { ARCHIVE_RETENTION_DAYS: value });
     expect(s.out()).not.toContain("ARCHIVE_RETENTION_DAYS");
+  });
+});
+
+// core#186: copying a key needs a master key to encrypt with. Asked for without one, it does not work, and the
+// server says so once, when it starts; it never prints anything of a master key.
+describe("KEY_COPY at the start", () => {
+  // Made here, at run time: no key of any kind is written in a file of this repository.
+  const master = `1:${randomBytes(32).toString("base64url")}`;
+
+  it.each<Record<string, string>>([{ KEY_COPY: "1" }, { KEY_COPY: "on", KEY_MASTER_KEYS: "1:mistyped" }])("%j: one warning, that copying is asked for and there is no master key", async (settings) => {
+    const s = await start(settings);
+    const lines = s.out().split("\n").filter((l) => l.includes("KEY_COPY"));
+    expect(lines).toEqual(["KEY_COPY is on but KEY_MASTER_KEYS holds no usable master key: keys cannot be copied and no copy is made of a new key; the copies kept so far are left as they are"]);
+    expect(s.out()).not.toContain("mistyped");
+  });
+
+  it.each<Record<string, string>>([{}, { KEY_COPY: "0" }, { KEY_MASTER_KEYS: master }, { KEY_COPY: "1", KEY_MASTER_KEYS: master }])("no warning, and nothing of the master key in what the server prints (%#)", async (settings) => {
+    const s = await start(settings);
+    expect(s.out()).not.toContain("KEY_COPY");
+    expect(s.out()).not.toContain(master.slice(2));
   });
 });

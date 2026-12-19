@@ -13,6 +13,7 @@ import { fetchItemContent, filesOfItem, saveHold, WAITING_STATES } from "./servi
 import { leaveQueueStatements } from "./services/notes";
 import { availability, closedSource } from "./services/sources";
 import { failOverdueTurns } from "./services/thread";
+import { expiredKeyRecordStatements, reencryptKeyCopies, removeKeyCopiesWhenOff } from "./services/keys";
 import { sendDueNotifications } from "./services/notify";
 import { cancelArchivedJob, pollVideo, POLLS_PER_RUN, type WaitingItem } from "./services/video";
 import { applyTriageDefaults } from "./services/work";
@@ -300,7 +301,18 @@ async function cleanTables(env: Env): Promise<void> {
     env.DB.prepare("UPDATE claims SET status = 'expired' WHERE status = 'active' AND expires_at <= ?").bind(t),
     env.DB.prepare("DELETE FROM claims WHERE expires_at <= ?").bind(t - 30 * DAY),
     env.DB.prepare("DELETE FROM daily_caps WHERE day < ?").bind(new Date(t - 3 * DAY).toISOString().slice(0, 10)),
+    // The record of a key's use: the lines whose thirty days are over, then the revoked keys nothing is left of.
+    ...expiredKeyRecordStatements(env, t),
   ]);
+}
+
+/**
+ * The encrypted copies of keys (core#186). While the switch is off there is to be none: what was made while it was
+ * on is removed. While it is on, copies still under an older master key are encrypted again under the newest.
+ */
+async function keepKeyCopies(env: Env): Promise<void> {
+  await removeKeyCopiesWhenOff(env);
+  await reencryptKeyCopies(env);
 }
 
 export async function runHourly(env: Env): Promise<void> {
@@ -309,5 +321,6 @@ export async function runHourly(env: Env): Promise<void> {
   await step("queue", () => cleanQueue(env));
   await step("assets", () => cleanAssets(env));
   await step("tables", () => cleanTables(env));
+  await step("key copies", () => keepKeyCopies(env));
   await step("record", () => recordRun(env, CRON_KEYS.hourly));
 }

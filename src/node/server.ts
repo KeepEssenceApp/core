@@ -33,6 +33,7 @@ import type { Socket } from "node:net";
 import { join, resolve } from "node:path";
 import { serve, type HttpBindings } from "@hono/node-server";
 import { archiveRetention, runHourly, runMinute } from "../cron";
+import { keyCopyWarning, removeKeyCopiesWhenOff } from "../services/keys";
 import type { Env } from "../env";
 import { handle } from "../index";
 import { jobsOn } from "../services/job-runner";
@@ -58,7 +59,7 @@ const SETTINGS = [
   "DIGEST_PER_USER_PER_DAY", "ASK_PER_USER_PER_DAY", "ASK_RATE_PER_MINUTE", "ASK_TIMEOUT_MS", "ASK_CONTENT_CHARS", "BODY_MAX_CHARS", "SAVE_RATE_PER_MINUTE", "SAVE_HOLD_SECONDS", "PUBLIC_RATE_PER_10_MIN",
   "DELETE_COPIES_ON_USER_DELETE", "ARCHIVE_RETENTION_DAYS", "PAGE_FETCH_TIMEOUT_MS", "CORE_VERSION", "LLM_API_KEY",
   "ADMIN_SECRET", "SIGNING_KEY", "VAPID_PRIVATE_KEY", "VAPID_PUBLIC_KEY", "RESEND_API_KEY", "FEEDBACK_GITHUB_REPO",
-  "FEEDBACK_GITHUB_TOKEN", "EMAIL_FROM", "JOBS",
+  "FEEDBACK_GITHUB_TOKEN", "EMAIL_FROM", "JOBS", "KEY_COPY", "ANALYZER_KEY_DELETE", "KEY_DELETE_KEEPS_TITLE", "KEY_MASTER_KEYS",
 ] as const satisfies readonly (keyof Env)[];
 
 const role = process.env.ROLE || "all";
@@ -99,6 +100,8 @@ for (const name of SETTINGS) {
 // A value that turns nothing on is said once, here, and not every hour.
 const retention = archiveRetention(env.ARCHIVE_RETENTION_DAYS);
 if (retention.warning) console.warn(retention.warning);
+const copying = keyCopyWarning(env);
+if (copying) console.warn(copying);
 
 // Work that outlives its request or timer tick. Kept so that a shutdown can wait for it.
 const background = new Set<Promise<unknown>>();
@@ -160,6 +163,9 @@ env.EMPTY_LOG = log.afterDelete;
 // nothing down, and whatever is started in its place is the one that comes back for it. Like after a delete: not
 // done while another connection is in the way (the other process of an upgrade), written down, and done by the timer.
 log.afterDelete();
+// The encrypted copies of keys (core#186): while the switch `key_copy` is off the database is to hold none. One that
+// was made while it was on goes as the process starts, and again every hour (cron.ts).
+keep(removeKeyCopiesWhenOff(env));
 /** The connection of this response is closed after it, and the peer told so: nothing more arrives on it. */
 function lastOnItsConnection(response: ServerResponse): void {
   if (!response.headersSent) response.setHeader("Connection", "close");

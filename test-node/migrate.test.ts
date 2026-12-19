@@ -11,6 +11,10 @@
 // 0108 is what an automatic lookup found about a post (core#142): one nullable column of `items`, and no row is changed.
 // 0109 is why an item's content could not be had and where a picture of an item came from (core#167): one nullable
 // column of `items` and one of `item_attachments`, and no row is changed.
+// 0110 is keys (core#186): three new tables and their indexes, every statement `IF NOT EXISTS`; no table that was
+// there is changed and no row is written.
+import { createHash } from "node:crypto";
+import { appendFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { NodeD1Database } from "../src/node/d1";
 import { applyMigrations, readMigrations, type Migration } from "../src/node/migrate";
@@ -22,8 +26,8 @@ const tables = (db: NodeD1Database): string[] => db.execute<{ name: string }>("S
 const later = (n: string): Migration => ({ name: `${n}_later.sql`, queries: [`CREATE TABLE later_${n} (id TEXT PRIMARY KEY)`] });
 
 describe("migrations: what has not run is every file d1_migrations does not name", () => {
-  it("the repository's own files are 0001..0009, 0013 and 0100..0109, and a new database gets them in that order", () => {
-    expect(REAL.map((m) => m.name.slice(0, 4))).toEqual(["0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009", "0013", "0100", "0101", "0102", "0103", "0104", "0105", "0106", "0107", "0108", "0109"]);
+  it("the repository's own files are 0001..0009, 0013 and 0100..0110, and a new database gets them in that order", () => {
+    expect(REAL.map((m) => m.name.slice(0, 4))).toEqual(["0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009", "0013", "0100", "0101", "0102", "0103", "0104", "0105", "0106", "0107", "0108", "0109", "0110"]);
     const db = new NodeD1Database(":memory:");
     expect(applyMigrations(db, REAL)).toEqual(REAL.map((m) => m.name));
     expect(applyMigrations(db, REAL)).toEqual([]);
@@ -215,6 +219,8 @@ describe("migrations: what has not run is every file d1_migrations does not name
 
   it("0109 on a database that holds items and their pictures: one column more on `items` and one on `item_attachments`, empty for every row there is, and nothing else changed", () => {
     const db = new NodeD1Database(":memory:");
+    // The files as they were when 0109 was the last one.
+    const REAL = ALL.filter((m) => m.name < "0110");
     const before = REAL.filter((m) => m.name < "0109");
     expect(before).toHaveLength(REAL.length - 1);
     applyMigrations(db, before);
@@ -254,11 +260,106 @@ describe("migrations: what has not run is every file d1_migrations does not name
     db.close();
   });
 
+  it("0110 on a database of the version before: three tables and their indexes more, nothing that was there changed, no row touched; run twice it changes nothing", () => {
+    // The structure the migration meets: every file below 0110, on an empty database. That is the structure of the
+    // version that is live (v1.35.3) and of `main` alike: both end at 0109 with the same twenty files. To build it
+    // from another checkout's files (the proof for the pull request), KEYS_MIGRATION_BASE names its `migrations`.
+    const base = process.env.KEYS_MIGRATION_BASE ? readMigrations(process.env.KEYS_MIGRATION_BASE) : ALL.filter((m) => m.name < "0110");
+    expect(base.map((m) => m.name).at(-1)).toBe("0109_unavailable_reason.sql");
+    expect(base).toHaveLength(20);
+    const keys = ALL.find((m) => m.name === "0110_keys.sql")!;
+    // It only adds: every statement makes a table or an index, and only if it is not there.
+    const text = keys.queries.join("\n");
+    const statements = text.replace(/--[^\n]*/g, "").split(";").map((q) => q.trim().replace(/\s+/g, " ")).filter(Boolean);
+    expect(statements.map((q) => /^CREATE (?:UNIQUE )?(?:TABLE|INDEX) IF NOT EXISTS \w+/.exec(q)?.[0] ?? `not an addition: ${q.slice(0, 40)}`)).toEqual([
+      "CREATE TABLE IF NOT EXISTS keys",
+      "CREATE UNIQUE INDEX IF NOT EXISTS keys_hash",
+      "CREATE INDEX IF NOT EXISTS keys_user",
+      "CREATE INDEX IF NOT EXISTS keys_assistant",
+      "CREATE TABLE IF NOT EXISTS key_activity_daily",
+      "CREATE UNIQUE INDEX IF NOT EXISTS key_activity_daily_line",
+      "CREATE INDEX IF NOT EXISTS key_activity_daily_expires",
+      "CREATE TABLE IF NOT EXISTS key_activity",
+      "CREATE INDEX IF NOT EXISTS key_activity_key",
+      "CREATE INDEX IF NOT EXISTS key_activity_expires",
+    ]);
+    expect(statements.join("\n")).not.toMatch(/\b(ALTER|DROP|UPDATE|DELETE|INSERT|REPLACE|RENAME|PRAGMA)\b/i);
+
+    const db = new NodeD1Database(":memory:");
+    applyMigrations(db, base);
+    const schema = () => db.execute<{ type: string; name: string; tbl_name: string; sql: string | null }>("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name", []).results;
+    const was = schema();
+    expect(was.filter((o) => /^(keys|key_activity)/.test(o.tbl_name)).map((o) => o.name)).toEqual([]);
+    // Rows as the version before leaves them, in the tables keys are about.
+    db.execute("INSERT INTO users (id, email, created_at) VALUES ('usr_1', 'ann@example.com', 1)", []);
+    db.execute("INSERT INTO devices (id, user_id, name, client, tier, credential_hash, created_at) VALUES ('dev_1', 'usr_1', 'Shortcut', 'shortcut', 'save', 'hash-of-a-device', 1)", []);
+    db.execute("INSERT INTO assistants (id, user_id, name, kind, steps, connected_at) VALUES ('ast_1', 'usr_1', 'Helper', 'scheduled', '[\"analysis\"]', 1)", []);
+    const rows = (when = "") => ["users", "devices", "assistants", "items"].map((t) => db.execute<Record<string, unknown>>(`SELECT * FROM ${t} ORDER BY rowid${when}`, []).results);
+    const rowsWere = rows();
+    const counts = () => was.filter((o) => o.type === "table" && !o.name.startsWith("sqlite_")).map((o) => `${o.name} ${db.execute<{ n: number }>(`SELECT COUNT(*) AS n FROM "${o.name}" -- ${Math.random()}`, []).results[0]!.n}`);
+    const countsWere = counts().filter((c) => !c.startsWith("d1_migrations "));
+
+    if (!process.env.KEYS_MIGRATION_BASE) expect(applyMigrations(db, ALL)).toEqual(["0110_keys.sql"]);
+    else expect(applyMigrations(db, [...base, keys])).toEqual(["0110_keys.sql"]);
+    const now = schema();
+    // Everything that was there is there as it was, to the letter.
+    expect(now.filter((o) => was.some((w) => w.name === o.name))).toEqual(was);
+    // What is new: the three tables, the index of each one's primary key, and the seven indexes of the file.
+    expect(now.filter((o) => !was.some((w) => w.name === o.name)).map((o) => `${o.type} ${o.name} on ${o.tbl_name}`)).toEqual([
+      "index key_activity_daily_expires on key_activity_daily",
+      "index key_activity_daily_line on key_activity_daily",
+      "index key_activity_expires on key_activity",
+      "index key_activity_key on key_activity",
+      "index keys_assistant on keys",
+      "index keys_hash on keys",
+      "index keys_user on keys",
+      "index sqlite_autoindex_key_activity_1 on key_activity",
+      "index sqlite_autoindex_key_activity_daily_1 on key_activity_daily",
+      "index sqlite_autoindex_keys_1 on keys",
+      "table key_activity on key_activity",
+      "table key_activity_daily on key_activity_daily",
+      "table keys on keys",
+    ]);
+    // No row was written, changed or removed, in any table that was there; the new tables are empty.
+    expect(rows(" -- after")).toEqual(rowsWere);
+    expect(counts().filter((c) => !c.startsWith("d1_migrations "))).toEqual(countsWere);
+    for (const t of ["keys", "key_activity", "key_activity_daily"]) expect(db.execute(`SELECT COUNT(*) AS n FROM ${t}`, []).results).toEqual([{ n: 0 }]);
+    // A process of the version before goes on writing its tables by naming their columns.
+    db.execute("INSERT INTO devices (id, user_id, name, client, tier, credential_hash, created_at) VALUES ('dev_2', 'usr_1', 'Extension', 'extension', 'save', 'hash-of-another', 2)", []);
+
+    // A second run of the file itself, not held back by d1_migrations: no error, the same structure, and what the
+    // new tables hold by then stays.
+    db.execute("INSERT INTO keys (id, user_id, name, kind, key_hash, head, tail, created_at) VALUES ('key_1', 'usr_1', 'Clipper', 'writer', 'hash-of-a-key', 'kw_abcd', 'wxyz', 3)", []);
+    db.execute("INSERT INTO key_activity (id, user_id, key_id, at, action, expires_at) VALUES ('kal_1', 'usr_1', 'key_1', 3, 'save', 4)", []);
+    const afterFirst = schema();
+    db.script(text);
+    db.script(text);
+    expect(schema()).toEqual(afterFirst);
+    expect(db.execute("SELECT id, name, kind, head, tail FROM keys", []).results).toEqual([{ id: "key_1", name: "Clipper", kind: "writer", head: "kw_abcd", tail: "wxyz" }]);
+    expect(db.execute("SELECT id FROM key_activity", []).results).toEqual([{ id: "kal_1" }]);
+    // And through the start of the server a second time: nothing is left to run.
+    expect(applyMigrations(db, process.env.KEYS_MIGRATION_BASE ? [...base, keys] : ALL)).toEqual([]);
+    // The way back: the three tables dropped, the database is to the letter what it was before, and the version
+    // before runs on it. (The row of d1_migrations is taken out with them, so that the file runs again later.)
+    for (const t of ["key_activity", "key_activity_daily", "keys"]) db.execute(`DROP TABLE ${t}`, []);
+    db.execute("DELETE FROM d1_migrations WHERE name = '0110_keys.sql'", []);
+    expect(schema()).toEqual(was);
+    expect(applyMigrations(db, process.env.KEYS_MIGRATION_BASE ? [...base, keys] : ALL)).toEqual(["0110_keys.sql"]);
+    // The proof for the pull request, written where KEYS_MIGRATION_PROOF says: which files the structure was built
+    // from (their number, the last one, one hash over their names and texts) and what the migration added to it.
+    if (process.env.KEYS_MIGRATION_PROOF) {
+      const files = createHash("sha256").update(base.map((m) => `${m.name}\n${m.queries.join("\n")}`).join("\n")).digest("hex").slice(0, 16);
+      const from = process.env.KEYS_MIGRATION_BASE ? "files of another checkout" : "this checkout's files below 0110";
+      appendFileSync(process.env.KEYS_MIGRATION_PROOF, `0110 proof: base = ${from}: ${base.length} files, last ${base.at(-1)!.name}, sha256 over names and texts ${files}; schema objects before ${was.length}, after ${now.length}, new ${now.length - was.length}; rows of the base untouched; second run changed nothing; way back restores the schema to the letter\n`);
+    }
+    db.close();
+  });
+
   it("files with a smaller number than one that ran are applied when they arrive, once, in the order of their names", () => {
     const db = new NodeD1Database(":memory:");
     applyMigrations(db, REAL);
     const merged = [...REAL, later("0012"), later("0010"), later("0011")].sort((a, b) => (a.name < b.name ? -1 : 1));
-    expect(merged.map((m) => m.name.slice(0, 4)).slice(-14)).toEqual(["0010", "0011", "0012", "0013", "0100", "0101", "0102", "0103", "0104", "0105", "0106", "0107", "0108", "0109"]);
+    expect(merged.map((m) => m.name.slice(0, 4)).slice(-15)).toEqual(["0010", "0011", "0012", "0013", "0100", "0101", "0102", "0103", "0104", "0105", "0106", "0107", "0108", "0109", "0110"]);
     expect(applyMigrations(db, merged)).toEqual(["0010_later.sql", "0011_later.sql", "0012_later.sql"]);
     expect(tables(db)).toEqual(["later_0010", "later_0011", "later_0012"]);
     // 0013 and 0100..0109 have their one row still: they were not run again.

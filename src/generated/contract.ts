@@ -43,7 +43,14 @@ export const CONTRACT: Contract = {
     "ask_per_user_per_day": 50,
     "ask_question_max_chars": 2000,
     "thread_history_max_turns": 10,
-    "connect_credentials_per_user_per_day": 10
+    "connect_credentials_per_user_per_day": 10,
+    "keys_created_per_user_per_day": 20,
+    "keys_per_user_max": 100,
+    "key_name_max_chars": 40,
+    "key_copies_per_user_per_hour": 30,
+    "key_activity_days": 30,
+    "key_activity_clients_per_day": 10,
+    "device_stale_days": 30
   },
   "sharedRules": {
     "secret_like": {
@@ -301,6 +308,11 @@ export const CONTRACT: Contract = {
     "idempotency_key_required",
     "server_error"
   ],
+  "switches": {
+    "key_copy": false,
+    "analyzer_key_delete": false,
+    "key_delete_keeps_title": false
+  },
   "steps": [
     "triage",
     "analysis",
@@ -363,6 +375,21 @@ export const CONTRACT: Contract = {
       "application/pdf",
       "text/plain",
       "text/markdown"
+    ],
+    "KeyKind": [
+      "writer",
+      "analyzer"
+    ],
+    "KeyAction": [
+      "read",
+      "analyze",
+      "save",
+      "mark",
+      "edit",
+      "clear_thread",
+      "attach",
+      "delete",
+      "copy"
     ]
   },
   "operations": [
@@ -374,6 +401,9 @@ export const CONTRACT: Contract = {
       "tier": null,
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [],
       "bodyType": null,
@@ -388,6 +418,9 @@ export const CONTRACT: Contract = {
       "tier": null,
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [],
       "bodyType": "application/json",
@@ -421,6 +454,9 @@ export const CONTRACT: Contract = {
       "tier": null,
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [],
       "bodyType": "application/json",
@@ -463,6 +499,11 @@ export const CONTRACT: Contract = {
           "timezone": {
             "type": "string",
             "description": "IANA time zone, used when the user is created."
+          },
+          "previous_credential": {
+            "type": "string",
+            "maxLength": 200,
+            "description": "The credential this same client was given at its earlier sign-in, when it still holds it. Optional."
           }
         }
       }
@@ -475,6 +516,9 @@ export const CONTRACT: Contract = {
       "tier": null,
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [],
       "bodyType": "application/json",
@@ -523,6 +567,9 @@ export const CONTRACT: Contract = {
       "tier": null,
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [
         {
@@ -546,6 +593,9 @@ export const CONTRACT: Contract = {
       "tier": "manage",
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [
         {
@@ -569,6 +619,9 @@ export const CONTRACT: Contract = {
       "tier": "manage",
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [
         {
@@ -608,6 +661,9 @@ export const CONTRACT: Contract = {
       "tier": "manage",
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [
         {
@@ -631,6 +687,9 @@ export const CONTRACT: Contract = {
       "tier": "manage",
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [],
       "bodyType": null,
@@ -645,6 +704,9 @@ export const CONTRACT: Contract = {
       "tier": "save",
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [],
       "bodyType": null,
@@ -659,6 +721,9 @@ export const CONTRACT: Contract = {
       "tier": "save",
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [],
       "bodyType": null,
@@ -673,6 +738,9 @@ export const CONTRACT: Contract = {
       "tier": "read",
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [],
       "bodyType": "application/json",
@@ -721,6 +789,9 @@ export const CONTRACT: Contract = {
       "tier": "read",
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [],
       "bodyType": null,
@@ -735,6 +806,9 @@ export const CONTRACT: Contract = {
       "tier": "manage",
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [
         {
@@ -775,10 +849,382 @@ export const CONTRACT: Contract = {
       "tier": "manage",
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [
         {
           "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "bodyType": null,
+      "bodyRequired": false,
+      "body": null
+    },
+    {
+      "operationId": "listDeviceGroups",
+      "method": "GET",
+      "path": "/v1/device-groups",
+      "auth": "device",
+      "tier": "manage",
+      "tool": null,
+      "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
+      "idempotent": false,
+      "params": [],
+      "bodyType": null,
+      "bodyRequired": false,
+      "body": null
+    },
+    {
+      "operationId": "renameDeviceGroup",
+      "method": "PATCH",
+      "path": "/v1/device-groups/{id}",
+      "auth": "device",
+      "tier": "manage",
+      "tool": null,
+      "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
+      "idempotent": false,
+      "params": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "bodyType": "application/json",
+      "bodyRequired": true,
+      "body": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 60
+          }
+        }
+      }
+    },
+    {
+      "operationId": "revokeDeviceGroup",
+      "method": "DELETE",
+      "path": "/v1/device-groups/{id}",
+      "auth": "device",
+      "tier": "manage",
+      "tool": null,
+      "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
+      "idempotent": false,
+      "params": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "bodyType": null,
+      "bodyRequired": false,
+      "body": null
+    },
+    {
+      "operationId": "revokeStaleDeviceGroups",
+      "method": "POST",
+      "path": "/v1/device-groups/stale/revoke",
+      "auth": "device",
+      "tier": "manage",
+      "tool": null,
+      "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
+      "idempotent": false,
+      "params": [],
+      "bodyType": "application/json",
+      "bodyRequired": true,
+      "body": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "ids"
+        ],
+        "properties": {
+          "ids": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 100,
+            "uniqueItems": true,
+            "items": {
+              "type": "string"
+            },
+            "description": "The `id` of every row the user confirmed."
+          }
+        }
+      }
+    },
+    {
+      "operationId": "listKeys",
+      "method": "GET",
+      "path": "/v1/keys",
+      "auth": "device",
+      "tier": "manage",
+      "tool": null,
+      "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
+      "idempotent": false,
+      "params": [],
+      "bodyType": null,
+      "bodyRequired": false,
+      "body": null
+    },
+    {
+      "operationId": "createKey",
+      "method": "POST",
+      "path": "/v1/keys",
+      "auth": "device",
+      "tier": "manage",
+      "tool": null,
+      "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
+      "idempotent": false,
+      "params": [],
+      "bodyType": "application/json",
+      "bodyRequired": true,
+      "body": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "name"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "writer",
+              "analyzer"
+            ],
+            "description": "`writer` can only save. `analyzer` can read the user's items and work on them, and can save too; it cannot manage the account."
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 40
+          }
+        }
+      }
+    },
+    {
+      "operationId": "renameKey",
+      "method": "PATCH",
+      "path": "/v1/keys/{id}",
+      "auth": "device",
+      "tier": "manage",
+      "tool": null,
+      "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
+      "idempotent": false,
+      "params": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "bodyType": "application/json",
+      "bodyRequired": true,
+      "body": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 60
+          }
+        }
+      }
+    },
+    {
+      "operationId": "revokeKey",
+      "method": "DELETE",
+      "path": "/v1/keys/{id}",
+      "auth": "device",
+      "tier": "manage",
+      "tool": null,
+      "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
+      "idempotent": false,
+      "params": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "bodyType": null,
+      "bodyRequired": false,
+      "body": null
+    },
+    {
+      "operationId": "copyKey",
+      "method": "POST",
+      "path": "/v1/keys/{id}/copy",
+      "auth": "device",
+      "tier": "manage",
+      "tool": null,
+      "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
+      "idempotent": false,
+      "params": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "bodyType": null,
+      "bodyRequired": false,
+      "body": null
+    },
+    {
+      "operationId": "listKeyActivity",
+      "method": "GET",
+      "path": "/v1/keys/{id}/activity",
+      "auth": "device",
+      "tier": "manage",
+      "tool": null,
+      "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
+      "idempotent": false,
+      "params": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "cursor",
+          "in": "query",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "limit",
+          "in": "query",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 20
+          }
+        }
+      ],
+      "bodyType": null,
+      "bodyRequired": false,
+      "body": null
+    },
+    {
+      "operationId": "clearKeyActivity",
+      "method": "DELETE",
+      "path": "/v1/keys/{id}/activity",
+      "auth": "device",
+      "tier": "manage",
+      "tool": null,
+      "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
+      "idempotent": false,
+      "params": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "bodyType": null,
+      "bodyRequired": false,
+      "body": null
+    },
+    {
+      "operationId": "clearKeyActivityEntry",
+      "method": "DELETE",
+      "path": "/v1/keys/{id}/activity/{entry_id}",
+      "auth": "device",
+      "tier": "manage",
+      "tool": null,
+      "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
+      "idempotent": false,
+      "params": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "entry_id",
           "in": "path",
           "required": true,
           "schema": {
@@ -798,6 +1244,9 @@ export const CONTRACT: Contract = {
       "tier": "read",
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [],
       "bodyType": null,
@@ -810,8 +1259,11 @@ export const CONTRACT: Contract = {
       "path": "/v1/items",
       "auth": "device",
       "tier": "read",
-      "tool": null,
-      "readOnly": false,
+      "tool": "list_items",
+      "readOnly": true,
+      "key": "analyzer",
+      "keySwitch": null,
+      "keyAction": "read",
       "idempotent": false,
       "params": [
         {
@@ -858,8 +1310,11 @@ export const CONTRACT: Contract = {
       "path": "/v1/items",
       "auth": "device",
       "tier": "save",
-      "tool": null,
+      "tool": "save_item",
       "readOnly": false,
+      "key": "writer",
+      "keySwitch": null,
+      "keyAction": "save",
       "idempotent": true,
       "params": [
         {
@@ -938,8 +1393,11 @@ export const CONTRACT: Contract = {
       "path": "/v1/items/search",
       "auth": "device",
       "tier": "read",
-      "tool": null,
-      "readOnly": false,
+      "tool": "search_items",
+      "readOnly": true,
+      "key": "analyzer",
+      "keySwitch": null,
+      "keyAction": "read",
       "idempotent": false,
       "params": [
         {
@@ -974,8 +1432,11 @@ export const CONTRACT: Contract = {
       "path": "/v1/items/{id}",
       "auth": "device",
       "tier": "read",
-      "tool": null,
-      "readOnly": false,
+      "tool": "get_item",
+      "readOnly": true,
+      "key": "analyzer",
+      "keySwitch": null,
+      "keyAction": "read",
       "idempotent": false,
       "params": [
         {
@@ -997,8 +1458,11 @@ export const CONTRACT: Contract = {
       "path": "/v1/items/{id}",
       "auth": "device",
       "tier": "manage",
-      "tool": null,
+      "tool": "update_item",
       "readOnly": false,
+      "key": "analyzer",
+      "keySwitch": null,
+      "keyAction": "edit",
       "idempotent": false,
       "params": [
         {
@@ -1033,8 +1497,11 @@ export const CONTRACT: Contract = {
       "path": "/v1/items/{id}",
       "auth": "device",
       "tier": "manage",
-      "tool": null,
+      "tool": "delete_item",
       "readOnly": false,
+      "key": "analyzer",
+      "keySwitch": "analyzer_key_delete",
+      "keyAction": "delete",
       "idempotent": false,
       "params": [
         {
@@ -1056,8 +1523,11 @@ export const CONTRACT: Contract = {
       "path": "/v1/items/{id}/attachments",
       "auth": "device",
       "tier": "save",
-      "tool": null,
+      "tool": "add_item_attachment",
       "readOnly": false,
+      "key": "writer",
+      "keySwitch": null,
+      "keyAction": "attach",
       "idempotent": true,
       "params": [
         {
@@ -1082,33 +1552,22 @@ export const CONTRACT: Contract = {
       "bodyType": "application/json",
       "bodyRequired": true,
       "body": {
-        "oneOf": [
-          {
-            "type": "object",
-            "required": [
-              "asset_id"
-            ],
-            "additionalProperties": false,
-            "properties": {
-              "asset_id": {
-                "type": "string"
-              }
-            }
+        "type": "object",
+        "description": "Exactly one of the two fields: a body with both, or with neither, is 400.",
+        "additionalProperties": false,
+        "minProperties": 1,
+        "maxProperties": 1,
+        "properties": {
+          "asset_id": {
+            "type": "string",
+            "description": "A picture: the id of a file of this user that is stored. Not together with `clip_text`."
           },
-          {
-            "type": "object",
-            "required": [
-              "clip_text"
-            ],
-            "additionalProperties": false,
-            "properties": {
-              "clip_text": {
-                "type": "string",
-                "maxLength": 200000
-              }
-            }
+          "clip_text": {
+            "type": "string",
+            "maxLength": 200000,
+            "description": "The copied text whose fingerprint the save answered `wanted`. Not together with `asset_id`."
           }
-        ]
+        }
       }
     },
     {
@@ -1117,8 +1576,11 @@ export const CONTRACT: Contract = {
       "path": "/v1/items/{id}/pin",
       "auth": "device",
       "tier": "read",
-      "tool": null,
+      "tool": "pin_item",
       "readOnly": false,
+      "key": "analyzer",
+      "keySwitch": null,
+      "keyAction": "mark",
       "idempotent": false,
       "params": [
         {
@@ -1140,8 +1602,11 @@ export const CONTRACT: Contract = {
       "path": "/v1/items/{id}/pin",
       "auth": "device",
       "tier": "read",
-      "tool": null,
+      "tool": "unpin_item",
       "readOnly": false,
+      "key": "analyzer",
+      "keySwitch": null,
+      "keyAction": "mark",
       "idempotent": false,
       "params": [
         {
@@ -1163,8 +1628,11 @@ export const CONTRACT: Contract = {
       "path": "/v1/items/{id}/signal",
       "auth": "device",
       "tier": "read",
-      "tool": null,
+      "tool": "set_signal",
       "readOnly": false,
+      "key": "analyzer",
+      "keySwitch": null,
+      "keyAction": "mark",
       "idempotent": false,
       "params": [
         {
@@ -1200,8 +1668,11 @@ export const CONTRACT: Contract = {
       "path": "/v1/items/{id}/signal",
       "auth": "device",
       "tier": "read",
-      "tool": null,
+      "tool": "clear_signal",
       "readOnly": false,
+      "key": "analyzer",
+      "keySwitch": null,
+      "keyAction": "mark",
       "idempotent": false,
       "params": [
         {
@@ -1223,8 +1694,11 @@ export const CONTRACT: Contract = {
       "path": "/v1/items/{id}/thread",
       "auth": "device",
       "tier": "read",
-      "tool": null,
-      "readOnly": false,
+      "tool": "get_item_thread",
+      "readOnly": true,
+      "key": "analyzer",
+      "keySwitch": null,
+      "keyAction": "read",
       "idempotent": false,
       "params": [
         {
@@ -1246,8 +1720,11 @@ export const CONTRACT: Contract = {
       "path": "/v1/items/{id}/thread",
       "auth": "device",
       "tier": "read",
-      "tool": null,
+      "tool": "send_item_thread_question",
       "readOnly": false,
+      "key": "analyzer",
+      "keySwitch": null,
+      "keyAction": "analyze",
       "idempotent": false,
       "params": [
         {
@@ -1297,8 +1774,11 @@ export const CONTRACT: Contract = {
       "path": "/v1/items/{id}/thread",
       "auth": "device",
       "tier": "read",
-      "tool": null,
+      "tool": "clear_item_thread",
       "readOnly": false,
+      "key": "analyzer",
+      "keySwitch": null,
+      "keyAction": "clear_thread",
       "idempotent": false,
       "params": [
         {
@@ -1320,8 +1800,11 @@ export const CONTRACT: Contract = {
       "path": "/v1/items/{id}/thread/{turn_id}",
       "auth": "device",
       "tier": "read",
-      "tool": null,
+      "tool": "update_item_thread_turn",
       "readOnly": false,
+      "key": "analyzer",
+      "keySwitch": null,
+      "keyAction": "analyze",
       "idempotent": false,
       "params": [
         {
@@ -1375,8 +1858,11 @@ export const CONTRACT: Contract = {
       "path": "/v1/digests",
       "auth": "device",
       "tier": "read",
-      "tool": null,
-      "readOnly": false,
+      "tool": "list_digests",
+      "readOnly": true,
+      "key": "analyzer",
+      "keySwitch": null,
+      "keyAction": "read",
       "idempotent": false,
       "params": [
         {
@@ -1409,8 +1895,11 @@ export const CONTRACT: Contract = {
       "path": "/v1/digests/{day}",
       "auth": "device",
       "tier": "read",
-      "tool": null,
-      "readOnly": false,
+      "tool": "get_digest",
+      "readOnly": true,
+      "key": "analyzer",
+      "keySwitch": null,
+      "keyAction": "read",
       "idempotent": false,
       "params": [
         {
@@ -1435,8 +1924,11 @@ export const CONTRACT: Contract = {
       "path": "/v1/digests/{day}/read",
       "auth": "device",
       "tier": "read",
-      "tool": null,
+      "tool": "mark_digest_read",
       "readOnly": false,
+      "key": "analyzer",
+      "keySwitch": null,
+      "keyAction": "mark",
       "idempotent": false,
       "params": [
         {
@@ -1460,8 +1952,11 @@ export const CONTRACT: Contract = {
       "path": "/v1/deep-read-queue",
       "auth": "device",
       "tier": "read",
-      "tool": null,
-      "readOnly": false,
+      "tool": "list_queue",
+      "readOnly": true,
+      "key": "analyzer",
+      "keySwitch": null,
+      "keyAction": "read",
       "idempotent": false,
       "params": [],
       "bodyType": null,
@@ -1474,8 +1969,11 @@ export const CONTRACT: Contract = {
       "path": "/v1/deep-read-queue/{item_id}",
       "auth": "device",
       "tier": "read",
-      "tool": null,
-      "readOnly": false,
+      "tool": "get_queue_entry",
+      "readOnly": true,
+      "key": "analyzer",
+      "keySwitch": null,
+      "keyAction": "read",
       "idempotent": false,
       "params": [
         {
@@ -1497,8 +1995,11 @@ export const CONTRACT: Contract = {
       "path": "/v1/deep-read-queue/{item_id}",
       "auth": "device",
       "tier": "read",
-      "tool": null,
+      "tool": "add_to_queue",
       "readOnly": false,
+      "key": "analyzer",
+      "keySwitch": null,
+      "keyAction": "analyze",
       "idempotent": false,
       "params": [
         {
@@ -1520,8 +2021,11 @@ export const CONTRACT: Contract = {
       "path": "/v1/deep-read-queue/{item_id}",
       "auth": "device",
       "tier": "read",
-      "tool": null,
+      "tool": "remove_from_queue",
       "readOnly": false,
+      "key": "analyzer",
+      "keySwitch": null,
+      "keyAction": "analyze",
       "idempotent": false,
       "params": [
         {
@@ -1545,6 +2049,9 @@ export const CONTRACT: Contract = {
       "tier": "read",
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [],
       "bodyType": "application/json",
@@ -1571,8 +2078,11 @@ export const CONTRACT: Contract = {
       "path": "/v1/notes",
       "auth": "device",
       "tier": "read",
-      "tool": null,
-      "readOnly": false,
+      "tool": "list_notes",
+      "readOnly": true,
+      "key": "analyzer",
+      "keySwitch": null,
+      "keyAction": "read",
       "idempotent": false,
       "params": [
         {
@@ -1626,6 +2136,9 @@ export const CONTRACT: Contract = {
       "tier": "read",
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": true,
       "params": [
         {
@@ -1682,8 +2195,11 @@ export const CONTRACT: Contract = {
       "path": "/v1/notes/{id}",
       "auth": "device",
       "tier": "read",
-      "tool": null,
-      "readOnly": false,
+      "tool": "get_note",
+      "readOnly": true,
+      "key": "analyzer",
+      "keySwitch": null,
+      "keyAction": "read",
       "idempotent": false,
       "params": [
         {
@@ -1705,8 +2221,11 @@ export const CONTRACT: Contract = {
       "path": "/v1/assets",
       "auth": "device",
       "tier": "save",
-      "tool": null,
+      "tool": "request_upload",
       "readOnly": false,
+      "key": "writer",
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [],
       "bodyType": "application/json",
@@ -1749,8 +2268,11 @@ export const CONTRACT: Contract = {
       "path": "/v1/assets/{id}/complete",
       "auth": "device",
       "tier": "save",
-      "tool": null,
+      "tool": "complete_upload",
       "readOnly": false,
+      "key": "writer",
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [
         {
@@ -1772,8 +2294,11 @@ export const CONTRACT: Contract = {
       "path": "/v1/assets/{id}",
       "auth": "device",
       "tier": "read",
-      "tool": null,
-      "readOnly": false,
+      "tool": "get_asset",
+      "readOnly": true,
+      "key": "analyzer",
+      "keySwitch": null,
+      "keyAction": "read",
       "idempotent": false,
       "params": [
         {
@@ -1797,6 +2322,9 @@ export const CONTRACT: Contract = {
       "tier": "read",
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [],
       "bodyType": null,
@@ -1811,6 +2339,9 @@ export const CONTRACT: Contract = {
       "tier": "read",
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [
         {
@@ -1836,6 +2367,9 @@ export const CONTRACT: Contract = {
       "tier": "read",
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [
         {
@@ -1862,6 +2396,9 @@ export const CONTRACT: Contract = {
       "tier": "manage",
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [
         {
@@ -1888,6 +2425,9 @@ export const CONTRACT: Contract = {
       "tier": "read",
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [],
       "bodyType": null,
@@ -1902,6 +2442,9 @@ export const CONTRACT: Contract = {
       "tier": "manage",
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [],
       "bodyType": "application/json",
@@ -1984,6 +2527,9 @@ export const CONTRACT: Contract = {
       "tier": "manage",
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [],
       "bodyType": null,
@@ -1998,6 +2544,9 @@ export const CONTRACT: Contract = {
       "tier": "manage",
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [],
       "bodyType": null,
@@ -2012,6 +2561,9 @@ export const CONTRACT: Contract = {
       "tier": "save",
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [],
       "bodyType": "application/json",
@@ -2062,6 +2614,9 @@ export const CONTRACT: Contract = {
       "tier": "manage",
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [],
       "bodyType": "application/json",
@@ -2089,6 +2644,9 @@ export const CONTRACT: Contract = {
       "tier": "read",
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [],
       "bodyType": null,
@@ -2103,6 +2661,9 @@ export const CONTRACT: Contract = {
       "tier": "manage",
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [],
       "bodyType": "application/json",
@@ -2156,6 +2717,9 @@ export const CONTRACT: Contract = {
       "tier": "manage",
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [
         {
@@ -2201,6 +2765,9 @@ export const CONTRACT: Contract = {
       "tier": "manage",
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [
         {
@@ -2224,6 +2791,9 @@ export const CONTRACT: Contract = {
       "tier": "manage",
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [
         {
@@ -2247,6 +2817,9 @@ export const CONTRACT: Contract = {
       "tier": "manage",
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [
         {
@@ -2307,6 +2880,9 @@ export const CONTRACT: Contract = {
       "tier": null,
       "tool": null,
       "readOnly": false,
+      "key": "analyzer",
+      "keySwitch": null,
+      "keyAction": "read",
       "idempotent": false,
       "params": [],
       "bodyType": null,
@@ -2321,6 +2897,9 @@ export const CONTRACT: Contract = {
       "tier": null,
       "tool": "claim_work",
       "readOnly": false,
+      "key": "analyzer",
+      "keySwitch": null,
+      "keyAction": "analyze",
       "idempotent": false,
       "params": [],
       "bodyType": "application/json",
@@ -2357,6 +2936,9 @@ export const CONTRACT: Contract = {
       "tier": null,
       "tool": "renew_claim",
       "readOnly": false,
+      "key": "analyzer",
+      "keySwitch": null,
+      "keyAction": "analyze",
       "idempotent": false,
       "params": [
         {
@@ -2380,6 +2962,9 @@ export const CONTRACT: Contract = {
       "tier": null,
       "tool": "release_claim",
       "readOnly": false,
+      "key": "analyzer",
+      "keySwitch": null,
+      "keyAction": "analyze",
       "idempotent": false,
       "params": [
         {
@@ -2403,6 +2988,9 @@ export const CONTRACT: Contract = {
       "tier": null,
       "tool": "submit_result",
       "readOnly": false,
+      "key": "analyzer",
+      "keySwitch": null,
+      "keyAction": "analyze",
       "idempotent": true,
       "params": [
         {
@@ -2649,6 +3237,9 @@ export const CONTRACT: Contract = {
       "tier": null,
       "tool": "get_rules",
       "readOnly": true,
+      "key": "analyzer",
+      "keySwitch": null,
+      "keyAction": "read",
       "idempotent": false,
       "params": [
         {
@@ -2678,6 +3269,9 @@ export const CONTRACT: Contract = {
       "tier": null,
       "tool": "get_context",
       "readOnly": true,
+      "key": "analyzer",
+      "keySwitch": null,
+      "keyAction": "read",
       "idempotent": false,
       "params": [
         {
@@ -2715,6 +3309,9 @@ export const CONTRACT: Contract = {
       "tier": null,
       "tool": "get_digest_context",
       "readOnly": true,
+      "key": "analyzer",
+      "keySwitch": null,
+      "keyAction": "read",
       "idempotent": false,
       "params": [
         {
@@ -2740,6 +3337,9 @@ export const CONTRACT: Contract = {
       "tier": null,
       "tool": "search_digests_and_notes",
       "readOnly": true,
+      "key": "analyzer",
+      "keySwitch": null,
+      "keyAction": "read",
       "idempotent": false,
       "params": [
         {
@@ -2776,6 +3376,9 @@ export const CONTRACT: Contract = {
       "tier": null,
       "tool": "list_deep_dive_candidates",
       "readOnly": true,
+      "key": "analyzer",
+      "keySwitch": null,
+      "keyAction": "read",
       "idempotent": false,
       "params": [
         {
@@ -2800,6 +3403,9 @@ export const CONTRACT: Contract = {
       "tier": null,
       "tool": "register_deep_dive",
       "readOnly": false,
+      "key": "analyzer",
+      "keySwitch": null,
+      "keyAction": "analyze",
       "idempotent": false,
       "params": [],
       "bodyType": "application/json",
@@ -2824,6 +3430,9 @@ export const CONTRACT: Contract = {
       "tier": null,
       "tool": "save_note",
       "readOnly": false,
+      "key": "analyzer",
+      "keySwitch": null,
+      "keyAction": "analyze",
       "idempotent": true,
       "params": [
         {
@@ -2890,6 +3499,9 @@ export const CONTRACT: Contract = {
       "tier": null,
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [],
       "bodyType": null,
@@ -2904,6 +3516,9 @@ export const CONTRACT: Contract = {
       "tier": null,
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [],
       "bodyType": null,
@@ -2918,6 +3533,9 @@ export const CONTRACT: Contract = {
       "tier": null,
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [],
       "bodyType": null,
@@ -2932,6 +3550,9 @@ export const CONTRACT: Contract = {
       "tier": null,
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [],
       "bodyType": "application/json",
@@ -2970,6 +3591,9 @@ export const CONTRACT: Contract = {
       "tier": null,
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [
         {
@@ -3057,6 +3681,9 @@ export const CONTRACT: Contract = {
       "tier": null,
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [],
       "bodyType": "application/x-www-form-urlencoded",
@@ -3100,6 +3727,9 @@ export const CONTRACT: Contract = {
       "tier": null,
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [],
       "bodyType": "application/x-www-form-urlencoded",
@@ -3124,6 +3754,9 @@ export const CONTRACT: Contract = {
       "tier": null,
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [],
       "bodyType": "application/json",
@@ -3133,6 +3766,23 @@ export const CONTRACT: Contract = {
       }
     },
     {
+      "operationId": "getAssistantGuide",
+      "method": "GET",
+      "path": "/llms.txt",
+      "auth": "none",
+      "tier": null,
+      "tool": null,
+      "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
+      "idempotent": false,
+      "params": [],
+      "bodyType": null,
+      "bodyRequired": false,
+      "body": null
+    },
+    {
       "operationId": "getCalendarImage",
       "method": "GET",
       "path": "/c/{secret}.svg",
@@ -3140,6 +3790,9 @@ export const CONTRACT: Contract = {
       "tier": null,
       "tool": null,
       "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
       "idempotent": false,
       "params": [
         {
@@ -3197,6 +3850,674 @@ export const CONTRACT: Contract = {
     }
   ],
   "tools": [
+    {
+      "name": "list_items",
+      "operationId": "listItems",
+      "description": "Items in one of three views.",
+      "readOnly": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "today",
+              "digested",
+              "pinned"
+            ],
+            "description": "`today`: saved and not yet in a daily digest. `digested`: already in one. `pinned`: kept without expiry."
+          },
+          "cursor": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 20
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "save_item",
+      "operationId": "saveItem",
+      "description": "Save one thing for the user: a link (`kind: link` with `url`) or a text (`kind: text` with `text`). A link or a text that was saved before and still exists is not added again: the answer says `duplicate`. `idempotency_key` is a value of your own, a new one for each thing you save: the same value sent again returns the first answer. An image or a file takes its bytes first (`request_upload`), which a caller with only this tool cannot do: save its address as a link instead.",
+      "readOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "idempotency_key": {
+            "type": "string",
+            "minLength": 8,
+            "maxLength": 128
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "link",
+              "text",
+              "image",
+              "file"
+            ]
+          },
+          "url": {
+            "type": "string",
+            "format": "uri",
+            "maxLength": 2000,
+            "description": "Required for `link`. Optional origin for the others."
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 300
+          },
+          "text": {
+            "type": "string",
+            "maxLength": 200000,
+            "description": "Required for `text`. For `link`, text the client already has (a selection, or the page body)."
+          },
+          "asset_id": {
+            "type": "string",
+            "description": "Required for `image` and `file`."
+          },
+          "entry": {
+            "type": "string",
+            "maxLength": 40,
+            "description": "Which entry point was used, for counts only. Example: `toolbar`, `context-menu`, `share`."
+          },
+          "clip_key": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "Only with `link`. The fingerprint of a copied text the client also holds (`x-shared-rules.clip_key`). The text itself is not in this request."
+          },
+          "attachment_ids": {
+            "type": "array",
+            "maxItems": 9,
+            "uniqueItems": true,
+            "items": {
+              "type": "string"
+            },
+            "description": "Only with `link` and `text`. Ids of stored pictures to save with the item, in this order."
+          }
+        },
+        "required": [
+          "idempotency_key",
+          "kind"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "search_items",
+      "operationId": "searchItems",
+      "description": "Keyword lookup over items that still exist. Archived items never match.\nReading clients do not show this to users; the user-facing quick find is `GET /v1/notes?q=`.",
+      "readOnly": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "q": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 20
+          }
+        },
+        "required": [
+          "q"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "get_item",
+      "operationId": "getItem",
+      "description": "One item with its body, analysis and tags.",
+      "readOnly": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "update_item",
+      "operationId": "updateItem",
+      "description": "Change who analyses the item and how long it is kept. Nothing else can be changed.\n`expiry_days` counts from the moment it is set, never past the one-year limit from\nsaving. On a pinned item it also unpins. Any change here marks both values as set by\nthe user: triage does not change them afterwards.",
+      "readOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "expiry_days": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 365
+          },
+          "dispatch_to": {
+            "type": "string",
+            "description": "Id of an assistant in the user's list."
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "delete_item",
+      "operationId": "deleteItem",
+      "description": "Delete an item. It disappears at once and cannot be restored.\nA key may call this only while the switch `analyzer_key_delete` is on, and then only an `analyzer` key; otherwise a key is answered 403. The delete is the user's own delete in every respect: the same things are removed, at the same moment, and nothing of the item is kept. What is written is the line in the record of the key's use (`listKeyActivity`): who deleted, when, and the id of the item; with the switch `key_delete_keeps_title` on, the item's title as well, and nothing else.",
+      "readOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "add_item_attachment",
+      "operationId": "addItemAttachment",
+      "description": "Add to the item you have just saved, within ten minutes of saving it: one picture that is already uploaded (`asset_id`), or the copied text whose fingerprint that save asked for (`clip_text`). Give exactly one of the two. Any other item is refused. `idempotency_key` is a value of your own, a new one for each call.",
+      "readOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "idempotency_key": {
+            "type": "string",
+            "minLength": 8,
+            "maxLength": 128
+          },
+          "asset_id": {
+            "type": "string",
+            "description": "A picture: the id of a file of this user that is stored. Not together with `clip_text`."
+          },
+          "clip_text": {
+            "type": "string",
+            "maxLength": 200000,
+            "description": "The copied text whose fingerprint the save answered `wanted`. Not together with `asset_id`."
+          }
+        },
+        "required": [
+          "id",
+          "idempotency_key"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "pin_item",
+      "operationId": "pinItem",
+      "description": "Keep the item without expiry.",
+      "readOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "unpin_item",
+      "operationId": "unpinItem",
+      "description": "Give the item an expiry again.",
+      "readOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "set_signal",
+      "operationId": "setSignal",
+      "description": "Mark an analysis as not interested or seen.",
+      "readOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "signal": {
+            "type": "string",
+            "enum": [
+              "not_interested",
+              "seen"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "signal"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "clear_signal",
+      "operationId": "clearSignal",
+      "description": "Undo not interested or seen.",
+      "readOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "get_item_thread",
+      "operationId": "getItemThread",
+      "description": "Read the conversation the user has had about one item with the worker assistant the core runs.\nA conversation belongs to one account and one item: there is one at a time, it is kept with the item (gone when the item is deleted or expires, when the account is deleted, or when the user starts a new one), and it is read the same from any of the account's devices. What is kept is what the user asked and what the assistant answered, with who answered and when: not what the model was given, and not a question that was stopped or got no answer (the last such question stays only until the next one is asked, so that it can be asked again). A conversation is not a note: it is in no daily digest, no calendar, no lookup and no export, and no assistant can fetch it with its steps. A caller the user gave an `analyzer` key can read it, ask in it and clear it, as the user can.",
+      "readOnly": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "send_item_thread_question",
+      "operationId": "sendItemThreadQuestion",
+      "description": "Ask the next question of the conversation, and wait for its answer.\nThe question is recorded first, then answered by the worker assistant, with the model and the effort the analysis uses. It is given the item as it was saved (its text, at most the first 60000 characters, and told when the rest was left out; what was recognized from its video; its analysis; its deep-read report when there is one), what this same user wrote or kept (their rules, their preference note when there is one, their notes that bear on the item or the question), and the last `thread_history_max_turns` answered turns of this conversation. Nothing of another user is ever read, no address is opened and nothing is fetched again. An item with an analysis and no text of its own can be asked about all the same: the assistant is told that the original cannot be read (`original_available` is false) and has to say so.\n\nThe request is held until the answer is there or the wait is over, and returns the conversation as it then is. The answer is recorded in the conversation as well: a client that left before the answer came reads it with `getItemThread` (a turn stays `pending` while it is awaited, and becomes `failed` when no answer came in time; no turn stays `pending` past its time, whatever happened to the server that was answering it).\n\n`turn_id` is made by the client and names the question: sending the same `turn_id` with the same question again records nothing new and asks nobody again. `after` is the id of the last turn the client has seen (null when it has seen none): when the conversation has moved on since, the answer is 409 and nothing is recorded. One question at a time: while a turn is `pending` the next is 409. 409 as well when no question can be asked now (`unavailable` of the conversation says why). Questions count against `ask_per_user_per_day` (429 with `Retry-After` when the day's count is used up or the questions of one device come too fast; nothing is recorded then); one the model did not answer does not count.",
+      "readOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "turn_id": {
+            "type": "string",
+            "minLength": 16,
+            "maxLength": 64,
+            "pattern": "^[A-Za-z0-9_-]+$"
+          },
+          "after": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 64
+          },
+          "question": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000
+          }
+        },
+        "required": [
+          "id",
+          "turn_id",
+          "after",
+          "question"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "clear_item_thread",
+      "operationId": "clearItemThread",
+      "description": "Start a new conversation - the one the user had about this item is deleted.\nDeleted for good, with a question that is still being answered (its answer is not recorded when it comes). Notes the user kept from it stay, and so do the conversations about other items, the day's count of questions and the usage numbers. Only the user does this, or a caller the user gave an `analyzer` key.",
+      "readOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "update_item_thread_turn",
+      "operationId": "updateItemThreadTurn",
+      "description": "Ask a failed or stopped last question again, stop waiting for an answer, or keep an answer as a note.\n`retry` asks the last question of the conversation again when it failed or was stopped, and waits as `sendItemThreadQuestion` does (with the same 409 and 429). `stop` ends the wait for a `pending` turn: an answer that comes later is not recorded. `keep` stores an answered turn as a note of the item, signed by the assistant that answered, once (D12: only on the user's word); it does not need a question to be possible now. The note records which question it was kept from (`question` of `NoteSummary` and of `Note`), so a list can tell the notes kept from one item apart. `attempt` is the attempt the client saw: an action for an attempt that is no longer the current one changes nothing.",
+      "readOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "turn_id": {
+            "type": "string",
+            "minLength": 16,
+            "maxLength": 64,
+            "pattern": "^[A-Za-z0-9_-]+$"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "retry",
+              "stop",
+              "keep"
+            ]
+          },
+          "attempt": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "required": [
+          "id",
+          "turn_id",
+          "action",
+          "attempt"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "list_digests",
+      "operationId": "listDigests",
+      "description": "Daily digests, newest first, without their content.",
+      "readOnly": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cursor": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 20
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "get_digest",
+      "operationId": "getDigest",
+      "description": "One daily digest in its four fixed parts.",
+      "readOnly": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "day": {
+            "type": "string",
+            "description": "A day, or `latest`.",
+            "pattern": "^(\\d{4}-\\d{2}-\\d{2}|latest)$"
+          }
+        },
+        "required": [
+          "day"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "mark_digest_read",
+      "operationId": "markDigestRead",
+      "description": "Mark the digest as read. Nothing else happens.",
+      "readOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "day": {
+            "type": "string",
+            "description": "A calendar day in the user's time zone, `YYYY-MM-DD`.",
+            "pattern": "^(\\d{4}-\\d{2}-\\d{2}|latest)$"
+          }
+        },
+        "required": [
+          "day"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "list_queue",
+      "operationId": "listQueue",
+      "description": "Items the user plans to dig into, with what the core can see about each.",
+      "readOnly": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "get_queue_entry",
+      "operationId": "getQueueEntry",
+      "description": "One item's entry in the queue, the same as its row in the list, with `deep_read` as it is at the moment of the read.\nThe list (`listQueue`) is not paged and returns the newest entries only; this reads the entry\nof one item wherever it stands in the queue. It only reads: it adds nothing to the queue and\nchanges nothing. 404 when the item is not in this user's queue, whether it was never added,\nwas taken out, belongs to another user, or does not exist.",
+      "readOnly": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "item_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "item_id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "add_to_queue",
+      "operationId": "addToQueue",
+      "description": "Add an item to the queue. The deep-read assistant reads it on its next visit.",
+      "readOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "item_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "item_id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "remove_from_queue",
+      "operationId": "removeFromQueue",
+      "description": "Take an item out of the queue.",
+      "readOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "item_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "item_id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "list_notes",
+      "operationId": "listNotes",
+      "description": "Notes, newest first. With `q`, only notes whose title or body contain the words. With `item_id`, only the notes that came out of that item.\nNewest first; notes created at the same moment come in the order of their ids. The order is the same with and without `q`, and with and without `item_id`.",
+      "readOnly": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "q": {
+            "type": "string",
+            "maxLength": 100
+          },
+          "item_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Only the notes that came out of this item: this user's notes whose `origin.item_id` is this id, paged like the whole list; with `q` as well, a note must match both. A note keeps the id of the item it came out of after that item is gone, so these notes are given whether the item is still there, has expired, or was deleted by the user. An id that no note of this user came out of gives an empty list and not 404: an item with no note yet, an item of another user, an id that was never an item. An item saved again after it was deleted is a new item with a new id, and the notes of the old one are found by the old id only. Notes of another user are never given."
+          },
+          "cursor": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 20
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "get_note",
+      "operationId": "getNote",
+      "description": "One note.",
+      "readOnly": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "request_upload",
+      "operationId": "requestUpload",
+      "description": "Ask to upload a file before saving it as an image or a file. Give the SHA-256 of its bytes, their number and the type. `stored`: the same bytes are already there, save with the `asset_id`. `upload`: PUT the bytes to `upload_url` within ten minutes (no credential is needed there), then call `complete_upload`. `over_quota`: the storage has no room, and nothing can be saved with this `asset_id`.",
+      "readOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3145728
+          },
+          "content_type": {
+            "type": "string",
+            "enum": [
+              "image/webp",
+              "image/png",
+              "image/jpeg",
+              "image/gif",
+              "application/pdf",
+              "text/plain",
+              "text/markdown"
+            ]
+          }
+        },
+        "required": [
+          "sha256",
+          "bytes",
+          "content_type"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "complete_upload",
+      "operationId": "completeUpload",
+      "description": "The upload is done. The core checks the size, the hash and the file header.",
+      "readOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "get_asset",
+      "operationId": "getAsset",
+      "description": "A download address for a stored file, valid for 5 minutes.",
+      "readOnly": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      }
+    },
     {
       "name": "claim_work",
       "operationId": "claimWork",

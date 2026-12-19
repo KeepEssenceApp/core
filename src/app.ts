@@ -19,6 +19,8 @@ import { ADMIN_ROUTES, runAdmin } from "./handlers/admin";
 import { getMeta, requestLoginCode, signIn } from "./handlers/signin";
 import { handleMcp } from "./mcp";
 import { authAssistant, authDevice, bearerOf, tierAllows } from "./services/accounts";
+import { authKey, callerOf, keyAsDevice, keyMay, recorded } from "./services/keys";
+import * as keys from "./handlers/keys";
 import { kindOf, kindOfType, noteLastSave } from "./services/last-save";
 import { noteCode, noteDevice, noteRoute, noteRoutePaths } from "./services/request-log";
 import type { Cx, Handler, Result } from "./types";
@@ -41,6 +43,19 @@ export const HANDLERS: Record<string, Handler> = {
   updateDevice: devices.updateDevice,
   revokeDevice: devices.revokeDevice,
   getPushKey: devices.getPushKey,
+  listDeviceGroups: keys.listDeviceGroups,
+  renameDeviceGroup: keys.renameDeviceGroup,
+  revokeDeviceGroup: keys.revokeDeviceGroup,
+  revokeStaleDeviceGroups: keys.revokeStaleDeviceGroups,
+  listKeys: keys.listKeys,
+  createKey: keys.createKey,
+  renameKey: keys.renameKey,
+  revokeKey: keys.revokeKey,
+  copyKey: keys.copyKey,
+  listKeyActivity: keys.listKeyActivity,
+  clearKeyActivity: keys.clearKeyActivity,
+  clearKeyActivityEntry: keys.clearKeyActivityEntry,
+  getAssistantGuide: keys.getAssistantGuide,
   saveItem: items.saveItem,
   addItemAttachment: items.addItemAttachment,
   listItems: items.listItems,
@@ -93,7 +108,7 @@ export const HANDLERS: Record<string, Handler> = {
   token: oauth.token,
   revoke: oauth.revoke,
   // The assistant endpoint authenticates itself (its 401 carries a WWW-Authenticate header).
-  assistantEndpoint: async (cx) => handleMcp(cx.env, cx.request!, cx.lang, cx.origin),
+  assistantEndpoint: async (cx) => handleMcp(cx.env, cx.request!, cx.lang, cx.origin, { exec: cx.exec, run: (tool) => checked(tool, HANDLERS[tool.op.operationId]!) }),
   getCalendarImage: async (cx) => settings.calendarImage(cx.env, cx.path.secret.replace(/\.svg$/, ""), new URL(cx.request!.url).searchParams),
 };
 
@@ -122,6 +137,21 @@ async function noteRefusedEarly(cx: Cx, e: unknown): Promise<void> {
     const kind = kindOfType(cx.body.content_type);
     if (kind) await noteLastSave(cx, { result: "refused", kind, reason: e.code === "too_large" ? "too_large" : "unsupported" });
   }
+}
+
+/**
+ * What stands between a caller that was let in and the handler, for a plain request and for a tool a key calls
+ * alike: the body against the contract, and, for a caller that is a key, the record of its use (services/keys.ts).
+ */
+async function checked(cx: Cx, handler: Handler): Promise<Result | Response> {
+  try {
+    PRECHECKS[cx.op.operationId]?.(cx.body);
+    if (cx.op.body && cx.op.operationId !== "assistantEndpoint") assertValid(cx.body, cx.op.body, cx.op.operationId === "submitResult" ? "invalid_result" : "bad_request");
+  } catch (e) {
+    await noteRefusedEarly(cx, e);
+    throw e;
+  }
+  return recorded(cx, () => handler(cx));
 }
 
 /** Routes the core serves that are not operations of the contract. Kept short and listed in one place. */
@@ -207,7 +237,19 @@ async function run(op: ContractOperation, handler: Handler, env: Env, request: R
       body: {},
     };
     // Who is calling, and may they.
-    if (op.auth === "device") {
+    // A key first (core#186): it is told from every other credential by its prefix, and a value that is no key
+    // that works goes on to the credentials there were before, which answer 401 for what they do not know.
+    const caller = op.auth === "device" || (op.auth === "assistant" && op.operationId !== "assistantEndpoint") ? await authKey(env, cx.bearer) : null;
+    if (caller) {
+      cx.key = caller.key;
+      cx.user = caller.user;
+      cx.device = keyAsDevice(caller.key);
+      if (caller.assistant) cx.assistant = caller.assistant;
+      noteDevice(request, cx.device);
+      if (!header) cx.lang = lang = caller.user.lang;
+      // What a key may call is what the contract marks for its kind, and nothing else: not the tier, not the steps.
+      if (!keyMay(env, op, caller.key.kind)) throw err("forbidden");
+    } else if (op.auth === "device") {
       const { device, user } = await authDevice(env, cx.bearer ?? null);
       noteDevice(request, device);
       cx.device = device;
@@ -217,6 +259,7 @@ async function run(op: ContractOperation, handler: Handler, env: Env, request: R
     } else if (op.auth === "assistant" && op.operationId !== "assistantEndpoint") {
       cx.assistant = await authAssistant(env, cx.bearer ?? null);
     }
+    if (cx.key || cx.device?.tier === "save") cx.client = await callerOf(env, request);
     // The operations that count the requests of one address (handlers/oauth.ts) count here, before anything of the
     // request is looked at: a request that is refused below is counted like one that reaches its handler.
     await oauth.COUNTED[op.operationId]?.(cx);
@@ -260,14 +303,7 @@ async function run(op: ContractOperation, handler: Handler, env: Env, request: R
       if (repeated && read.repeated) return respond(repeated());
       cx.body = read.body;
     }
-    try {
-      PRECHECKS[op.operationId]?.(cx.body);
-      if (op.body && op.operationId !== "assistantEndpoint") assertValid(cx.body, op.body, op.operationId === "submitResult" ? "invalid_result" : "bad_request");
-    } catch (e) {
-      await noteRefusedEarly(cx, e);
-      throw e;
-    }
-    return respond(await handler(cx));
+    return respond(await checked(cx, handler));
   } catch (e) {
     return errorResponse(e, lang, request);
   }

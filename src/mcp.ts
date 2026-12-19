@@ -6,8 +6,18 @@ import type { Env } from "./env";
 import { ApiError, err, type Lang } from "./errors";
 import { ASSISTANT_HANDLERS, TOOL_STEPS } from "./handlers/assistant";
 import { authAssistant, bearerOf } from "./services/accounts";
+import { authKey, callerOf, clientName, keyAsDevice, keyMayUseTool, mintSession, noteKeyUse, type KeyCaller } from "./services/keys";
 import type { AssistantActor, Cx, Result } from "./types";
 import { assertValid } from "./validate";
+
+/** What the router hands the endpoint: how an operation is run for a key (its body checked, its use written). */
+export interface McpDeps {
+  exec?: ExecutionContext;
+  run?: (cx: Cx) => Promise<Result | Response>;
+}
+
+/** Who called the endpoint: an assistant with its own credential, or a key. */
+type Caller = { actor: AssistantActor; key?: undefined } | { key: KeyCaller; actor?: undefined };
 
 const PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
@@ -27,6 +37,14 @@ const opsById = new Map<string, ContractOperation>(CONTRACT.operations.map((o) =
 
 export function toolsFor(actor: AssistantActor): ContractTool[] {
   return CONTRACT.tools.filter((t) => (TOOL_STEPS[t.operationId] ?? []).some((s) => actor.steps.includes(s)));
+}
+
+/**
+ * The tools a key is listed, and no other: a `writer` key one, `save_item`; an `analyzer` key the tool of every
+ * operation the contract marks for keys, `delete_item` among them only while its switch is on.
+ */
+export function toolsForKey(env: Env, kind: KeyCaller["key"]["kind"]): ContractTool[] {
+  return CONTRACT.tools.filter((t) => keyMayUseTool(env, opsById.get(t.operationId)!, kind));
 }
 
 function toolResult(body: unknown, isError: boolean) {
@@ -66,6 +84,55 @@ export async function callTool(env: Env, actor: AssistantActor, name: string, ar
   }
 }
 
+/**
+ * Runs one tool for a key: the same operation a plain request of the key runs, with the same checks (the body
+ * against the contract, the record of the key's use). A tool outside its list is the 403 of its operation.
+ */
+export async function callKeyTool(env: Env, caller: KeyCaller, name: string, args: Record<string, any>, lang: Lang, origin: string, who: string, deps: McpDeps) {
+  const tool = CONTRACT.tools.find((t) => t.name === name);
+  if (!tool) return null;
+  try {
+    const op = opsById.get(tool.operationId)!;
+    if (!keyMayUseTool(env, op, caller.key.kind) || !deps.run) {
+      throw err("forbidden", "这把钥匙不能用这个工具。", "This key is not allowed to use this tool.");
+    }
+    assertValid(args, tool.inputSchema, tool.operationId === "submitResult" ? "invalid_result" : "bad_request");
+    const cx: Cx = { env, op, lang, origin, exec: deps.exec, user: caller.user, device: keyAsDevice(caller.key), key: caller.key, client: who, path: {}, query: {}, body: {} };
+    if (caller.assistant) cx.assistant = caller.assistant;
+    const rest = { ...args };
+    for (const p of op.params) {
+      const key = p.in === "header" ? p.name.toLowerCase().replace(/-/g, "_") : p.name;
+      const value = rest[key];
+      delete rest[key];
+      if (value === undefined) {
+        // What the router does for a plain request: a query parameter that is left out has its default.
+        if (p.in === "query" && p.schema.default !== undefined) cx.query[p.name] = p.schema.default;
+        continue;
+      }
+      if (p.in === "path") cx.path[p.name] = String(value);
+      else if (p.in === "query") cx.query[p.name] = value;
+      else if (p.name === "Idempotency-Key") cx.idemKey = String(value);
+    }
+    cx.body = rest;
+    const result = await deps.run(cx);
+    if (result instanceof Response) {
+      const text = await result.text();
+      let body: unknown;
+      try {
+        body = text ? JSON.parse(text) : {};
+      } catch {
+        body = { text };
+      }
+      return result.status >= 400 ? { ...toolResult(body, true), _meta: { status: result.status } } : toolResult(body, false);
+    }
+    return result.status >= 400 ? { ...toolResult(result.body, true), _meta: { status: result.status } } : toolResult(result.body, false);
+  } catch (e) {
+    if (e instanceof ApiError) return { ...toolResult(e.body(lang), true), _meta: { status: e.status } };
+    console.error("tool failed", name, e);
+    return { ...toolResult(err("server_error").body(lang), true), _meta: { status: 500 } };
+  }
+}
+
 interface Rpc {
   jsonrpc?: string;
   id?: string | number | null;
@@ -73,7 +140,15 @@ interface Rpc {
   params?: any;
 }
 
-async function handleOne(env: Env, actor: AssistantActor, msg: Rpc, lang: Lang, origin: string): Promise<object | null> {
+/** What one request did, for the header of the answer and for the record of a key's use. */
+interface Seen {
+  /** `clientInfo.name` of an `initialize` that was answered. */
+  initialized?: unknown;
+  /** A request that calls no tool was answered without an error (`initialize`, `tools/list`, `ping`). */
+  answered?: boolean;
+}
+
+async function handleOne(env: Env, caller: Caller, msg: Rpc, lang: Lang, origin: string, who: string, deps: McpDeps, seen: Seen): Promise<object | null> {
   if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
     return msg && typeof msg === "object" && !("method" in msg) ? null : { jsonrpc: "2.0", id: msg?.id ?? null, error: { code: -32600, message: "Invalid Request" } };
   }
@@ -83,6 +158,8 @@ async function handleOne(env: Env, actor: AssistantActor, msg: Rpc, lang: Lang, 
   switch (msg.method) {
     case "initialize": {
       const asked = msg.params?.protocolVersion;
+      seen.initialized = msg.params?.clientInfo?.name ?? "";
+      seen.answered = true;
       return reply({
         protocolVersion: PROTOCOL_VERSIONS.includes(asked) ? asked : PROTOCOL_VERSIONS[0],
         capabilities: { tools: { listChanged: false } },
@@ -91,10 +168,12 @@ async function handleOne(env: Env, actor: AssistantActor, msg: Rpc, lang: Lang, 
       });
     }
     case "ping":
+      seen.answered = true;
       return reply({});
     case "tools/list":
+      seen.answered = true;
       return reply({
-        tools: toolsFor(actor).map((t) => ({
+        tools: (caller.key ? toolsForKey(env, caller.key.key.kind) : toolsFor(caller.actor)).map((t) => ({
           name: t.name,
           description: t.description,
           inputSchema: t.inputSchema,
@@ -105,7 +184,7 @@ async function handleOne(env: Env, actor: AssistantActor, msg: Rpc, lang: Lang, 
       const name = msg.params?.name;
       const args = msg.params?.arguments ?? {};
       if (typeof name !== "string" || typeof args !== "object" || args === null || Array.isArray(args)) return fail(-32602, "Invalid params");
-      const result = await callTool(env, actor, name, args, lang, origin);
+      const result = caller.key ? await callKeyTool(env, caller.key, name, args, lang, origin, who, deps) : await callTool(env, caller.actor, name, args, lang, origin);
       return result ? reply(result) : fail(-32602, `Unknown tool: ${name}`);
     }
     default:
@@ -113,12 +192,22 @@ async function handleOne(env: Env, actor: AssistantActor, msg: Rpc, lang: Lang, 
   }
 }
 
-export async function handleMcp(env: Env, request: Request, lang: Lang, origin: string): Promise<Response> {
-  let actor: AssistantActor;
+/** The sentence a 401 of the endpoint ends with: where an assistant reads how to connect. */
+function guideSentence(origin: string, lang: Lang): string {
+  return lang === "zh" ? ` 接入的办法见 ${origin}/llms.txt` : ` How to connect: ${origin}/llms.txt`;
+}
+
+export async function handleMcp(env: Env, request: Request, lang: Lang, origin: string, deps: McpDeps = {}): Promise<Response> {
+  let caller: Caller;
   try {
-    actor = await authAssistant(env, bearerOf(request));
+    const bearer = bearerOf(request);
+    // A key first: by its prefix it is none of the credentials there were before. One that does not work (unknown,
+    // revoked, of a suspended account) is answered by them, with the 401 they give for a value they do not know.
+    const key = await authKey(env, bearer);
+    caller = key ? { key } : { actor: await authAssistant(env, bearer) };
   } catch (e) {
     const body = (e instanceof ApiError ? e : err("unauthorized")).body(lang);
+    body.error.message += guideSentence(origin, lang);
     return Response.json(body, {
       status: 401,
       headers: { "www-authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"` },
@@ -130,14 +219,27 @@ export async function handleMcp(env: Env, request: Request, lang: Lang, origin: 
   } catch {
     return Response.json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }, { status: 400 });
   }
-  if (Array.isArray(payload)) {
-    const replies = [];
-    for (const msg of payload.slice(0, 20)) {
-      const r = await handleOne(env, actor, msg, lang, origin);
-      if (r) replies.push(r);
-    }
-    return replies.length > 0 ? Response.json(replies) : new Response(null, { status: 202 });
+  // Who came: the name of the header this request carries, when this core signed it, else its User-Agent.
+  const who = await callerOf(env, request);
+  const seen: Seen = {};
+  const replies: object[] = [];
+  const batch = Array.isArray(payload);
+  for (const msg of batch ? (payload as Rpc[]).slice(0, 20) : [payload as Rpc]) {
+    const r = await handleOne(env, caller, msg, lang, origin, who, deps, seen);
+    if (r) replies.push(r);
   }
-  const r = await handleOne(env, actor, payload as Rpc, lang, origin);
-  return r ? Response.json(r) : new Response(null, { status: 202 });
+  // A request that called no tool and was answered leaves no line in the record of a key's use, and is a use all
+  // the same: the user sees that the assistant has connected. What was done last stays what it was.
+  // Who came with `initialize` itself is the name that request gives: it cannot carry the header yet.
+  const gave = typeof seen.initialized === "string" ? clientName(seen.initialized) : "";
+  if (caller.key && seen.answered) await noteKeyUse(env, { keyId: caller.key.key.id, user: caller.key.user, action: null, who: true, client: gave || who });
+  const headers: Record<string, string> = {};
+  if (seen.initialized !== undefined) {
+    // For every caller, an assistant with its own credential included: the name it gave, signed. Not a session and
+    // not a credential; nothing is kept for it (services/keys.ts).
+    const session = await mintSession(env, gave);
+    if (session) headers["mcp-session-id"] = session;
+  }
+  if (replies.length === 0) return new Response(null, { status: 202, headers });
+  return Response.json(batch ? replies : replies[0], { headers });
 }

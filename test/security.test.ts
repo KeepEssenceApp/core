@@ -143,21 +143,33 @@ describe("K22 public-facing safety", () => {
 describe("routing to the web app", () => {
   it("web: a path that is not API, OAuth, assistant endpoint, admin or calendar image goes to the web app; without one it is 404", async () => {
     const seen: string[] = [];
-    const web = { fetch: async (req: Request) => (seen.push(new URL(req.url).pathname), new Response("<html>app</html>", { headers: { "content-type": "text/html" } })) } as unknown as Fetcher;
+    // The app as the asset server answers: the file it has, and its page for every address that names no file.
+    const web = {
+      fetch: async (req: Request) => {
+        const path = new URL(req.url).pathname;
+        seen.push(path);
+        return path === "/assets/app.js" ? new Response("app()", { headers: { "content-type": "text/javascript" } }) : new Response("<html>app</html>", { headers: { "content-type": "text/html" } });
+      },
+    } as unknown as Fetcher;
     const env = makeEnv({ WEB: web });
-    for (const path of ["/", "/today", "/authorize?request=req_1", "/approve?code=ABC-DEF", "/assets/app.js", "/v2/items"]) {
+    for (const path of ["/", "/today", "/authorize?request=req_1", "/approve?code=ABC-DEF", "/v2/items"]) {
       const r = await call(env, "GET", path);
       expect(r.status).toBe(200);
       expect(r.text).toBe("<html>app</html>");
     }
-    expect(seen).toEqual(["/", "/today", "/authorize", "/approve", "/assets/app.js", "/v2/items"]);
-    for (const path of ["/v1/meta", "/v1/nope", "/oauth/nope", "/mcp", "/admin/invites", "/c/x.svg", "/.well-known/oauth-authorization-server"]) {
+    const file = await call(env, "GET", "/assets/app.js");
+    expect(file.status).toBe(200);
+    expect(file.text).toBe("app()");
+    expect(seen).toEqual(["/", "/today", "/authorize", "/approve", "/v2/items", "/assets/app.js"]);
+    for (const path of ["/v1/meta", "/v1/nope", "/oauth/nope", "/mcp", "/admin/invites", "/c/x.svg", "/.well-known/oauth-authorization-server", "/llms.txt"]) {
       await call(env, "GET", path);
     }
     expect(seen).toHaveLength(6);
+    // Without an app nothing outside the core's own addresses has content (core#186): 404 in plain text, one line.
     const bare = makeEnv();
     const r = await call(bare, "GET", "/today");
     expect(r.status).toBe(404);
-    expect(r.json.error.code).toBe("not_found");
+    expect(r.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(r.text).toBe("Not found. AI assistants: to connect to a user's KeepEssence, read https://core.test/llms.txt and follow it.\n");
   });
 });

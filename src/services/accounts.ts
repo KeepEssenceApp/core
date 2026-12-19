@@ -259,9 +259,17 @@ export async function revokeAssistant(env: Env, user: UserRow, assistant: Assist
     throw err("conflict", "内置助手不能断开。", "The built-in assistant cannot be disconnected.");
   }
   const worker = await builtinActor(env, user.id, "worker");
-  const fallback = worker?.assistantId ?? null;
-  const t = now();
-  await env.DB.batch([
+  await env.DB.batch(revokeAssistantStatements(env, user, assistant, worker?.assistantId ?? null, now()));
+}
+
+/**
+ * The statements of `revokeAssistant`, for a caller that has more to do in the same batch. The first of them is the
+ * key the assistant stands for, when it stands for one (core#186): disconnecting that assistant, from whichever
+ * side, revokes the key. Its hash and its encrypted copy go; the row stays, for the record of its use.
+ */
+export function revokeAssistantStatements(env: Env, user: Pick<UserRow, "id">, assistant: Pick<AssistantRow, "id">, fallback: string | null, t: number): D1PreparedStatement[] {
+  return [
+    env.DB.prepare("UPDATE keys SET revoked_at = ?, key_hash = NULL, cipher = NULL, cipher_version = NULL WHERE assistant_id = ? AND user_id = ? AND revoked_at IS NULL").bind(t, assistant.id, user.id),
     env.DB.prepare("UPDATE assistants SET revoked_at = ? WHERE id = ? AND user_id = ?").bind(t, assistant.id, user.id),
     env.DB.prepare("DELETE FROM oauth_access WHERE assistant_id = ? AND user_id = ?").bind(assistant.id, user.id),
     env.DB.prepare("DELETE FROM oauth_refresh WHERE assistant_id = ? AND user_id = ?").bind(assistant.id, user.id),
@@ -280,7 +288,7 @@ export async function revokeAssistant(env: Env, user: UserRow, assistant: Assist
       `UPDATE items SET dispatch_to = (SELECT role_analysis FROM users WHERE id = ?1), analysis_retry_at = NULL
        WHERE user_id = ?1 AND dispatch_to = ?2 AND analysed_at IS NULL AND archived_at IS NULL`,
     ).bind(user.id, assistant.id),
-  ]);
+  ];
 }
 
 /**

@@ -62,6 +62,11 @@ export function buildContract(doc) {
         tier: op["x-tier"] ?? null,
         tool: op["x-mcp-tool"] ?? null,
         readOnly: op["x-mcp-readonly"] === true,
+        // Keys (spec#66): the kind of key the operation is open to, the switch that has to be on as well, and the
+        // word a call made with a key is recorded under. An operation without `x-key` is never open to a key.
+        key: op["x-key"] ?? null,
+        keySwitch: op["x-key-switch"] ?? null,
+        keyAction: op["x-key-action"] ?? null,
         idempotent: params.some((p) => p.in === "header" && p.name === "Idempotency-Key"),
         params,
         bodyType,
@@ -83,7 +88,9 @@ export function buildContract(doc) {
         tools.push({
           name: op["x-mcp-tool"],
           operationId: op.operationId,
-          description: [op.summary, op.description].filter(Boolean).join("\n").trim(),
+          // `x-mcp-description`: what a caller of the tool is told, where the operation's own description is
+          // written for a client of ours and would mislead it.
+          description: (op["x-mcp-description"] ?? [op.summary, op.description].filter(Boolean).join("\n")).trim(),
           readOnly: op["x-mcp-readonly"] === true,
           inputSchema: { type: "object", properties, required, additionalProperties: false },
         });
@@ -96,6 +103,8 @@ export function buildContract(doc) {
     limits: doc["x-limits"],
     sharedRules: doc["x-shared-rules"],
     errorCodes: Object.keys(doc["x-error-codes"]),
+    // What each switch is when the deployment's configuration says nothing: the one `default` line of the contract.
+    switches: Object.fromEntries(Object.entries(doc["x-switches"] ?? {}).map(([name, s]) => [name, s.default === true])),
     steps: Object.keys(flows.scopes),
     enums: Object.fromEntries(
       Object.entries(doc.components.schemas)

@@ -835,6 +835,9 @@ const signOutUser: AdminHandler = async (env, _request, params) => {
     ).bind(newId("aud"), now(), user.id, user.email),
     env.DB.prepare("UPDATE devices SET revoked_at = ?, credential_hash = NULL WHERE user_id = ? AND revoked_at IS NULL").bind(now(), user.id),
     env.DB.prepare("DELETE FROM push_targets WHERE user_id = ?").bind(user.id),
+    // A device that was listed as a key (core#186): what the record of its use hangs on is marked revoked with it.
+    // The keys the user made are not devices and are not touched, as the assistants are not.
+    env.DB.prepare("UPDATE keys SET revoked_at = ? WHERE user_id = ? AND device_id IS NOT NULL AND revoked_at IS NULL").bind(now(), user.id),
   ]);
   return json({ revoked: res[1].meta.changes ?? 0 });
 };
@@ -851,6 +854,7 @@ const revokeUserDevice: AdminHandler = async (env, _request, params) => {
   await env.DB.batch([
     env.DB.prepare("UPDATE devices SET revoked_at = ?, credential_hash = NULL WHERE id = ? AND user_id = ? AND revoked_at IS NULL").bind(now(), row.device_id, params.id),
     env.DB.prepare("DELETE FROM push_targets WHERE device_id = ? AND user_id = ?").bind(row.device_id, params.id),
+    env.DB.prepare("UPDATE keys SET revoked_at = ? WHERE id = ? AND user_id = ? AND device_id IS NOT NULL AND revoked_at IS NULL").bind(now(), row.device_id, params.id),
     auditStatement(env, "user.device_revoke", params.id, `${row.email}; device ${row.device_id} (${row.name ?? ""})`),
   ]);
   return noContent();

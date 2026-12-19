@@ -57,6 +57,13 @@ export interface Env {
   /** Optional: what GET /admin/overview reports as the version (defaults to the package version). */
   CORE_VERSION?: string;
   /**
+   * The three switches of keys (the contract's `x-switches`, services/keys.ts). `1`, `true` or `on` turns one on;
+   * anything else that is written, off. Not set: the default, which is one line of the contract.
+   */
+  KEY_COPY?: string;
+  ANALYZER_KEY_DELETE?: string;
+  KEY_DELETE_KEEPS_TITLE?: string;
+  /**
    * Not a setting. On Node the server sets it at start to the version the web app's directory says it is (its
    * version.json), when it says; GET /admin/overview reports it. Never set on Workers, where the web app is
    * another Worker.
@@ -64,6 +71,12 @@ export interface Env {
   WEB_VERSION?: string;
 
   LLM_API_KEY?: string;
+  /**
+   * The master keys the copies of keys are encrypted under while KEY_COPY is on: `1:<32 bytes in base64url>`, several
+   * separated by commas, the highest number encrypts (services/keys.ts). A secret: it is in the configuration of the
+   * server, in no table and so in no backup of the database, and it is never written to a log.
+   */
+  KEY_MASTER_KEYS?: string;
   ADMIN_SECRET?: string;
   SIGNING_KEY?: string;
   VAPID_PRIVATE_KEY?: string;
@@ -128,6 +141,13 @@ export const LIMITS = CONTRACT.limits as {
   ask_question_max_chars: number;
   thread_history_max_turns: number;
   connect_credentials_per_user_per_day: number;
+  keys_created_per_user_per_day: number;
+  keys_per_user_max: number;
+  key_name_max_chars: number;
+  key_copies_per_user_per_hour: number;
+  key_activity_days: number;
+  key_activity_clients_per_day: number;
+  device_stale_days: number;
 };
 
 export function num(value: string | undefined, fallback: number): number {

@@ -107,8 +107,14 @@ Actions, each recorded in the audit log:
   download addresses answer 401 and the calendar image 404. The hourly expiry of items goes on.
 - `POST /admin/users/{id}/restore` → 200 `UserRow`.
 - `POST /admin/users/{id}/sign-out` → 200 `{ "revoked": 3 }`. Revokes every client device.
+  A device with the save tier that the user's keys page lists as a key (one connected before
+  keys existed) is a device: it is revoked here, and its row among the keys is marked revoked
+  with it. **The keys the user made (`POST /v1/keys`) are not devices and go on working after a
+  sign-out**, as the connected assistants do; suspending the account is what stops them, at the
+  very next request, and restoring brings them back.
 - `DELETE /admin/users/{id}/devices/{device_id}` → 204. Revokes one client device. 404 when the
-  account has no such device.
+  account has no such device. A key the user made has no device behind it: its id is not a
+  device id here, and only the user revokes it (or the account is suspended or deleted).
 - `DELETE /admin/users/{id}` with `{ "confirm_email": "…" }` → 204; 400 when the email does not
   match. Deletes the account and all its data (rows in every table and its files in R2) and
   removes its invitation. Cannot be undone. The account is suspended first and removed last, so a
