@@ -1,6 +1,7 @@
 import type { ContractOperation } from "./contract-types";
 import type { Env } from "./env";
 import type { Lang } from "./errors";
+import type { KeyRow } from "./services/keys";
 
 export type Tier = "save" | "read" | "manage";
 export type Step = "triage" | "analysis" | "digest" | "deep_read" | "deep_dive";
@@ -146,8 +147,13 @@ export interface Cx extends OpInput {
   request?: Request;
   bearer?: string | null;
   user?: UserRow;
+  /** The calling device. For a caller that came with a key: the key in the shape of a device (services/keys.ts). */
   device?: DeviceRow;
   assistant?: AssistantActor;
+  /** The key the caller came with, when it came with one (core#186). */
+  key?: KeyRow;
+  /** Who came, for the record of a key's use: the name of its session on the assistant endpoint, else its User-Agent. */
+  client?: string;
 }
 
 export interface Result {

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { CONTRACT } from "../src/generated/contract";
+import { TOOL_STEPS } from "../src/handlers/assistant";
 import { SERVER_INSTRUCTIONS } from "../src/mcp";
 import { analysed, analysis, call, connectAssistant, coreTriage, db, idem, makeEnv, rpc, saveText, signIn, tool, withHelper } from "./helpers";
 
@@ -52,7 +53,11 @@ describe("K20 assistant endpoint", () => {
     const env = makeEnv();
     const { helper } = await withHelper(env);
     const list = (await rpc(env, helper.access, "tools/list")).json.result.tools;
-    expect(list.map((t: any) => t.name).sort()).toEqual(CONTRACT.tools.map((t) => t.name).sort());
+    // An assistant that came with its own credential has the tools its steps allow, as before keys (core#186): the
+    // tools the contract has for a key alone are not among them.
+    const forSteps = CONTRACT.tools.filter((t) => t.operationId in TOOL_STEPS);
+    expect(forSteps).toHaveLength(11);
+    expect(list.map((t: any) => t.name).sort()).toEqual(forSteps.map((t) => t.name).sort());
     for (const t of list) {
       const source = CONTRACT.tools.find((c) => c.name === t.name)!;
       expect(t.inputSchema).toEqual(source.inputSchema);

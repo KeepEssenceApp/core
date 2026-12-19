@@ -19,6 +19,8 @@ import {
 } from "../services/accounts";
 import { isPublicUrl } from "../services/fetchpage";
 import { ipKey, rateLimit } from "../services/guard";
+import type { KeyRow } from "../services/keys";
+import { renameMadeKey, revokeDeviceStatements, revokeMadeKey } from "./keys";
 
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
@@ -141,17 +143,42 @@ export const denyDeviceCode: Handler = async (cx) => {
   return NO_CONTENT;
 };
 
+/**
+ * A `writer` key the user made, as the entry it has among the devices: a client with the save tier and no kind of
+ * client, under the id of the key. A client that knows nothing of keys still shows it and can revoke it.
+ */
+function keyEntry(k: KeyRow) {
+  return { id: k.id, name: k.name, category: "client" as const, tier: "save" as const, created_at: iso(k.created_at), last_used_at: iso(k.last_used_at), notifications: false, this_device: false, key_id: k.id };
+}
+
+/** The assistant that stands for an `analyzer` key, as its entry: under the key's name, with the id of the key. */
+function keyAssistantEntry(a: AssistantRow, k: KeyRow) {
+  return { ...assistantDeviceView(a), name: k.name, last_used_at: iso(k.last_used_at), key_id: k.id };
+}
+
+/** The key the user made that an id names among the devices: by its own id (`writer`) or by its assistant's. */
+async function madeKey(cx: Parameters<Handler>[0], where: { id: string } | { assistantId: string }): Promise<KeyRow | null> {
+  return "id" in where
+    ? cx.env.DB.prepare("SELECT * FROM keys WHERE id = ? AND user_id = ? AND device_id IS NULL AND kind = 'writer' AND revoked_at IS NULL").bind(where.id, cx.user!.id).first<KeyRow>()
+    : cx.env.DB.prepare("SELECT * FROM keys WHERE assistant_id = ? AND user_id = ? AND revoked_at IS NULL").bind(where.assistantId, cx.user!.id).first<KeyRow>();
+}
+
 export const listDevices: Handler = async (cx) => {
-  const [devices, pushes] = await cx.env.DB.batch<any>([
+  const [devices, pushes, keys] = await cx.env.DB.batch<any>([
     cx.env.DB.prepare("SELECT * FROM devices WHERE user_id = ? AND revoked_at IS NULL ORDER BY created_at").bind(cx.user!.id),
     cx.env.DB.prepare("SELECT device_id FROM push_targets WHERE user_id = ?").bind(cx.user!.id),
+    cx.env.DB.prepare("SELECT * FROM keys WHERE user_id = ? AND device_id IS NULL AND revoked_at IS NULL ORDER BY created_at").bind(cx.user!.id),
   ]);
   const withPush = new Set(pushes.results.map((p: any) => p.device_id));
   const assistants = (await listAssistants(cx.env, cx.user!.id)).filter((a) => !a.built_in);
+  const made = keys.results as KeyRow[];
+  const ofAssistant = new Map(made.filter((k) => k.assistant_id !== null).map((k) => [k.assistant_id, k]));
   return ok({
     devices: [
-      ...(devices.results as DeviceRow[]).filter(deviceIsLive).map((d) => deviceView(d, cx.device!.id, withPush.has(d.id))),
-      ...assistants.map(assistantDeviceView),
+      // A device with the save tier is listed as a key (`listKeys`), and is here as the device it is.
+      ...(devices.results as DeviceRow[]).filter(deviceIsLive).map((d) => ({ ...deviceView(d, cx.device!.id, withPush.has(d.id)), ...(d.tier === "save" ? { key_id: d.id } : {}) })),
+      ...made.filter((k) => k.kind === "writer").map(keyEntry),
+      ...assistants.map((a) => (ofAssistant.has(a.id) ? keyAssistantEntry(a, ofAssistant.get(a.id)!) : assistantDeviceView(a))),
     ],
   });
 };
@@ -163,10 +190,8 @@ export const getThisDevice: Handler = async (cx) => {
 
 async function revokeClientDevice(cx: Parameters<Handler>[0], device: DeviceRow, guardLastManager = true): Promise<void> {
   if (guardLastManager && device.tier === "manage") await assertNotLastManager(cx.env, cx.user!.id, device.id);
-  await cx.env.DB.batch([
-    cx.env.DB.prepare("UPDATE devices SET revoked_at = ?, credential_hash = NULL WHERE id = ? AND user_id = ?").bind(now(), device.id, cx.user!.id),
-    cx.env.DB.prepare("DELETE FROM push_targets WHERE device_id = ? AND user_id = ?").bind(device.id, cx.user!.id),
-  ]);
+  // One with the save tier is a key: it is revoked as one, and the record of its use stays (handlers/keys.ts).
+  await cx.env.DB.batch(revokeDeviceStatements(cx.env, device, now()));
 }
 
 /** Signing out is always allowed, also for the last manage device: the user can sign in again by email. */
@@ -209,8 +234,22 @@ export const updateDevice: Handler = async (cx) => {
   const device = await findDevice(cx, cx.path.id);
   if (!device) {
     const assistant = await findAssistant(cx, cx.path.id);
-    if (!assistant) throw err("not_found");
+    if (!assistant) {
+      // A `writer` key the user made: its entry has the id of the key. A new name is the key's new name, held to
+      // the limit of a key's name; its kind cannot be changed, so any tier but the one it has is refused.
+      const key = await madeKey(cx, { id: cx.path.id });
+      if (!key) throw err("not_found");
+      if (tier !== undefined && tier !== "save") throw err("bad_request", "钥匙的种类建了之后不能改。", "The kind of a key cannot be changed once it is made.");
+      if (name !== undefined && name.trim() !== key.name) await renameMadeKey(cx.env, cx.user!, key, name);
+      return ok(keyEntry(key));
+    }
     if (tier !== undefined) throw err("bad_request", "助手没有权限档，它的权限是「干哪几步」。", "An assistant has no tier; its permission is the steps it may do.");
+    const key = await madeKey(cx, { assistantId: assistant.id });
+    if (key) {
+      // The assistant of an `analyzer` key: its name is the key's name.
+      if (name !== undefined && name.trim() !== key.name) await renameMadeKey(cx.env, cx.user!, key, name);
+      return ok(keyAssistantEntry(assistant, key));
+    }
     if (name !== undefined && name.trim() !== assistant.name) {
       try {
         await cx.env.DB.prepare("UPDATE assistants SET name = ? WHERE id = ? AND user_id = ?").bind(name.trim(), assistant.id, cx.user!.id).run();
@@ -226,11 +265,15 @@ export const updateDevice: Handler = async (cx) => {
     device.tier = tier;
   }
   if (name !== undefined) device.name = name.trim();
-  await cx.env.DB.prepare("UPDATE devices SET name = ?, tier = ? WHERE id = ? AND user_id = ?").bind(device.name, device.tier, device.id, cx.user!.id).run();
+  await cx.env.DB.batch([
+    cx.env.DB.prepare("UPDATE devices SET name = ?, tier = ? WHERE id = ? AND user_id = ?").bind(device.name, device.tier, device.id, cx.user!.id),
+    // What the record of its use keeps of a device that is, or was, listed as a key: its name follows.
+    cx.env.DB.prepare("UPDATE keys SET name = ? WHERE id = ? AND user_id = ? AND device_id IS NOT NULL").bind(device.name, device.id, cx.user!.id),
+  ]);
   if (device.tier === "save") {
     await cx.env.DB.prepare("DELETE FROM push_targets WHERE device_id = ? AND user_id = ?").bind(device.id, cx.user!.id).run();
   }
-  return ok(deviceView(device, cx.device!.id, false));
+  return ok({ ...deviceView(device, cx.device!.id, false), ...(device.tier === "save" ? { key_id: device.id } : {}) });
 };
 
 export const revokeDevice: Handler = async (cx) => {
@@ -240,8 +283,14 @@ export const revokeDevice: Handler = async (cx) => {
     return NO_CONTENT;
   }
   const assistant = await findAssistant(cx, cx.path.id);
-  if (!assistant) throw err("not_found");
-  await revokeAssistant(cx.env, cx.user!, assistant);
+  if (assistant) {
+    // The assistant of an `analyzer` key takes the key with it (services/accounts.ts).
+    await revokeAssistant(cx.env, cx.user!, assistant);
+    return NO_CONTENT;
+  }
+  const key = await madeKey(cx, { id: cx.path.id });
+  if (!key) throw err("not_found");
+  await revokeMadeKey(cx.env, cx.user!, key);
   return NO_CONTENT;
 };
 

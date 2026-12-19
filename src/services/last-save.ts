@@ -55,7 +55,7 @@ export function reasonOf(e: unknown): RefusedReason | null {
  * Writes the outcome on the calling device's row, every time (the one-minute gate of `last_used_at` is not asked).
  * It never fails the request: the answer the client gets is the same whether this went in or not.
  */
-export async function noteLastSave(cx: Pick<Cx, "env" | "device">, outcome: Outcome): Promise<void> {
+export async function noteLastSave(cx: Pick<Cx, "env" | "device" | "key">, outcome: Outcome): Promise<void> {
   const device = cx.device;
   if (!device) return;
   const at = now();
@@ -65,7 +65,8 @@ export async function noteLastSave(cx: Pick<Cx, "env" | "device">, outcome: Outc
   const failed = reason ? ", last_failed_at = ?1, last_failed_kind = ?3, last_failed_reason = ?5" : "";
   try {
     await cx.env.DB.prepare(
-      `UPDATE devices SET last_save_at = ?1, last_save_result = ?2, last_save_kind = ?3, last_save_item_id = ?4, last_save_reason = ?5${failed} WHERE id = ?6 AND user_id = ?7`,
+      // A caller that came with a key has no row among the devices: the key's own row keeps it (core#186).
+      `UPDATE ${cx.key ? "keys" : "devices"} SET last_save_at = ?1, last_save_result = ?2, last_save_kind = ?3, last_save_item_id = ?4, last_save_reason = ?5${failed} WHERE id = ?6 AND user_id = ?7`,
     )
       .bind(at, outcome.result, outcome.kind, itemId, reason, device.id, device.user_id)
       .run();

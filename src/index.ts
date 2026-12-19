@@ -10,6 +10,9 @@ const app = buildApp();
 /** Paths the core answers itself. Everything else belongs to the web app. */
 export function isCorePath(path: string): boolean {
   return (
+    // The page an assistant reads first (core#186, contract `getAssistantGuide`): the core's own address, so the web
+    // app's page is never given for it. Until its words are here (spec#67) it answers 404, see handlers/keys.ts.
+    path === "/llms.txt" ||
     path.startsWith("/v1/") ||
     path === "/v1" ||
     path.startsWith("/oauth/") ||
@@ -42,8 +45,8 @@ function corsHeaders(env: Env, request: Request, path: string): Record<string, s
     "access-control-allow-origin": origin,
     vary: "Origin",
     "access-control-allow-methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
-    "access-control-allow-headers": "Authorization, Content-Type, Idempotency-Key, Accept-Language, Accept, MCP-Protocol-Version",
-    "access-control-expose-headers": "Retry-After, WWW-Authenticate, Idempotent-Replay",
+    "access-control-allow-headers": "Authorization, Content-Type, Idempotency-Key, Accept-Language, Accept, MCP-Protocol-Version, Mcp-Session-Id",
+    "access-control-expose-headers": "Retry-After, WWW-Authenticate, Idempotent-Replay, Mcp-Session-Id",
     "access-control-max-age": "86400",
   };
 }

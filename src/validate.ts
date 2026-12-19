@@ -107,6 +107,12 @@ export function check(value: unknown, schema: Schema, path = ""): Problem | null
   if (typeOf(value) === "object") {
     const obj = value as Record<string, unknown>;
     const props: Record<string, Schema> = schema.properties ?? {};
+    // How many fields the object may hold (a body that takes exactly one of two fields says 1 and 1).
+    const held = Object.values(obj).filter((v) => v !== undefined).length;
+    if (schema.minProperties !== undefined && held < schema.minProperties)
+      return problem(name, `至少要有 ${schema.minProperties} 个字段`, `must have at least ${schema.minProperties} ${schema.minProperties === 1 ? "field" : "fields"}`);
+    if (schema.maxProperties !== undefined && held > schema.maxProperties)
+      return problem(name, `最多只能有 ${schema.maxProperties} 个字段，现在是 ${held} 个`, `must have at most ${schema.maxProperties} ${schema.maxProperties === 1 ? "field" : "fields"}, got ${held}`);
     for (const key of (schema.required ?? []) as string[]) {
       if (obj[key] === undefined) return problem(path ? `${path}.${key}` : key, "必填", "is required");
     }

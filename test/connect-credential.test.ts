@@ -113,6 +113,10 @@ describe("K19 connect credential: the fallback for an assistant that can only be
         last_seen_at: null,
         runs_at: null,
         fixed_credential: true,
+        // core#186: it stands for no key, did not come through the allow page, and its credential works.
+        key_id: null,
+        client_name: null,
+        status: "in_use",
       });
       const id: string = r.json.assistant.id;
 
@@ -137,7 +141,7 @@ describe("K19 connect credential: the fallback for an assistant that can only be
         expect(answer.text).not.toContain(credential.slice(3));
       }
       const mine = (await listed(env, ann)).find((a) => a.id === id);
-      expect(Object.keys(mine).sort()).toEqual(["built_in", "connected_at", "fixed_credential", "id", "kind", "last_seen_at", "name", "runs_at", "steps"]);
+      expect(Object.keys(mine).sort()).toEqual(["built_in", "client_name", "connected_at", "fixed_credential", "id", "key_id", "kind", "last_seen_at", "name", "runs_at", "status", "steps"]);
       // There is no operation that gives it again: the address answers only POST, and that makes another one.
       expect((await call(env, "GET", "/v1/assistants/credentials", { token: ann.token })).status).toBe(405);
       expect((await call(env, "GET", `/v1/assistants/${id}`, { token: ann.token })).status).toBe(405);
