@@ -33,7 +33,7 @@ import type { Socket } from "node:net";
 import { join, resolve } from "node:path";
 import { serve, type HttpBindings } from "@hono/node-server";
 import { archiveRetention, runHourly, runMinute } from "../cron";
-import { keyCopyWarning, removeKeyCopiesWhenOff } from "../services/keys";
+import { keyCopyWarning, removeKeyCopiesWhenOff, switchWarnings } from "../services/keys";
 import type { Env } from "../env";
 import { handle } from "../index";
 import { jobsOn } from "../services/job-runner";
@@ -100,6 +100,7 @@ for (const name of SETTINGS) {
 // A value that turns nothing on is said once, here, and not every hour.
 const retention = archiveRetention(env.ARCHIVE_RETENTION_DAYS);
 if (retention.warning) console.warn(retention.warning);
+for (const unread of switchWarnings(env)) console.warn(unread);
 const copying = keyCopyWarning(env);
 if (copying) console.warn(copying);
 

@@ -192,11 +192,6 @@ async function handleOne(env: Env, caller: Caller, msg: Rpc, lang: Lang, origin:
   }
 }
 
-/** The sentence a 401 of the endpoint ends with: where an assistant reads how to connect. */
-function guideSentence(origin: string, lang: Lang): string {
-  return lang === "zh" ? ` 接入的办法见 ${origin}/llms.txt` : ` How to connect: ${origin}/llms.txt`;
-}
-
 export async function handleMcp(env: Env, request: Request, lang: Lang, origin: string, deps: McpDeps = {}): Promise<Response> {
   let caller: Caller;
   try {
@@ -206,8 +201,9 @@ export async function handleMcp(env: Env, request: Request, lang: Lang, origin: 
     const key = await authKey(env, bearer);
     caller = key ? { key } : { actor: await authAssistant(env, bearer) };
   } catch (e) {
+    // The message is the one every 401 has. The sentence on where an assistant reads how to connect is the user
+    // experience's (spec#67) and is not here yet; nothing stands in for it.
     const body = (e instanceof ApiError ? e : err("unauthorized")).body(lang);
-    body.error.message += guideSentence(origin, lang);
     return Response.json(body, {
       status: 401,
       headers: { "www-authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"` },

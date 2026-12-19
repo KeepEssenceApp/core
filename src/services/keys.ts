@@ -70,14 +70,47 @@ const SWITCH_ENV: Record<SwitchName, "KEY_COPY" | "ANALYZER_KEY_DELETE" | "KEY_D
   key_delete_keeps_title: "KEY_DELETE_KEEPS_TITLE",
 };
 
+const SWITCH_WORDS = new Map<string, boolean>([
+  ["1", true],
+  ["true", true],
+  ["on", true],
+  ["0", false],
+  ["false", false],
+  ["off", false],
+]);
+
 /**
- * What this deployment asks of a switch: its own setting when it has one (1, true or on; anything else that is
- * written there is off), else the default, which is the one `default` line of the contract's `x-switches`. A
- * default is changed there, in the contract, and nowhere in the code.
+ * What the deployment's own setting of a switch says: on (1, true, on), off (0, false, off), `null` where there is
+ * none (not set, or empty), `"unreadable"` for anything else that is written there. Letter case and the space
+ * around the value do not count.
+ */
+export function switchSetting(env: Env, name: SwitchName): boolean | null | "unreadable" {
+  const raw = env[SWITCH_ENV[name]]?.trim().toLowerCase();
+  if (raw === undefined || raw === "") return null;
+  return SWITCH_WORDS.get(raw) ?? "unreadable";
+}
+
+/**
+ * What this deployment asks of a switch: its own setting where it has one that can be read, else the default, which
+ * is the one `default` line of the contract's `x-switches`. A default is changed there, in the contract, and nowhere
+ * in the code. A setting that cannot be read is no setting: it turns nothing on and nothing off, the default holds,
+ * and `switchWarnings` says so as the server starts.
  */
 export function switchAsked(env: Env, name: SwitchName): boolean {
-  const raw = env[SWITCH_ENV[name]]?.trim().toLowerCase();
-  return raw === undefined || raw === "" ? CONTRACT.switches[name] === true : raw === "1" || raw === "true" || raw === "on";
+  const set = switchSetting(env, name);
+  return typeof set === "boolean" ? set : CONTRACT.switches[name] === true;
+}
+
+/**
+ * One sentence for the log for each switch whose setting cannot be read. The value that was written is not in it:
+ * what is mistyped into a setting may be anything, a secret that was meant for the line below included.
+ */
+export function switchWarnings(env: Env): string[] {
+  return SWITCH_NAMES.filter((name) => switchSetting(env, name) === "unreadable").map(
+    (name) =>
+      `${SWITCH_ENV[name]} is set to a value that is neither on (1, true, on) nor off (0, false, off): it is taken as not set, so ${name} is ${CONTRACT.switches[name] === true ? "on" : "off"}, the default of the contract` +
+      (name === "key_copy" ? "; the copies of keys kept so far are left as they are" : ""),
+  );
 }
 
 /**
@@ -504,11 +537,15 @@ export function revokeDeviceKeyStatement(env: Env, device: Pick<DeviceRow, "id" 
  * hour, and before anything of the keys is answered; when there is nothing to remove it is one statement.
  *
  * Off is what the deployment asks for (`switchAsked`), not "copying cannot work now": a master key that is missing
- * or mistyped while the switch is asked on removes nothing. Those copies cannot be opened until the master key is
- * back, and a slip in the configuration does not cost every user the copies of their keys.
+ * or mistyped while the switch is asked on removes nothing, and neither does a setting of the switch that cannot be
+ * read. Those copies cannot be opened (the first) or given out (the second) until the configuration is put right,
+ * and a slip in it does not cost every user the copies of their keys.
  */
 export async function removeKeyCopiesWhenOff(env: Env): Promise<number> {
   if (switchAsked(env, "key_copy")) return 0;
+  // Removing cannot be taken back, so it is done on a setting that says off or on none at all, and not on one that
+  // cannot be read: that one is a slip to be put right, and says nothing of what the deployment wants.
+  if (switchSetting(env, "key_copy") === "unreadable") return 0;
   const done = await env.DB.prepare("UPDATE keys SET cipher = NULL, cipher_version = NULL WHERE cipher IS NOT NULL").run();
   const n = done.meta.changes ?? 0;
   if (n > 0) console.log(`key copies: the switch is off, ${n} removed`);

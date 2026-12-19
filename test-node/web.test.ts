@@ -55,8 +55,6 @@ const dir = site({
 });
 const app = new WebApp(dir);
 const CACHE = "public, max-age=0, must-revalidate";
-/** The 404 of an address that has no content (core#186): one line that points an assistant at the guide. */
-const GUIDE_LINE = "Not found. AI assistants: to connect to a user's KeepEssence, read https://core.test/llms.txt and follow it.\n";
 
 async function ask(path: string, init: RequestInit = {}) {
   const r = app.fetch(new Request(`https://core.test${path}`, init));
@@ -480,17 +478,11 @@ describe("web app behind the core's entry point", () => {
       expect(Object.keys((await r.json()) as object).length).toBeGreaterThan(0);
       expect(r.headers.get("strict-transport-security")).not.toBeNull();
     }
-    // core#186 (the contract's rule for an address that is no operation). An address that does not look like a
-    // page (its last part has a dot, or it is under /.well-known/) and names no file: still 404 and never a page,
-    // and no longer empty: one line of plain text that tells an assistant where to read how to connect.
-    for (const path of ["/.env", "/.well-known/gone.txt", "/.git/HEAD.lock"]) {
+    for (const path of ["/.env", "/.git/config", "/.well-known/gone.txt"]) {
       expect(isCorePath(path)).toBe(false);
       const r = await get(path);
-      expect([path, r.status, await r.text(), r.headers.get("cache-control"), r.headers.get("content-type")]).toEqual([path, 404, GUIDE_LINE, "no-store", "text/plain; charset=utf-8"]);
+      expect([path, r.status, await r.text(), r.headers.get("cache-control")]).toEqual([path, 404, "", "no-store"]);
     }
-    // One that looks like a page is left to the web app, and its 404 for a part that starts with a dot is what it was.
-    const left = await get("/.git/config");
-    expect([left.status, await left.text(), left.headers.get("cache-control"), left.headers.get("content-type")]).toEqual([404, "", "no-store", null]);
   });
 
   it("the core still decides first: plain http is redirected, a share POST goes to the share page", async () => {
@@ -501,13 +493,9 @@ describe("web app behind the core's entry point", () => {
     expect((await get("/today", { method: "POST", body: "x" })).status).toBe(405);
   });
 
-  it("without the directory those paths are 404: the plain line outside the core's own prefixes, the error shape under them", async () => {
-    // core#186: where no app is served from the same host, an address outside the prefixes of the operations
-    // answers the same plain-text 404 as an address the app has no file for. Under them nothing changed.
+  it("without the directory those paths are 404, as before", async () => {
     const r = await handle(new Request("https://core.test/today"), makeEnv(), ctx);
-    expect([r.status, await r.text(), r.headers.get("content-type")]).toEqual([404, GUIDE_LINE, "text/plain; charset=utf-8"]);
-    const under = await handle(new Request("https://core.test/v1/nothing-here"), makeEnv(), ctx);
-    expect(under.status).toBe(404);
-    expect(((await under.json()) as any).error.code).toBe("not_found");
+    expect(r.status).toBe(404);
+    expect(((await r.json()) as any).error.code).toBe("not_found");
   });
 });

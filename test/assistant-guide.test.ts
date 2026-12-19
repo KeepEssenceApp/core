@@ -1,124 +1,121 @@
-// What an assistant is told when it has only an address (core#186, spec#66 K35, core#140): the page at /llms.txt,
-// the sentence a 401 of the assistant endpoint ends with, and the 404 of an address that has no content.
+// What an assistant is told when it has only an address (core#186, spec#66 K35): the page at /llms.txt, the
+// sentence a 401 of the assistant endpoint ends with, and the line of a 404 of an address that has no content.
 //
-// The words of the page and of the 401 sentence are the user experience's (spec#67) and are not written yet: what
-// is held here is where they are, their type, and that nothing of a key or of an account is in them.
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { guideText } from "../src/handlers/keys";
-import { looksLikePage } from "../src/index";
-import { CONTRACT } from "../src/generated/contract";
+// All three are words of the user experience (spec#67) and are not in this repository yet. Until they are, nothing
+// stands in for them, and that is what is held here: /llms.txt has no content (404, and never a page of the web
+// app), the 401 of the assistant endpoint says what the 401 of every operation says, and an address outside the
+// core's own is answered as it was before keys: by the web app where there is one, by the error shape where not.
+import { describe, expect, it } from "vitest";
+import { isCorePath } from "../src/index";
 import { call, makeEnv, makeKey, rpc, signIn } from "./helpers";
 
-afterEach(() => vi.restoreAllMocks());
+/** No answer may carry a word that stands in for the ones that are not written yet. */
+const STAND_INS = ["llms.txt", "AI assistants", "How to connect", "接入的办法"];
+const standIns = (text: string) => STAND_INS.filter((w) => text.includes(w));
 
-const LINE = (origin: string) => `Not found. AI assistants: to connect to a user's KeepEssence, read ${origin}/llms.txt and follow it.\n`;
-
-describe("K35 what an assistant reads first", () => {
-  it("K35 guide: /llms.txt is plain text, public, the same for everybody, with the addresses of the host that was asked", async () => {
+describe("K35 what an assistant reads first: nothing stands in for the words that are not written yet", () => {
+  it("K35 guide: /llms.txt answers 404 until its words are here, to everybody, and is never a page of the web app", async () => {
     const env = makeEnv();
+    const nothing = await call(env, "GET", "/v1/nope");
     const r = await call(env, "GET", "/llms.txt");
-    expect(r.status).toBe(200);
-    expect(r.headers.get("content-type")).toBe("text/plain; charset=utf-8");
-    expect(r.headers.get("cache-control")).toBe("public, max-age=300");
-    expect(r.text).toBe(guideText("https://core.test"));
-    expect(r.text).toContain("https://core.test/mcp");
-    expect(r.text).toContain("Authorization: Bearer <the key>");
-    // The same with a credential, with a wrong one, in another language: nothing of the caller is in it.
+    expect([r.status, r.json.error.code, r.json.error.message]).toEqual([404, "not_found", nothing.json.error.message]);
+    expect(r.headers.get("content-type")).toContain("application/json");
+    expect(standIns(r.text)).toEqual([]);
+    // The same with a credential, with a key, with a wrong one: nothing of the caller decides it.
     const ann = await signIn(env);
     const key = await makeKey(env, ann, "analyzer");
-    for (const opts of [{ token: ann.token }, { token: key.key }, { token: "nonsense" }, { headers: { "accept-language": "zh" } }]) {
-      const again = await call(env, "GET", "/llms.txt", opts);
-      expect([again.status, again.text]).toEqual([200, r.text]);
+    for (const token of [ann.token, key.key, "nonsense"]) {
+      const again = await call(env, "GET", "/llms.txt", { token });
+      expect([again.status, again.json.error.code, again.json.error.message]).toEqual([404, "not_found", r.json.error.message]);
     }
-    expect(r.text).not.toContain(key.key.slice(3, 20));
-    expect(r.text).not.toContain(ann.email);
-    // Behind another public address, that address.
-    const moved = await call(makeEnv({ PUBLIC_ORIGIN: "https://essence.example" }), "GET", "/llms.txt");
-    expect(moved.text).toContain("https://essence.example/mcp");
-    expect(moved.text).not.toContain("core.test");
-    // It is the core's own: the app is not asked for it, and it answers GET only.
-    const web = { fetch: async () => new Response("<html>app</html>", { headers: { "content-type": "text/html" } }) } as unknown as Fetcher;
-    expect((await call(makeEnv({ WEB: web }), "GET", "/llms.txt")).text).toBe(r.text);
-    expect((await call(env, "POST", "/llms.txt")).status).toBe(405);
-    // The tools it names for each kind are the contract's: a writer key one, an analyzer key those not behind a switch.
-    expect(r.text).toContain("can only save: save_item.");
-    const analyzerLine = r.text.split("\n").find((l) => l.startsWith("- An analyzer key"))!;
-    for (const t of CONTRACT.tools) expect(`${t.name}: ${analyzerLine.includes(t.name)}`).toBe(`${t.name}: ${t.name !== "delete_item"}`);
+    // In the caller's language, as the 404 of any address of the core that names nothing.
+    const zh = await call(env, "GET", "/llms.txt", { headers: { "accept-language": "zh" } });
+    const nothingZh = await call(env, "GET", "/v1/nope", { headers: { "accept-language": "zh" } });
+    expect([zh.status, zh.json.error.message]).toEqual([404, nothingZh.json.error.message]);
+    expect(zh.json.error.message).not.toBe(r.json.error.message);
+    // It is the core's own address: where a web app is served from the same host, the app is not asked, so the page
+    // the app gives for an address it has no file for (status 200, HTML) is never what an assistant reads here.
+    const seen: string[] = [];
+    const web = { fetch: async (req: Request) => (seen.push(new URL(req.url).pathname), new Response("<html>app</html>", { headers: { "content-type": "text/html" } })) } as unknown as Fetcher;
+    const withApp = makeEnv({ WEB: web });
+    const behind = await call(withApp, "GET", "/llms.txt");
+    expect([behind.status, behind.json.error.code, seen]).toEqual([404, "not_found", []]);
+    expect((await call(withApp, "GET", "/today")).text).toBe("<html>app</html>");
+    expect(isCorePath("/llms.txt")).toBe(true);
+    expect(["/llms.txt/", "/llms-full.txt", "/x/llms.txt", "/LLMS.txt"].map(isCorePath)).toEqual([false, false, false, false]);
+    // No other method has anything there either.
+    for (const method of ["POST", "PUT", "DELETE"]) {
+      const other = await call(env, method, "/llms.txt");
+      expect(`${method} ${other.status >= 400 && other.status < 500} ${standIns(other.text).length}`).toBe(`${method} true 0`);
+    }
   });
 
-  it("K35 401: the assistant endpoint's 401 ends with where to read how to connect, in the caller's language, and keeps its header", async () => {
+  it("K35 401: the assistant endpoint's 401 says what the 401 of every operation says, and keeps its header", async () => {
     const env = makeEnv();
     const ann = await signIn(env);
     const key = await makeKey(env, ann, "writer");
     await call(env, "DELETE", `/v1/keys/${key.id}`, { token: ann.token });
+    const plain = await call(env, "GET", "/v1/items?state=today", { token: "nonsense" });
+    expect([plain.status, plain.json.error.code]).toEqual([401, "unauthorized"]);
     for (const token of [null, "nonsense", key.key, ann.token]) {
       const r = await rpc(env, token, "tools/list");
-      expect(r.status).toBe(401);
-      expect(r.json.error.code).toBe("unauthorized");
-      expect(r.json.error.message.endsWith(" How to connect: https://core.test/llms.txt")).toBe(true);
+      expect([r.status, r.json.error.code, r.json.error.message]).toEqual([401, "unauthorized", plain.json.error.message]);
       expect(r.headers.get("www-authenticate")).toBe('Bearer resource_metadata="https://core.test/.well-known/oauth-protected-resource"');
+      expect(standIns(r.text)).toEqual([]);
       expect(r.text).not.toContain(key.key.slice(3, 20));
     }
+    const zhPlain = await call(env, "GET", "/v1/items?state=today", { token: "nonsense", headers: { "accept-language": "zh" } });
     const zh = await call(env, "POST", "/mcp", { body: { jsonrpc: "2.0", id: 1, method: "tools/list" }, headers: { "accept-language": "zh" } });
-    expect(zh.json.error.message.endsWith(" 接入的办法见 https://core.test/llms.txt")).toBe(true);
-    const moved = await rpc(makeEnv({ PUBLIC_ORIGIN: "https://essence.example" }), null, "tools/list");
-    expect(moved.json.error.message.endsWith(" How to connect: https://essence.example/llms.txt")).toBe(true);
-    // The 401 of every other operation is as it was: the error shape, no pointer.
-    const plain = await call(env, "GET", "/v1/items?state=today", { token: key.key });
-    expect(plain.status).toBe(401);
-    expect(plain.json.error.message).not.toContain("llms.txt");
+    expect([zh.status, zh.json.error.message]).toEqual([401, zhPlain.json.error.message]);
+    expect(zh.json.error.message).not.toBe(plain.json.error.message);
+    expect(standIns(zh.text)).toEqual([]);
   });
 
-  it("K35 404: an address without content answers 404 in plain text, one line that points at the guide, never a page", async () => {
-    const lines: string[] = [];
-    vi.spyOn(console, "log").mockImplementation((...words: unknown[]) => void lines.push(words.join(" ")));
-    // No app on the host: every address outside the core's own.
+  it("K35 404: an address outside the core's own is answered as before keys: by the web app where there is one, by the error shape where not", async () => {
+    const paths = ["/", "/today", "/items/itm_1", "/robots.txt", "/.well-known/security.txt", "/openapi.json", "/favicon.ico", "/llms-full.txt", "/gone.png"];
+    // No app on the host: the 404 of the error shape, as it always was.
     const bare = makeEnv();
-    for (const path of ["/", "/today", "/robots.txt", "/.well-known/security.txt", "/openapi.json", "/favicon.ico", "/llms-full.txt"]) {
+    for (const path of paths) {
       const r = await call(bare, "GET", path);
-      expect(`${path} ${r.status} ${r.headers.get("content-type")} ${r.headers.get("cache-control")}`).toBe(`${path} 404 text/plain; charset=utf-8 no-store`);
-      expect(r.text).toBe(LINE("https://core.test"));
+      expect(`${path} ${r.status} ${r.json?.error?.code} ${standIns(r.text).length}`).toBe(`${path} 404 not_found 0`);
+      expect(r.headers.get("content-type")).toContain("application/json");
     }
-    expect((await call(bare, "HEAD", "/robots.txt")).text).toBe("");
-    expect((await call(makeEnv({ PUBLIC_ORIGIN: "https://essence.example" }), "GET", "/robots.txt")).text).toBe(LINE("https://essence.example"));
-    expect(lines.filter((l) => l.startsWith("request failed ")).every((l) => / 404 code=not_found /.test(l + " "))).toBe(true);
-
-    // With an app: its pages for addresses that look like pages, its files where it has them, and for everything
-    // else it would answer with a page, the 404 line.
+    // With an app: whatever the app answers, a page, a file or a 404 of its own, is passed on as it is.
     const seen: string[] = [];
     const web = {
       fetch: async (req: Request) => {
         const path = new URL(req.url).pathname;
         seen.push(path);
-        if (path === "/assets/app.js") return new Response("app()", { headers: { "content-type": "text/javascript" } });
-        if (path === "/manifest.webmanifest") return new Response("{}", { headers: { "content-type": "application/manifest+json" } });
+        if (path === "/favicon.ico") return new Response("icon", { headers: { "content-type": "image/x-icon" } });
         if (path === "/gone.png") return new Response("nothing here", { status: 404, headers: { "content-type": "text/plain" } });
+        if (path.startsWith("/.well-known/")) return new Response(null, { status: 404 });
         return new Response("<html>app</html>", { headers: { "content-type": "text/html; charset=utf-8" } });
       },
     } as unknown as Fetcher;
     const env = makeEnv({ WEB: web });
-    const got = async (path: string) => {
+    const got: string[] = [];
+    for (const path of paths) {
       const r = await call(env, "GET", path);
-      return `${path} ${r.status} ${r.text === LINE("https://core.test") ? "the line" : r.text}`;
-    };
-    expect(await got("/")).toBe("/ 200 <html>app</html>");
-    expect(await got("/today")).toBe("/today 200 <html>app</html>");
-    expect(await got("/items/itm_1")).toBe("/items/itm_1 200 <html>app</html>");
-    expect(await got("/assets/app.js")).toBe("/assets/app.js 200 app()");
-    expect(await got("/manifest.webmanifest")).toBe("/manifest.webmanifest 200 {}");
-    expect(await got("/robots.txt")).toBe("/robots.txt 404 the line");
-    expect(await got("/openapi.json")).toBe("/openapi.json 404 the line");
-    expect(await got("/.well-known/security.txt")).toBe("/.well-known/security.txt 404 the line");
-    expect(await got("/.well-known/openid-configuration")).toBe("/.well-known/openid-configuration 404 the line");
-    expect(await got("/gone.png")).toBe("/gone.png 404 the line");
-    // Under the core's own prefixes an address that is no operation is the 404 of the error shape, as it always was.
+      got.push(`${path} ${r.status} ${r.text}`);
+    }
+    expect(got).toEqual([
+      "/ 200 <html>app</html>",
+      "/today 200 <html>app</html>",
+      "/items/itm_1 200 <html>app</html>",
+      "/robots.txt 200 <html>app</html>",
+      "/.well-known/security.txt 404 ",
+      "/openapi.json 200 <html>app</html>",
+      "/favicon.ico 200 icon",
+      "/llms-full.txt 200 <html>app</html>",
+      "/gone.png 404 nothing here",
+    ]);
+    expect(seen).toEqual(paths);
+    // Under the core's own prefixes an address that is no operation is the 404 of the error shape, and the app is
+    // not asked.
     for (const path of ["/v1/nope", "/oauth/nope", "/mcp/nope", "/c/nope", "/.well-known/oauth-nope"]) {
       const r = await call(env, "GET", path);
       expect(`${path} ${r.status} ${r.json?.error?.code}`).toBe(`${path} 404 not_found`);
     }
-    expect(seen).not.toContain("/v1/nope");
-    // What looks like a page and what does not.
-    expect(["/", "/today", "/a/b", "/a.b/c", "/authorize"].map(looksLikePage)).toEqual([true, true, true, true, true]);
-    expect(["/robots.txt", "/a/b.json", "/.well-known", "/.well-known/x", "/.well-known/a/b", "/x."].map(looksLikePage)).toEqual([false, false, false, false, false, false]);
+    expect(seen).toEqual(paths);
   });
 });

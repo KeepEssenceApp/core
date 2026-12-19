@@ -986,3 +986,43 @@ describe("KEY_COPY at the start", () => {
     expect(s.out()).not.toContain(master.slice(2));
   });
 });
+
+// core#186 (core PR #198, cto's first point): a switch of keys is on or off by the deployment's own setting, and
+// has the default of the contract where there is none. A setting that cannot be read is taken as none, and the
+// server says so once for each, when it starts, without repeating what was written there.
+describe("the switches of keys at the start", () => {
+  const master = `1:${randomBytes(32).toString("base64url")}`;
+  const MISTYPED = "made-up-value-that-is-no-switch";
+  const sentence = (setting: string, name: string) =>
+    `${setting} is set to a value that is neither on (1, true, on) nor off (0, false, off): it is taken as not set, so ${name} is off, the default of the contract` +
+    (name === "key_copy" ? "; the copies of keys kept so far are left as they are" : "");
+  const about = (out: string) => out.split("\n").filter((l) => /KEY_COPY|ANALYZER_KEY_DELETE|KEY_DELETE_KEEPS_TITLE/.test(l));
+
+  it.each([
+    ["KEY_COPY", "key_copy"],
+    ["ANALYZER_KEY_DELETE", "analyzer_key_delete"],
+    ["KEY_DELETE_KEEPS_TITLE", "key_delete_keeps_title"],
+  ])("%s that cannot be read: one warning, the value not in it, and the server runs", async (setting, name) => {
+    const s = await start({ [setting]: MISTYPED, KEY_MASTER_KEYS: master });
+    expect(about(s.out())).toEqual([sentence(setting, name)]);
+    expect(s.out()).not.toContain(MISTYPED);
+    expect(s.out()).not.toContain(master.slice(2));
+    expect((await fetch(`http://127.0.0.1:${s.port}/v1/meta`)).status).toBe(200);
+  });
+
+  it("all three unreadable: three warnings, one each", async () => {
+    const s = await start({ KEY_COPY: "yes", ANALYZER_KEY_DELETE: "2", KEY_DELETE_KEEPS_TITLE: MISTYPED });
+    expect(about(s.out())).toEqual([sentence("KEY_COPY", "key_copy"), sentence("ANALYZER_KEY_DELETE", "analyzer_key_delete"), sentence("KEY_DELETE_KEEPS_TITLE", "key_delete_keeps_title")]);
+    expect(s.out()).not.toContain(MISTYPED);
+  });
+
+  it.each<Record<string, string>>([
+    {},
+    { KEY_COPY: "", ANALYZER_KEY_DELETE: "", KEY_DELETE_KEEPS_TITLE: "" },
+    { KEY_COPY: "0", ANALYZER_KEY_DELETE: "off", KEY_DELETE_KEEPS_TITLE: "false" },
+    { KEY_COPY: "1", KEY_MASTER_KEYS: master, ANALYZER_KEY_DELETE: "on", KEY_DELETE_KEEPS_TITLE: " TRUE " },
+  ])("settings that can be read, or none: no warning (%#)", async (settings) => {
+    const s = await start(settings);
+    expect(about(s.out())).toEqual([]);
+  });
+});

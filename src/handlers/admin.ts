@@ -22,6 +22,7 @@ import {
 import { likePattern, usageCounted } from "../services/work";
 import { addDays, localDay } from "../time";
 import { b64url, fromB64url, iso, newId, parseJson, safeEqual } from "../util";
+import { revokeMadeKeysStatements } from "./keys";
 import { mailConfigured, mintLoginCode, normalEmail } from "./signin";
 
 type Params = Record<string, string>;
@@ -823,21 +824,30 @@ const restoreUser: AdminHandler = async (env, _request, params) => {
   return json(userRowView({ ...user, suspended_at: null }));
 };
 
-/** Revokes every client device. Assistants are not touched; the user can sign in again. */
+/**
+ * Revokes every client device and every key the user made (core#186; core PR #198, cto's third point: this is the
+ * step for when something went wrong, and a sign-out that leaves the keys working is an empty one). Assistants the
+ * user connected are not touched; the assistant that stands for an `analyzer` key goes with its key. The user can
+ * sign in again and make new keys. The answer counts the devices, as it always did; the entry in the audit says
+ * how many keys went, when any did.
+ */
 const signOutUser: AdminHandler = async (env, _request, params) => {
   const user = await env.DB.prepare("SELECT id, email FROM users WHERE id = ?").bind(params.id).first<{ id: string; email: string }>();
   if (!user) throw err("not_found");
+  const t = now();
+  const made = await revokeMadeKeysStatements(env, user, t);
   const res = await env.DB.batch([
     // First, while the devices still count as live: the entry says how many were signed out.
     env.DB.prepare(
       `INSERT INTO admin_audit (id, at, action, target, detail, source)
-       SELECT ?1, ?2, 'user.sign_out', ?3, ?4 || '; devices: ' || COUNT(*), 'core' FROM devices WHERE user_id = ?3 AND revoked_at IS NULL`,
-    ).bind(newId("aud"), now(), user.id, user.email),
-    env.DB.prepare("UPDATE devices SET revoked_at = ?, credential_hash = NULL WHERE user_id = ? AND revoked_at IS NULL").bind(now(), user.id),
+       SELECT ?1, ?2, 'user.sign_out', ?3, ?4 || '; devices: ' || COUNT(*) || ?5, 'core' FROM devices WHERE user_id = ?3 AND revoked_at IS NULL`,
+    ).bind(newId("aud"), t, user.id, user.email, made.keys > 0 ? `; keys: ${made.keys}` : ""),
+    env.DB.prepare("UPDATE devices SET revoked_at = ?, credential_hash = NULL WHERE user_id = ? AND revoked_at IS NULL").bind(t, user.id),
     env.DB.prepare("DELETE FROM push_targets WHERE user_id = ?").bind(user.id),
     // A device that was listed as a key (core#186): what the record of its use hangs on is marked revoked with it.
-    // The keys the user made are not devices and are not touched, as the assistants are not.
-    env.DB.prepare("UPDATE keys SET revoked_at = ? WHERE user_id = ? AND device_id IS NOT NULL AND revoked_at IS NULL").bind(now(), user.id),
+    env.DB.prepare("UPDATE keys SET revoked_at = ? WHERE user_id = ? AND device_id IS NOT NULL AND revoked_at IS NULL").bind(t, user.id),
+    // The keys the user made: each as when its user revokes it.
+    ...made.statements,
   ]);
   return json({ revoked: res[1].meta.changes ?? 0 });
 };

@@ -4,8 +4,9 @@
 //   node scripts/key-mutations.mjs [--only <id>[,<id>…]] [--out <file.md>]
 //
 // For each entry of TAKE_OUTS: the one piece of source is replaced (it has to stand in its file exactly once), the
-// test files named are run on the Workers runtime, the file is put back as it was, and the tests that failed are
-// written down. It ends with status 1 when a take-out left every test green, when a piece was not found, or when
+// test files named are run (on the Workers runtime; a file under test-node/ on Node, and of it only the tests
+// NODE_ONLY names), the file is put back as it was, and the tests that failed are written down. Where what is held
+// is that something is NOT in an answer, the piece is replaced by one that puts it there. It ends with status 1 when a take-out left every test green, when a piece was not found, or when
 // the tests are not green before anything is taken out. The source files are put back whatever happens, and that
 // they are is checked at the end against what they were at the start.
 //
@@ -18,6 +19,11 @@ import { join } from "node:path";
 const KEYS = ["test/keys.test.ts"];
 const RECORD = ["test/key-record.test.ts"];
 const ROWS = ["test/device-groups.test.ts"];
+const SWITCHES = ["test/key-switches.test.ts"];
+const GUIDE = ["test/assistant-guide.test.ts"];
+const START = ["test-node/stop.test.ts"];
+/** Of a file that runs on Node, the tests that are run: the whole file starts many servers and takes minutes. */
+const NODE_ONLY = { "test-node/stop.test.ts": "the switches of keys at the start" };
 
 /** id, what is taken out, the file, the piece as it stands, what replaces it, the tests that have to notice. */
 const TAKE_OUTS = [
@@ -42,11 +48,19 @@ const TAKE_OUTS = [
   ["off-6", "an analyzer key whose assistant is gone is not taken", "src/services/keys.ts", `AND user_id = ? AND revoked_at IS NULL").bind(key.assistant_id, key.user_id).first<AssistantRow>();`, `AND user_id = ?").bind(key.assistant_id, key.user_id).first<AssistantRow>();`, KEYS],
   ["off-7", "revoking an analyzer key revokes the assistant that stands for it", "src/handlers/keys.ts", `    if (assistant) statements.push(...revokeAssistantStatements(`, `    if (assistant && false) statements.push(...revokeAssistantStatements(`, KEYS],
   ["off-8", "disconnecting the assistant of an analyzer key revokes the key", "src/services/accounts.ts", `    env.DB.prepare("UPDATE keys SET revoked_at = ?, key_hash = NULL, cipher = NULL, cipher_version = NULL WHERE assistant_id = ? AND user_id = ? AND revoked_at IS NULL").bind(t, assistant.id, user.id),\n`, ``, KEYS],
-  ["off-9", "signed out by the operator, a device listed as a key is marked revoked among the keys", "src/handlers/admin.ts", `    env.DB.prepare("UPDATE keys SET revoked_at = ? WHERE user_id = ? AND device_id IS NOT NULL AND revoked_at IS NULL").bind(now(), user.id),\n`, ``, KEYS],
+  ["off-9", "signed out by the operator, a device listed as a key is marked revoked among the keys", "src/handlers/admin.ts", `    env.DB.prepare("UPDATE keys SET revoked_at = ? WHERE user_id = ? AND device_id IS NOT NULL AND revoked_at IS NULL").bind(t, user.id),\n`, ``, KEYS],
   ["off-10", "taken away by the operator, a device listed as a key is marked revoked among the keys", "src/handlers/admin.ts", `    env.DB.prepare("UPDATE keys SET revoked_at = ? WHERE id = ? AND user_id = ? AND device_id IS NOT NULL AND revoked_at IS NULL").bind(now(), row.device_id, params.id),\n`, ``, KEYS],
+  // ---- the operator signs an account out (core PR #198, cto's third point)
+  ["off-11", "signed out by the operator, every key the user made is revoked", "src/handlers/admin.ts", `    ...made.statements,\n`, ``, KEYS],
+  ["off-12", "signed out by the operator, the hash of a key leaves its row", "src/handlers/keys.ts", `"UPDATE keys SET revoked_at = ?1, key_hash = NULL, cipher = NULL, cipher_version = NULL WHERE device_id IS NULL`, `"UPDATE keys SET revoked_at = ?1, cipher = NULL, cipher_version = NULL WHERE device_id IS NULL`, KEYS],
+  ["off-13", "signed out by the operator, the encrypted copy of a key leaves its row", "src/handlers/keys.ts", `"UPDATE keys SET revoked_at = ?1, key_hash = NULL, cipher = NULL, cipher_version = NULL WHERE device_id IS NULL`, `"UPDATE keys SET revoked_at = ?1, key_hash = NULL WHERE device_id IS NULL`, KEYS],
+  ["off-14", "signed out by the operator, the assistant of an analyzer key goes with its key", "src/handlers/keys.ts", `    if (key.assistant_id !== null) statements.push(...revokeAssistantStatements(env, user, { id: key.assistant_id }, worker?.id ?? null, t));\n`, ``, KEYS],
+  ["off-15", "signed out by the operator, a key revoked earlier keeps the moment it was revoked at", "src/handlers/keys.ts", `WHERE device_id IS NULL AND user_id = ?2 AND revoked_at IS NULL"`, `WHERE device_id IS NULL AND user_id = ?2"`, KEYS],
+  ["off-16", "signed out while suspended, the role of an analyzer key's assistant falls back as for any account", "src/handlers/keys.ts", `"SELECT id FROM assistants WHERE user_id = ? AND built_in = 'worker' AND revoked_at IS NULL"`, `"SELECT a.id FROM assistants a JOIN users u ON u.id = a.user_id AND u.suspended_at IS NULL WHERE a.user_id = ? AND a.built_in = 'worker' AND a.revoked_at IS NULL"`, KEYS],
   // ---- one account's keys are not another's
   ["own-1", "a key is found only among the keys of the calling account", "src/handlers/keys.ts", `"SELECT * FROM keys WHERE id = ? AND user_id = ?").bind(id, user.id).first<KeyRow>();\n  if (row && row.device_id === null) return { made: row };`, `"SELECT * FROM keys WHERE id = ?").bind(id).first<KeyRow>();\n  if (row && row.device_id === null) return { made: row };`, KEYS],
   ["own-2", "a writer key among the devices is found only in the calling account", "src/handlers/devices.ts", `"SELECT * FROM keys WHERE id = ? AND user_id = ? AND device_id IS NULL AND kind = 'writer' AND revoked_at IS NULL").bind(where.id, cx.user!.id)`, `"SELECT * FROM keys WHERE id = ? AND device_id IS NULL AND kind = 'writer' AND revoked_at IS NULL").bind(where.id)`, KEYS],
+  ["own-3", "the operator's sign-out revokes the keys of the account that is signed out, and of no other", "src/handlers/keys.ts", `WHERE device_id IS NULL AND user_id = ?2 AND revoked_at IS NULL"`, `WHERE device_id IS NULL AND ?2 IS NOT NULL AND revoked_at IS NULL"`, KEYS],
   // ---- making a key
   ["make-1", "at most 100 keys work at a time", "src/handlers/keys.ts", `  if ((await workingKeys(env, user.id)) >= LIMITS.keys_per_user_max) {`, `  if ((await workingKeys(env, user.id)) >= Infinity) {`, KEYS],
   ["make-2", "at most 20 keys are made in a day", "src/handlers/keys.ts", "  await rateLimit(env, `key-create:${user.id}`, LIMITS.keys_created_per_user_per_day, DAY);\n", ``, KEYS],
@@ -63,6 +77,20 @@ const TAKE_OUTS = [
   ["copy-7", "the switch is off where there is no master key", "src/services/keys.ts", `  if (name === "key_copy" && on && masterKeys(env).length === 0) return false;\n`, ``, KEYS],
   ["copy-8", "a copy opens only as the copy of its own key", "src/services/keys.ts", "return enc.encode(`key-copy|${keyId}|${userId}`) as Uint8Array<ArrayBuffer>;", `return enc.encode("key-copy") as Uint8Array<ArrayBuffer>;`, KEYS],
   ["copy-9", "a master key that is missing while the switch is asked on removes no copy", "src/services/keys.ts", `  if (switchAsked(env, "key_copy")) return 0;\n`, `  if (switchOn(env, "key_copy")) return 0;\n`, KEYS],
+  // ---- the deployment's own setting of a switch (core PR #198, cto's first point)
+  ["set-1", "a setting that says off is off whatever the default of the contract", "src/services/keys.ts", `  return typeof set === "boolean" ? set : CONTRACT.switches[name] === true;`, `  return set === true ? true : CONTRACT.switches[name] === true;`, SWITCHES],
+  ["set-2", "a setting that says on is on whatever the default of the contract", "src/services/keys.ts", `  return typeof set === "boolean" ? set : CONTRACT.switches[name] === true;`, `  return set === false ? false : CONTRACT.switches[name] === true;`, SWITCHES],
+  ["set-3", "a setting that cannot be read is no setting: the default of the contract holds, not off", "src/services/keys.ts", `  return SWITCH_WORDS.get(raw) ?? "unreadable";`, `  return SWITCH_WORDS.get(raw) ?? false;`, SWITCHES],
+  ["set-4", "where nothing is set the default is the contract's, not one written in the code", "src/services/keys.ts", `  return typeof set === "boolean" ? set : CONTRACT.switches[name] === true;`, `  return typeof set === "boolean" ? set : false;`, SWITCHES],
+  ["set-5", "each setting that cannot be read has its sentence for the log", "src/services/keys.ts", `SWITCH_NAMES.filter((name) => switchSetting(env, name) === "unreadable")`, `SWITCH_NAMES.filter(() => false)`, SWITCHES],
+  ["set-6", "the sentence for the log does not repeat what was written in the setting", "src/services/keys.ts", "`${SWITCH_ENV[name]} is set to a value that is neither", "`${SWITCH_ENV[name]} is set to ${env[SWITCH_ENV[name]]}, a value that is neither", SWITCHES],
+  ["set-7", "a KEY_COPY that cannot be read removes no copy", "src/services/keys.ts", `  if (switchSetting(env, "key_copy") === "unreadable") return 0;\n`, ``, SWITCHES],
+  ["set-8", "the server says each unreadable setting once, when it starts", "src/node/server.ts", `for (const unread of switchWarnings(env)) console.warn(unread);\n`, ``, START],
+  // ---- words that are not written yet: nothing stands in for them (core PR #198, cto's second point)
+  ["guide-1", "/llms.txt is the core's own address: a page of the web app is never given for it", "src/index.ts", `    path === "/llms.txt" ||\n`, ``, GUIDE],
+  ["guide-2", "/llms.txt has no content until its words are here", "src/handlers/keys.ts", `export const getAssistantGuide: Handler = async () => {\n  throw err("not_found");\n};`, "export const getAssistantGuide: Handler = async (cx) => new Response(`Endpoint: ${cx.origin}/mcp\\n`, { headers: { \"content-type\": \"text/plain; charset=utf-8\" } });", GUIDE],
+  ["guide-3", "the 401 of the assistant endpoint ends with no sentence of the core's own (put back: the pointer)", "src/mcp.ts", `    const body = (e instanceof ApiError ? e : err("unauthorized")).body(lang);\n`, "    const body = (e instanceof ApiError ? e : err(\"unauthorized\")).body(lang);\n    body.error.message += ` How to connect: ${origin}/llms.txt`;\n", GUIDE],
+  ["guide-4", "an address outside the core's own is the web app's to answer, whatever it answers", "src/index.ts", `    if (env.WEB) return env.WEB.fetch(request);\n`, ``, GUIDE],
   // ---- the record, where it is about what may be kept or said
   ["rec-1", "the title of an item deleted with a key is kept only behind its switch", "src/services/keys.ts", `if (cx.key && op.operationId === "deleteItem" && switchOn(cx.env, "key_delete_keeps_title")) {`, `if (cx.key && op.operationId === "deleteItem") {`, RECORD],
   ["rec-2", "a name is taken from the session header only when this core signed it", "src/services/keys.ts", `  if (!(await safeEqual(session.slice(dot + 1), await sessionSignature(env.SIGNING_KEY, payload)))) return null;\n`, ``, RECORD],
@@ -80,21 +108,37 @@ const only = args.includes("--only") ? args[args.indexOf("--only") + 1].split(",
 const out = args.includes("--out") ? args[args.indexOf("--out") + 1] : null;
 const tmp = mkdtempSync(join(tmpdir(), "key-take-outs-"));
 
-/** Runs test files; the full names of the tests that failed, or null when the run itself did not happen. */
-function failing(files) {
+/** One run of vitest; the full names of the tests that failed, or null when the run itself did not happen. */
+function run(files, more = []) {
   const report = join(tmp, "report.json");
   rmSync(report, { force: true });
-  const run = spawnSync("npx", ["vitest", "run", ...files, "--reporter=json", `--outputFile=${report}`], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  const run = spawnSync("npx", ["vitest", "run", ...more, ...files, "--reporter=json", `--outputFile=${report}`], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
   let parsed;
   try {
     parsed = JSON.parse(readFileSync(report, "utf8"));
   } catch {
-    return { failed: null, note: (run.stderr || run.stdout || "").split("\n").filter(Boolean).slice(-3).join(" | ") };
+    return { failed: null, ran: 0, note: (run.stderr || run.stdout || "").split("\n").filter(Boolean).slice(-3).join(" | ") };
   }
   const failed = parsed.testResults.flatMap((f) => f.assertionResults.filter((t) => t.status === "failed").map((t) => t.title));
   // A file that could not even be loaded has no tests and a message of its own.
   const broken = parsed.testResults.filter((f) => f.status === "failed" && f.assertionResults.length === 0).map((f) => `(the file did not load: ${String(f.message).split("\n")[0]})`);
-  return { failed: [...failed, ...broken], note: "" };
+  const ran = parsed.testResults.flatMap((f) => f.assertionResults.filter((t) => t.status === "passed" || t.status === "failed")).length;
+  return { failed: [...failed, ...broken], ran, note: "" };
+}
+
+/** Runs test files, those under test-node/ on Node and the rest on the Workers runtime; what failed in either. */
+function failing(files) {
+  const node = files.filter((f) => f.startsWith("test-node/"));
+  const workers = files.filter((f) => !f.startsWith("test-node/"));
+  const results = [];
+  if (workers.length > 0) results.push(run(workers));
+  for (const f of node) {
+    const one = run([f], ["-c", "vitest.node.config.ts", "-t", NODE_ONLY[f]]);
+    // A name that matches no test would leave everything green for ever.
+    results.push(one.failed !== null && one.ran === 0 ? { failed: null, note: `no test of ${f} is named “${NODE_ONLY[f]}”` } : one);
+  }
+  const lost = results.find((r) => r.failed === null);
+  return lost ? { failed: null, note: lost.note } : { failed: results.flatMap((r) => r.failed), note: "" };
 }
 
 const files = [...new Set(TAKE_OUTS.map((t) => t[2]))];

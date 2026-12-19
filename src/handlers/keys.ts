@@ -314,6 +314,39 @@ export async function revokeMadeKey(env: Env, user: UserRow, key: KeyRow): Promi
   await env.DB.batch(statements);
 }
 
+/**
+ * The statements that revoke every key the user made and that still works, and how many keys that is: what the
+ * operator's sign-out of an account does besides revoking its devices (core PR #198, cto's third point). Each key
+ * goes as it does when its user revokes it (`revokeMadeKey`): the hash and the encrypted copy leave the row, the row
+ * stays as what the record of its use hangs on, and an `analyzer` key takes the assistant that stands for it with
+ * it: what that assistant had claimed is released, and a role it held falls back as for any assistant that is
+ * disconnected. Keys of other accounts, keys revoked earlier and devices listed as keys are not touched here.
+ *
+ * No line is written into the record of a key's use: the contract has no word for a revocation yet (spec#74).
+ */
+export async function revokeMadeKeysStatements(env: Env, user: Pick<UserRow, "id">, t: number): Promise<{ statements: D1PreparedStatement[]; keys: number }> {
+  const made = (
+    await env.DB.prepare(
+      `SELECT k.id, a.id AS assistant_id FROM keys k
+       LEFT JOIN assistants a ON a.id = k.assistant_id AND a.user_id = k.user_id AND a.revoked_at IS NULL
+       WHERE k.user_id = ? AND k.device_id IS NULL AND k.revoked_at IS NULL`,
+    )
+      .bind(user.id)
+      .all<{ id: string; assistant_id: string | null }>()
+  ).results;
+  if (made.length === 0) return { statements: [], keys: 0 };
+  // The built-in assistant a role falls back to. Read from its row and not through `builtinActor`, which has none
+  // for a suspended account: an account that is suspended and then signed out gets the same fallback.
+  const worker = await env.DB.prepare("SELECT id FROM assistants WHERE user_id = ? AND built_in = 'worker' AND revoked_at IS NULL").bind(user.id).first<{ id: string }>();
+  const statements = [
+    env.DB.prepare("UPDATE keys SET revoked_at = ?1, key_hash = NULL, cipher = NULL, cipher_version = NULL WHERE device_id IS NULL AND user_id = ?2 AND revoked_at IS NULL").bind(t, user.id),
+  ];
+  for (const key of made) {
+    if (key.assistant_id !== null) statements.push(...revokeAssistantStatements(env, user, { id: key.assistant_id }, worker?.id ?? null, t));
+  }
+  return { statements, keys: made.length };
+}
+
 export const revokeKey: Handler = async (cx) => {
   const found = await findKey(cx, cx.path.id);
   if (found.made) await revokeMadeKey(cx.env, cx.user!, found.made);
@@ -476,44 +509,11 @@ export const revokeStaleDeviceGroups: Handler = async (cx) => {
 // ---------------------------------------------------------------- /llms.txt
 
 /**
- * The page an assistant reads to learn how to connect. Public, plain text, the same for everybody: nothing of a
- * key and nothing of an account is in it, and the addresses are those of the host that was asked.
- *
- * Its words are the user experience's (spec#67) and are not written yet. Until they are, this is what the contract
- * itself says, and nothing more: where the endpoint is, how a key is sent, what each kind of key may do. When the
- * words come, they replace `guideText` as a whole.
+ * The page an assistant reads to learn how to connect (contract: `getAssistantGuide`). Its words are the user
+ * experience's (spec#67) and are not in this repository yet, and nothing stands in for them: until they are, this
+ * address has no content and says so, the 404 of an address of the core that names nothing. It stays the core's own
+ * address (`isCorePath`), so a page of the web app is never given for it.
  */
-export function guideText(origin: string): string {
-  const toolsOf = (kind: KeyKind) =>
-    CONTRACT.tools
-      .filter((t) => {
-        const op = CONTRACT.operations.find((o) => o.operationId === t.operationId)!;
-        return kind === "writer" ? t.operationId === "saveItem" : op.key !== null && op.keySwitch === null;
-      })
-      .map((t) => t.name)
-      .join(", ");
-  return [
-    "# How an assistant connects",
-    "",
-    `Endpoint (MCP, Streamable HTTP): ${origin}/mcp`,
-    "",
-    "The user makes a key in the app and gives it to you. Send it with every request:",
-    "",
-    "    Authorization: Bearer <the key>",
-    "",
-    "Write the key into your own MCP configuration as that header. Do not show it in a conversation, and do not ask",
-    "the user for anything else. A key does not expire; it stops working when the user revokes it. When this",
-    "endpoint answers 401, ask the user for a new key.",
-    "",
-    "There are two kinds of key. Which tools you have is what tools/list answers.",
-    "",
-    `- A writer key (it starts with kw_) can only save: ${toolsOf("writer")}.`,
-    `- An analyzer key (it starts with ka_) can read what the user saved and work on it: ${toolsOf("analyzer")}.`,
-    "",
-    "Neither kind of key can manage the account: devices, keys, assistants, settings.",
-    "",
-  ].join("\n");
-}
-
-export const getAssistantGuide: Handler = async (cx) =>
-  new Response(guideText(cx.origin), { headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "public, max-age=300" } });
+export const getAssistantGuide: Handler = async () => {
+  throw err("not_found");
+};

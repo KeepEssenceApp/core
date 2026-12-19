@@ -9,7 +9,7 @@ import { CONTRACT } from "../src/generated/contract";
 import { keyCopyWarning, keyMay, openKey, reencryptKeyCopies, sealKey, switchOn } from "../src/services/keys";
 import { b64url } from "../src/util";
 import type { Env } from "../src/env";
-import { ADMIN, analysis, builtinModel, call, connectAssistant, connectDevice, coreTriage, db, filledUser, idem, LLM, makeEnv, makeKey, PNG, rpc, saveText, sha, signIn, tool, type Session } from "./helpers";
+import { ADMIN, analysis, builtinModel, call, connectAssistant, connectDevice, coreTriage, db, filledUser, idem, LLM, makeEnv, makeKey, PNG, refresh, rpc, saveText, sha, signIn, tool, type Session } from "./helpers";
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -185,8 +185,8 @@ describe("K30 keys: what each kind may call", () => {
     expect((await call(off, "DELETE", `/v1/items/${id}/thread`, { token: analyzer.key })).status).toBe(200);
     expect((await call(on, "DELETE", `/v1/items/${id}`, { token: analyzer.key })).status).toBe(204);
     expect((await call(on, "GET", `/v1/items/${id}`, { token: ann.token })).status).toBe(404);
-    // Anything written in the setting that is not "on" is off.
-    for (const value of ["0", "false", "off", "yes", ""]) expect(`${value}: ${switchOn(makeEnv({ ANALYZER_KEY_DELETE: value } as Partial<Env>), "analyzer_key_delete")}`).toBe(`${value}: false`);
+    // The words a setting is read by; what is neither on nor off is in test/key-switches.test.ts.
+    for (const value of ["0", "false", "off", ""]) expect(`${value}: ${switchOn(makeEnv({ ANALYZER_KEY_DELETE: value } as Partial<Env>), "analyzer_key_delete")}`).toBe(`${value}: false`);
     for (const value of ["1", "true", "on", " ON "]) expect(`${value}: ${switchOn(makeEnv({ ANALYZER_KEY_DELETE: value } as Partial<Env>), "analyzer_key_delete")}`).toBe(`${value}: true`);
   });
 
@@ -518,7 +518,7 @@ describe("K31 keys: a key that is revoked is refused at the very next request", 
     expect((await db(env, "SELECT COUNT(*) AS n FROM keys WHERE revoked_at IS NULL OR key_hash IS NOT NULL"))[0].n).toBe(0);
   });
 
-  it("K31 keys: the operator signs an account out or takes one device away: a device listed as a key goes with it, the keys the user made go on working", async () => {
+  it("K31 keys: the operator takes one device away: a device listed as a key goes, with its row among the keys; the keys the user made go on working", async () => {
     const env = makeEnv();
     const ann = await signIn(env);
     const [first, second] = [await connectDevice(env, ann, "save", "shortcut"), await connectDevice(env, ann, "save", "share")];
@@ -538,16 +538,169 @@ describe("K31 keys: a key that is revoked is refused at the very next request", 
     const afterOne = await db(env, "SELECT id, revoked_at FROM keys WHERE device_id IS NOT NULL ORDER BY revoked_at IS NULL");
     expect(afterOne.map((k: any) => [k.id, k.revoked_at !== null])).toEqual([[first.deviceId, true], [second.deviceId, false]]);
     expect(afterOne[0].revoked_at).toBe(at);
-
-    expect((await call(env, "POST", `/admin/users/${ann.userId}/sign-out`, { token: ADMIN })).json).toEqual({ revoked: 2 });
-    expect([(await save(second.token)).status, (await call(env, "GET", "/v1/keys", { token: ann.token })).status]).toEqual([401, 401]);
-    expect((await db(env, "SELECT COUNT(*) AS n FROM keys WHERE device_id IS NOT NULL AND revoked_at IS NULL"))[0].n).toBe(0);
-    // The two keys the user made are not devices: they work as before, and their rows are as they were.
-    expect([(await save(writer.key)).status, (await call(env, "GET", "/v1/items?state=today", { token: analyzer.key })).status]).toEqual([201, 200]);
+    // One device was taken away, and nothing else: the other device and the two keys the user made work as before.
+    expect([(await save(second.token)).status, (await save(writer.key)).status, (await call(env, "GET", "/v1/items?state=today", { token: analyzer.key })).status]).toEqual([201, 201, 200]);
     expect((await db(env, "SELECT COUNT(*) AS n FROM keys WHERE device_id IS NULL AND revoked_at IS NULL AND key_hash IS NOT NULL"))[0].n).toBe(2);
-    // Suspending the account is what stops them, at the next request.
+  });
+
+  it("K31 keys: the operator signs an account out: every key the user made is revoked with its devices, and refused at the very next request and tool call", async () => {
+    const env = copyOn();
+    const ann = await signIn(env);
+    const bob = await signIn(env, "bob@example.com");
+    const device = await connectDevice(env, ann, "save", "shortcut");
+    const helper = await connectAssistant(env, ann, { name: "Helper", kind: "scheduled", steps: ["analysis"] });
+    // Copying is on here, so that each key has an encrypted copy in its row: the answer of making one does not hold
+    // the key then, and its text is what copying hands out.
+    const make = async (user: Session, kind: "writer" | "analyzer", name?: string) => {
+      const made = await makeKey(env, user, kind, name);
+      return { ...made, key: (await call(env, "POST", `/v1/keys/${made.id}/copy`, { token: user.token })).json.key as string };
+    };
+    const writer = await make(ann, "writer");
+    const reader = await make(ann, "analyzer", "Reader");
+    const night = await make(ann, "analyzer", "Night reader");
+    const gone = await makeKey(env, ann, "writer", "Gone before");
+    const [bobWriter, bobReader, bobDevice] = [await make(bob, "writer"), await make(bob, "analyzer"), await connectDevice(env, bob, "save", "shortcut")];
+    // The user gave the analysis to the assistant of one analyzer key, and revoked one key at a time of its own.
+    expect((await call(env, "PATCH", "/v1/settings", { token: ann.token, body: { roles: { analysis: night.view.assistant_id } } })).status).toBe(200);
+    expect((await call(env, "DELETE", `/v1/keys/${gone.id}`, { token: ann.token })).status).toBe(204);
+    const earlier = now();
+
+    let n = 0;
+    const save = (token: string) => call(env, "POST", "/v1/items", { token, body: { kind: "text", text: `Line ${++n}.` }, idem: idem() });
+    const saveTool = (token: string) => rpc(env, token, "tools/call", { name: "save_item", arguments: { kind: "text", text: `Line ${++n}.`, idempotency_key: idem() } });
+    const listTool = (token: string) => rpc(env, token, "tools/call", { name: "list_items", arguments: { state: "today" } });
+    /** A plain request and a tool call with each kind of key, and the list of tools. */
+    const answers = async (w: string, r: string) => {
+      const [saved, savedByTool, read, readByTool, tools] = [await save(w), await saveTool(w), await call(env, "GET", "/v1/items?state=today", { token: r }), await listTool(r), await rpc(env, r, "tools/list")];
+      return [saved.status, `${savedByTool.status} ${savedByTool.json.result?.isError ?? savedByTool.json.error?.code}`, read.status, `${readByTool.status} ${readByTool.json.result?.isError ?? readByTool.json.error?.code}`, tools.status];
+    };
+    const WORKS = [201, "200 false", 200, "200 false", 200];
+    const REFUSED = [401, "401 unauthorized", 401, "401 unauthorized", 401];
+    const rows = (userId: string) =>
+      db(env, "SELECT id, revoked_at, key_hash IS NOT NULL AS hash, cipher IS NOT NULL AS copy, cipher_version IS NOT NULL AS version, head, tail, name FROM keys WHERE user_id = ? AND device_id IS NULL ORDER BY id", userId);
+    const lines = async () => [(await db(env, "SELECT COUNT(*) AS n FROM key_activity"))[0].n, (await db(env, "SELECT COUNT(*) AS n FROM key_activity_daily"))[0].n];
+    const worker = (await db(env, "SELECT id FROM assistants WHERE user_id = ? AND built_in = 'worker' AND revoked_at IS NULL", ann.userId))[0]?.id ?? null;
+
+    expect(await answers(writer.key, reader.key)).toEqual(WORKS);
+    expect(await answers(writer.key, night.key)).toEqual(WORKS);
+    expect(await answers(bobWriter.key, bobReader.key)).toEqual(WORKS);
+    expect([(await save(device.token)).status, (await save(bobDevice.token)).status]).toEqual([201, 201]);
+    const [annBefore, bobBefore, linesBefore] = [await rows(ann.userId), await rows(bob.userId), await lines()];
+    expect(annBefore.map((k: any) => [k.name, k.revoked_at === null, k.hash, k.copy])).toEqual(
+      [...annBefore].map((k: any) => [k.name, k.name !== "Gone before", k.name === "Gone before" ? 0 : 1, k.name === "Gone before" ? 0 : 1]),
+    );
+    const recordBefore = (await call(env, "GET", `/v1/keys/${writer.id}/activity`, { token: ann.token })).json.entries;
+    expect(recordBefore.length).toBeGreaterThan(0);
+    expect((await db(env, "SELECT role_analysis FROM users WHERE id = ?", ann.userId))[0].role_analysis).toBe(night.view.assistant_id);
+
+    advance(HOUR);
+    const at = now();
+    expect((await call(env, "POST", `/admin/users/${ann.userId}/sign-out`, { token: ADMIN })).json).toEqual({ revoked: 2 });
+
+    // The very next request and the very next tool call of every key the user made: 401. The device too, as before.
+    expect(await answers(writer.key, reader.key)).toEqual(REFUSED);
+    expect(await answers(writer.key, night.key)).toEqual(REFUSED);
+    expect([(await save(device.token)).status, (await call(env, "GET", "/v1/keys", { token: ann.token })).status]).toEqual([401, 401]);
+    // Each key went as it does when its user revokes it: the hash and the encrypted copy are out of the row, the row
+    // stays. The key that was revoked earlier keeps the moment it was revoked at.
+    expect(await rows(ann.userId)).toEqual(
+      annBefore.map((k: any) => ({ ...k, revoked_at: k.name === "Gone before" ? earlier : at, hash: 0, copy: 0, version: 0 })),
+    );
+    expect(at).toBeGreaterThan(earlier);
+    // The assistant that stands for an analyzer key goes with its key, and the role it held falls back as for any
+    // assistant that is disconnected. An assistant the user connected is not a key: it works as before.
+    expect(await db(env, "SELECT revoked_at FROM assistants WHERE id IN (?, ?)", reader.view.assistant_id, night.view.assistant_id)).toEqual([{ revoked_at: at }, { revoked_at: at }]);
+    expect((await db(env, "SELECT role_analysis FROM users WHERE id = ?", ann.userId))[0].role_analysis).toBe(worker);
+    await refresh(env, helper); // an hour has passed: its access credential ran out, and is renewed as on any day
+    expect((await call(env, "GET", "/v1/assistant/work", { token: helper.access })).status).toBe(200);
+    expect((await db(env, "SELECT revoked_at FROM assistants WHERE id = ?", helper.assistantId))[0].revoked_at).toBeNull();
+    // The legacy device: its row among the keys is marked revoked, as before.
+    expect(await db(env, "SELECT id, revoked_at FROM keys WHERE user_id = ? AND device_id IS NOT NULL", ann.userId)).toEqual([{ id: device.deviceId, revoked_at: at }]);
+    // Nothing is written into the record of a key's use by this: the contract has no word for a revocation yet
+    // (spec#74), and no other word is used in its place.
+    expect(await lines()).toEqual(linesBefore);
+    const words = (await db(env, "SELECT action FROM key_activity UNION SELECT action FROM key_activity_daily")).map((r: any) => r.action);
+    expect(words.filter((w: string) => !["read", "analyze", "save", "mark", "edit", "clear_thread", "attach", "delete", "copy"].includes(w))).toEqual([]);
+    // The operator's own log says how many keys went.
+    const audit = (await call(env, "GET", "/admin/audit", { token: ADMIN })).json.entries[0];
+    expect([audit.action, audit.target, audit.detail]).toEqual(["user.sign_out", ann.userId, "ann@example.com; devices: 2; keys: 3"]);
+
+    // Another account's keys and devices are not touched: they work, and their rows are what they were.
+    expect(await answers(bobWriter.key, bobReader.key)).toEqual(WORKS);
+    expect((await save(bobDevice.token)).status).toBe(201);
+    expect(await rows(bob.userId)).toEqual(bobBefore);
+
+    // The user signs in again: the revoked keys are listed as revoked with the record of their use, none can be
+    // copied, none comes back, and a key made now works.
+    const back = await signIn(env);
+    const listed = (await keysOf(env, back)).keys;
+    for (const k of [writer, reader, night]) {
+      const shown = listed.find((x: any) => x.id === k.id);
+      expect([k.view.name, shown.revoked_at, shown.can_copy]).toEqual([k.view.name, new Date(at).toISOString(), false]);
+      expect((await call(env, "POST", `/v1/keys/${k.id}/copy`, { token: back.token })).status).toBe(409);
+    }
+    expect((await call(env, "GET", `/v1/keys/${writer.id}/activity`, { token: back.token })).json.entries).toEqual(recordBefore);
+    expect(await answers(writer.key, reader.key)).toEqual(REFUSED);
+    const [newWriter, newReader] = [await make(back, "writer", "New clipper"), await make(back, "analyzer", "New reader")];
+    expect(await answers(newWriter.key, newReader.key)).toEqual(WORKS);
+    // Signed out once more: the keys made since go too, and what was revoked before is left at its own moment.
+    advance(HOUR);
+    expect((await call(env, "POST", `/admin/users/${ann.userId}/sign-out`, { token: ADMIN })).json).toEqual({ revoked: 1 });
+    expect(await answers(newWriter.key, newReader.key)).toEqual(REFUSED);
+    expect((await rows(ann.userId)).filter((k: any) => k.revoked_at === at).map((k: any) => k.id).sort()).toEqual([writer.id, reader.id, night.id].sort());
+    expect((await call(env, "GET", "/admin/audit", { token: ADMIN })).json.entries[0].detail).toBe("ann@example.com; devices: 1; keys: 2");
+    // An account with no key the user made: the entry is the one it always was.
+    expect((await call(env, "POST", `/admin/users/${ann.userId}/sign-out`, { token: ADMIN })).json).toEqual({ revoked: 0 });
+    expect((await call(env, "GET", "/admin/audit", { token: ADMIN })).json.entries[0].detail).toBe("ann@example.com; devices: 0");
+  });
+
+  it("K31 keys: suspending an account stops its keys and takes nothing from them; signing it out revokes them, and nothing brings them back", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const writer = await makeKey(env, ann, "writer");
+    const reader = await makeKey(env, ann, "analyzer");
+    let n = 0;
+    const answers = async (w: string, r: string) => [
+      (await call(env, "POST", "/v1/items", { token: w, body: { kind: "text", text: `Line ${++n}.` }, idem: idem() })).status,
+      (await call(env, "GET", "/v1/items?state=today", { token: r })).status,
+      (await rpc(env, r, "tools/call", { name: "list_items", arguments: { state: "today" } })).status,
+    ];
+    const rows = () => db(env, "SELECT id, revoked_at, key_hash IS NOT NULL AS hash FROM keys WHERE user_id = ? AND device_id IS NULL ORDER BY id", ann.userId);
+    const live = await rows();
+    expect(live.map((k: any) => [k.revoked_at, k.hash])).toEqual([[null, 1], [null, 1]]);
+
+    // Suspended: refused at the next request, and nothing is revoked. Restored: the same keys work again.
     expect((await call(env, "POST", `/admin/users/${ann.userId}/suspend`, { token: ADMIN })).status).toBe(200);
-    expect([(await save(writer.key)).status, (await call(env, "GET", "/v1/items?state=today", { token: analyzer.key })).status]).toEqual([401, 401]);
+    expect(await answers(writer.key, reader.key)).toEqual([401, 401, 401]);
+    expect(await rows()).toEqual(live);
+    expect((await db(env, "SELECT revoked_at FROM assistants WHERE id = ?", reader.view.assistant_id))[0].revoked_at).toBeNull();
+    expect((await call(env, "POST", `/admin/users/${ann.userId}/restore`, { token: ADMIN })).status).toBe(200);
+    expect(await answers(writer.key, reader.key)).toEqual([201, 200, 200]);
+
+    // Signed out: refused at the next request, and revoked. Restoring an account that is not suspended and signing
+    // in again change nothing of that.
+    advance(HOUR);
+    const at = now();
+    expect((await call(env, "POST", `/admin/users/${ann.userId}/sign-out`, { token: ADMIN })).status).toBe(200);
+    expect(await answers(writer.key, reader.key)).toEqual([401, 401, 401]);
+    expect(await rows()).toEqual(live.map((k: any) => ({ ...k, revoked_at: at, hash: 0 })));
+    expect((await call(env, "POST", `/admin/users/${ann.userId}/restore`, { token: ADMIN })).status).toBe(200);
+    const back = await signIn(env);
+    expect(await answers(writer.key, reader.key)).toEqual([401, 401, 401]);
+
+    // Suspended first and signed out then, as when something went wrong: the keys are revoked all the same, the
+    // role an analyzer key's assistant held falls back to where it falls for an account that is not suspended, and
+    // restoring the account brings no key back.
+    const [again, night] = [await makeKey(env, back, "writer", "Again"), await makeKey(env, back, "analyzer", "Night reader")];
+    expect((await call(env, "PATCH", "/v1/settings", { token: back.token, body: { roles: { analysis: night.view.assistant_id } } })).status).toBe(200);
+    const worker = (await db(env, "SELECT id FROM assistants WHERE user_id = ? AND built_in = 'worker' AND revoked_at IS NULL", ann.userId))[0]?.id ?? null;
+    expect(worker).not.toBeNull();
+    expect((await call(env, "POST", `/admin/users/${ann.userId}/suspend`, { token: ADMIN })).status).toBe(200);
+    expect((await call(env, "POST", `/admin/users/${ann.userId}/sign-out`, { token: ADMIN })).json).toEqual({ revoked: 1 });
+    expect((await db(env, "SELECT COUNT(*) AS n FROM keys WHERE user_id = ? AND device_id IS NULL AND (revoked_at IS NULL OR key_hash IS NOT NULL)", ann.userId))[0].n).toBe(0);
+    expect((await db(env, "SELECT role_analysis FROM users WHERE id = ?", ann.userId))[0].role_analysis).toBe(worker);
+    expect((await call(env, "POST", `/admin/users/${ann.userId}/restore`, { token: ADMIN })).status).toBe(200);
+    expect(await answers(again.key, night.key)).toEqual([401, 401, 401]);
   });
 
   it("K31 keys: each thing that makes a key not work refuses on its own", async () => {
