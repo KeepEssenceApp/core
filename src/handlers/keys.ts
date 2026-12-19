@@ -198,25 +198,31 @@ export const createKey: Handler = async (cx) => {
     last_failed_reason: null,
     revoked_at: null,
   };
+  // A key is written only while the device that asks for it is still signed in, and that is asked where it is
+  // written: a request is let in before it gets here, and a device revoked since then makes no key.
+  const stillIn = "WHERE EXISTS (SELECT 1 FROM devices WHERE id = ? AND user_id = ? AND revoked_at IS NULL)";
   const statements: D1PreparedStatement[] = [];
   if (assistantId) {
     // One batch: there is never an analyzer key without its assistant, nor the reverse.
     statements.push(
-      env.DB.prepare("INSERT INTO assistants (id, user_id, name, kind, steps, client_id, runs_at, connected_at) VALUES (?, ?, ?, 'scheduled', ?, NULL, NULL, ?)").bind(
+      env.DB.prepare(`INSERT INTO assistants (id, user_id, name, kind, steps, client_id, runs_at, connected_at) SELECT ?, ?, ?, 'scheduled', ?, NULL, NULL, ? ${stillIn}`).bind(
         assistantId,
         user.id,
         await assistantNameFor(env, user.id, name, id),
         JSON.stringify(ANALYZER_STEPS),
         t,
+        cx.device!.id,
+        user.id,
       ),
     );
   }
   statements.push(
     env.DB.prepare(
-      "INSERT INTO keys (id, user_id, name, kind, key_hash, head, tail, cipher, cipher_version, assistant_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-    ).bind(id, user.id, name, kind, row.key_hash, row.head, row.tail, row.cipher, row.cipher_version, assistantId, t),
+      `INSERT INTO keys (id, user_id, name, kind, key_hash, head, tail, cipher, cipher_version, assistant_id, created_at) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? ${stillIn}`,
+    ).bind(id, user.id, name, kind, row.key_hash, row.head, row.tail, row.cipher, row.cipher_version, assistantId, t, cx.device!.id, user.id),
   );
-  await env.DB.batch(statements);
+  const written = await env.DB.batch(statements);
+  if ((written[written.length - 1].meta.changes ?? 0) === 0) throw err("unauthorized");
   const body: Record<string, unknown> = keyView(env, row);
   if (row.cipher === null) body.key = minted.text;
   return { status: 201, body, headers: { "cache-control": "no-store" } };

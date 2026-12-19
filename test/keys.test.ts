@@ -738,6 +738,29 @@ describe("K31 keys: a key that is revoked is refused at the very next request", 
     }
   });
 
+  it("K31 keys: a request for a key that was let in before its device was signed out, and writes after, makes no key", async () => {
+    const env = makeEnv();
+    for (const kind of ["writer", "analyzer"] as const) {
+      for (const how of ["by the operator", "by the user", "not at all"] as const) {
+        const user = await signIn(env, `${kind}.${how.replace(/ /g, ".")}@example.com`);
+        const other = how === "by the user" ? await connectDevice(env, user, "manage") : null;
+        // The request is let in; then, just before what it writes is handed to the database, its device is revoked.
+        const meanwhile = watchedDb(env, async () => {
+          if (how === "by the operator") expect((await call(env, "POST", `/admin/users/${user.userId}/sign-out`, { token: ADMIN })).json).toEqual({ revoked: 1 });
+          if (how === "by the user") expect((await call(env, "DELETE", `/v1/devices/${user.deviceId}`, { token: other!.token })).status).toBe(204);
+        });
+        const made = await call(meanwhile.env, "POST", "/v1/keys", { token: user.token, body: { kind, name: "In flight" } });
+        const keys = await db(env, "SELECT name FROM keys WHERE user_id = ? AND device_id IS NULL", user.userId);
+        const assistants = await db(env, "SELECT name FROM assistants WHERE user_id = ? AND built_in IS NULL", user.userId);
+        const left = `${made.status}, key in the answer: ${typeof made.json?.key === "string"}, keys: ${keys.length}, assistants: ${assistants.length}`;
+        // Signed out meanwhile: 401, and neither a key nor an assistant is left. Not signed out: the key is made.
+        expect(`${kind}, ${how}: ${left}`).toBe(
+          `${kind}, ${how}: ` + (how === "not at all" ? `201, key in the answer: true, keys: 1, assistants: ${kind === "analyzer" ? 1 : 0}` : "401, key in the answer: false, keys: 0, assistants: 0"),
+        );
+      }
+    }
+  });
+
   it("K31 keys: signed out by the operator, a key and its assistant are left as when the user revokes the key: what the assistant held goes back, its roles fall back, what waited for it goes to whoever analyses now", async () => {
     const env = makeEnv();
     /** An account with an analyzer key that holds every role, work it has claimed and work that waits for it; then its keys are revoked. */

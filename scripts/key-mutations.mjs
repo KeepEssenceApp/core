@@ -74,6 +74,7 @@ const TAKE_OUTS = [
   ["make-3", "a copy is kept only while the switch is on", "src/handlers/keys.ts", `const sealed = switchOn(env, "key_copy") ? await sealKey(env, id, user.id, minted.text) : null;`, `const sealed = await sealKey(env, id, user.id, minted.text);`, KEYS],
   ["make-4", "the steps of an analyzer key's assistant cannot be changed", "src/handlers/settings.ts", `        throw err("bad_request", "解读钥匙能做什么是固定的，不能逐步改。", "What an analyzer key may do is fixed; its steps cannot be changed.");\n`, ``, KEYS],
   ["make-5", "the kind of a writer key cannot be changed among the devices", "src/handlers/devices.ts", `      if (tier !== undefined && tier !== "save") throw err("bad_request", "钥匙的种类建了之后不能改。", "The kind of a key cannot be changed once it is made.");\n`, ``, KEYS],
+  ["make-6", "a key is written only while the device that asks for it is still signed in", "src/handlers/keys.ts", `  const stillIn = "WHERE EXISTS (SELECT 1 FROM devices WHERE id = ? AND user_id = ? AND revoked_at IS NULL)";\n`, `  const stillIn = "WHERE EXISTS (SELECT 1 FROM devices WHERE id = ? AND user_id = ?)";\n`, KEYS],
   // ---- the copy of a key
   ["copy-1", "copying answers 409 and is not counted while the switch is off", "src/handlers/keys.ts", `  if (!switchOn(env, "key_copy")) throw err("conflict", "这个核心没有开「复制钥匙」。", "Copying a key is switched off on this core.");\n`, ``, KEYS],
   ["copy-2", "30 copies an hour for an account", "src/handlers/keys.ts", "  await rateLimit(env, `key-copy:${user.id}`, LIMITS.key_copies_per_user_per_hour, HOUR);\n", ``, KEYS],
