@@ -1,7 +1,7 @@
 // Stopping the server (SIGTERM) while requests keep coming in on connections that stay open: it exits by itself,
 // soon, with status 0, and what it answered 201 is in the database (the end of src/node/server.ts).
 import { spawn, type ChildProcess } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { connect, type AddressInfo, type Socket } from "node:net";
@@ -964,5 +964,65 @@ describe("ARCHIVE_RETENTION_DAYS at the start", () => {
   it.each([undefined, "", "7"])("%j: no warning", async (value) => {
     const s = await start(value === undefined ? {} : { ARCHIVE_RETENTION_DAYS: value });
     expect(s.out()).not.toContain("ARCHIVE_RETENTION_DAYS");
+  });
+});
+
+// core#186: copying a key needs a master key to encrypt with. Asked for without one, it does not work, and the
+// server says so once, when it starts; it never prints anything of a master key.
+describe("KEY_COPY at the start", () => {
+  // Made here, at run time: no key of any kind is written in a file of this repository.
+  const master = `1:${randomBytes(32).toString("base64url")}`;
+
+  it.each<Record<string, string>>([{ KEY_COPY: "1" }, { KEY_COPY: "on", KEY_MASTER_KEYS: "1:mistyped" }])("%j: one warning, that copying is asked for and there is no master key", async (settings) => {
+    const s = await start(settings);
+    const lines = s.out().split("\n").filter((l) => l.includes("KEY_COPY"));
+    expect(lines).toEqual(["KEY_COPY is on but KEY_MASTER_KEYS holds no usable master key: the switch is off, keys cannot be copied, no copy is made of a new key, and the copies kept so far are removed"]);
+    expect(s.out()).not.toContain("mistyped");
+  });
+
+  it.each<Record<string, string>>([{}, { KEY_COPY: "0" }, { KEY_MASTER_KEYS: master }, { KEY_COPY: "1", KEY_MASTER_KEYS: master }])("no warning, and nothing of the master key in what the server prints (%#)", async (settings) => {
+    const s = await start(settings);
+    expect(s.out()).not.toContain("KEY_COPY");
+    expect(s.out()).not.toContain(master.slice(2));
+  });
+});
+
+// core#186 (core PR #198, cto's first point): a switch of keys is on or off by the deployment's own setting, and
+// has the default of the contract where there is none. A setting that cannot be read is taken as none, and the
+// server says so once for each, when it starts, without repeating what was written there.
+describe("the switches of keys at the start", () => {
+  const master = `1:${randomBytes(32).toString("base64url")}`;
+  const MISTYPED = "made-up-value-that-is-no-switch";
+  const sentence = (setting: string, name: string) =>
+    `${setting} is set to a value that is neither on (1, true, on) nor off (0, false, off): it is taken as not set, so ${name} is off, the default of the contract` +
+    (name === "key_copy" ? "; the copies of keys kept so far are removed" : "");
+  const about = (out: string) => out.split("\n").filter((l) => /KEY_COPY|ANALYZER_KEY_DELETE|KEY_DELETE_KEEPS_TITLE/.test(l));
+
+  it.each([
+    ["KEY_COPY", "key_copy"],
+    ["ANALYZER_KEY_DELETE", "analyzer_key_delete"],
+    ["KEY_DELETE_KEEPS_TITLE", "key_delete_keeps_title"],
+  ])("%s that cannot be read: one warning, the value not in it, and the server runs", async (setting, name) => {
+    const s = await start({ [setting]: MISTYPED, KEY_MASTER_KEYS: master });
+    expect(about(s.out())).toEqual([sentence(setting, name)]);
+    expect(s.out()).not.toContain(MISTYPED);
+    expect(s.out()).not.toContain(master.slice(2));
+    expect((await fetch(`http://127.0.0.1:${s.port}/v1/meta`)).status).toBe(200);
+  });
+
+  it("all three unreadable: three warnings, one each", async () => {
+    const s = await start({ KEY_COPY: "yes", ANALYZER_KEY_DELETE: "2", KEY_DELETE_KEEPS_TITLE: MISTYPED });
+    expect(about(s.out())).toEqual([sentence("KEY_COPY", "key_copy"), sentence("ANALYZER_KEY_DELETE", "analyzer_key_delete"), sentence("KEY_DELETE_KEEPS_TITLE", "key_delete_keeps_title")]);
+    expect(s.out()).not.toContain(MISTYPED);
+  });
+
+  it.each<Record<string, string>>([
+    {},
+    { KEY_COPY: "", ANALYZER_KEY_DELETE: "", KEY_DELETE_KEEPS_TITLE: "" },
+    { KEY_COPY: "0", ANALYZER_KEY_DELETE: "off", KEY_DELETE_KEEPS_TITLE: "false" },
+    { KEY_COPY: "1", KEY_MASTER_KEYS: master, ANALYZER_KEY_DELETE: "on", KEY_DELETE_KEEPS_TITLE: " TRUE " },
+  ])("settings that can be read, or none: no warning (%#)", async (settings) => {
+    const s = await start(settings);
+    expect(about(s.out())).toEqual([]);
   });
 });

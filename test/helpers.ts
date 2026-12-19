@@ -180,6 +180,20 @@ export async function connectAssistant(
   return { access: tok.json.access_token, refresh: tok.json.refresh_token, assistantId, clientId, redirectUri };
 }
 
+export interface MadeKey {
+  id: string;
+  /** The key itself, as the answer of making it gave it. Made by the core while the test runs; never written in a test. */
+  key: string;
+  view: any;
+}
+
+/** A key the user makes on a manage device (core#186). While no copy is kept, the answer carries the key. */
+export async function makeKey(env: Env, user: Session, kind: "writer" | "analyzer", name = kind === "writer" ? "Clipper" : "Reader"): Promise<MadeKey> {
+  const r = await call(env, "POST", "/v1/keys", { token: user.token, body: { kind, name } });
+  if (r.status !== 201) throw new Error("key failed " + r.text);
+  return { id: r.json.id, key: r.json.key, view: r.json };
+}
+
 export async function saveText(env: Env, token: string, text: string, title?: string): Promise<string> {
   const r = await call(env, "POST", "/v1/items", { token, body: { kind: "text", text, ...(title ? { title } : {}) }, idem: idem() });
   if (r.status !== 201) throw new Error("save failed " + r.text);
@@ -210,6 +224,33 @@ export function modelStub(answer: (request: any) => unknown, calls: any[] = []):
 }
 
 export const LLM = { LLM_API_KEY: "test-model-key", LLM_BASE_URL: "https://model.test" };
+
+/**
+ * The same environment with its database watched: every statement that is prepared is noted in `seen`, and
+ * `beforeBatch`, when given, runs once, just before the first batch is handed to the database. That is where
+ * another request would land that arrives while this one is under way.
+ */
+export function watchedDb(env: Env, beforeBatch?: () => Promise<void>): { env: Env; seen: string[] } {
+  const seen: string[] = [];
+  let waiting = beforeBatch;
+  const real = env.DB as any;
+  const DB = new Proxy(real, {
+    get(target, prop) {
+      if (prop === "prepare") return (sql: string) => (seen.push(sql), target.prepare(sql));
+      if (prop === "batch") {
+        return async (statements: D1PreparedStatement[]) => {
+          const hook = waiting;
+          waiting = undefined;
+          if (hook) await hook();
+          return target.batch(statements);
+        };
+      }
+      const value = target[prop];
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  }) as D1Database;
+  return { env: { ...env, DB }, seen };
+}
 
 export async function db(env: Env, sql: string, ...binds: unknown[]): Promise<any[]> {
   return (await env.DB.prepare(sql).bind(...binds).all()).results;

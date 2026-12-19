@@ -16,6 +16,12 @@ export interface ContractOperation {
   tier: "save" | "read" | "manage" | null;
   tool: string | null;
   readOnly: boolean;
+  /** The kind of key the operation is open to: `writer` (a key of either kind) or `analyzer`. Null: no key. */
+  key: "writer" | "analyzer" | null;
+  /** The switch that has to be on as well for a key to call it. */
+  keySwitch: string | null;
+  /** The word a call made with a key is written under in the record of that key's use. */
+  keyAction: string | null;
   idempotent: boolean;
   params: ContractParam[];
   bodyType: string | null;
@@ -36,6 +42,8 @@ export interface Contract {
   limits: Record<string, any>;
   sharedRules: Record<string, any>;
   errorCodes: string[];
+  /** The default of each switch (`x-switches`). */
+  switches: Record<string, boolean>;
   steps: string[];
   enums: Record<string, string[]>;
   operations: ContractOperation[];

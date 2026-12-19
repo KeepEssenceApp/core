@@ -106,9 +106,36 @@ Actions, each recorded in the audit log:
   `{ "error": "access_denied" }` without using up the refresh credential; signed upload and
   download addresses answer 401 and the calendar image 404. The hourly expiry of items goes on.
 - `POST /admin/users/{id}/restore` → 200 `UserRow`.
-- `POST /admin/users/{id}/sign-out` → 200 `{ "revoked": 3 }`. Revokes every client device.
+- `POST /admin/users/{id}/sign-out` → 200 `{ "revoked": 3 }`. Revokes every client device
+  **and every key the user made** (`POST /v1/keys`); `revoked` counts the devices, as before.
+  This is the step for when something went wrong: a credential that is left working would
+  make it an empty one.
+  - A key the user made goes as it does when the user revokes it: it is refused with 401 at
+    the very next request and tool call, its hash and its encrypted copy leave the row (it
+    can no longer be copied, and nothing brings it back), and the row stays with the record
+    of its use. The assistant that stands for an `analyzer` key is revoked with its key:
+    what it had claimed is released, and a role the user gave it falls back as for any
+    assistant that is disconnected (analysis and digest to the built-in assistant, the two
+    optional steps to nobody).
+  - A device with the save tier that the user's keys page lists as a key (one connected
+    before keys existed) is a device: it is revoked, and its row among the keys is marked
+    revoked with it.
+  - Assistants the user connected are not touched. The user can sign in again and make new
+    keys. Keys of other accounts are not touched.
+  - The entry in the audit ends with `; keys: N` when keys the user made were revoked (after
+    `; devices: N`, which it always had).
+  - **Not there yet:** a line in the record of each key's use that says the operator revoked
+    it. The contract has no word for a revocation (its `KeyAction` has nine, none for this),
+    so no line is written and no other word is used in its place; until the word is added
+    (spec#74) a key revoked this way shows its `revoked_at` and nothing more.
+  - Suspending is the other step, and a different one: it refuses every credential of the
+    account, keys included, at the very next request, revokes nothing, and restoring brings
+    them all back as they were. Signing out a suspended account revokes its keys all the
+    same; restoring it then brings none of them back.
 - `DELETE /admin/users/{id}/devices/{device_id}` → 204. Revokes one client device. 404 when the
-  account has no such device.
+  account has no such device. A key the user made has no device behind it: its id is not a
+  device id here. One key alone is revoked by its user; the operator revokes all of an
+  account's keys by signing it out, stops them by suspending it, or deletes the account.
 - `DELETE /admin/users/{id}` with `{ "confirm_email": "…" }` → 204; 400 when the email does not
   match. Deletes the account and all its data (rows in every table and its files in R2) and
   removes its invitation. Cannot be undone. The account is suspended first and removed last, so a

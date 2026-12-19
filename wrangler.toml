@@ -80,3 +80,9 @@ ARCHIVE_RETENTION_DAYS = ""       # empty: keep archived items
 #                      from inside the app is also filed there as an issue. Give it a token that can only create
 #                      issues in that one repository. Without it feedback is kept in D1 and read in the portal.
 #   EMAIL_FROM         optional; for example "Sign in <login@example.com>".
+#   KEY_MASTER_KEYS    optional; the master key the encrypted copies of keys are kept under while KEY_COPY is on:
+#                      "1:" and 32 random bytes in base64url. In no table, so in no backup of the database.
+#
+# The three switches of keys (core#186) are plain variables and are not set here: KEY_COPY, ANALYZER_KEY_DELETE,
+# KEY_DELETE_KEEPS_TITLE. "1" turns one on, "0" off. Not set, each has the default the contract gives it
+# (x-switches): off. A value that is neither is taken as not set.

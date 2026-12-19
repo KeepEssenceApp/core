@@ -13,6 +13,7 @@ import { lookupView } from "../services/lookup";
 import { noteView, type NoteRow } from "../services/notes";
 import { deleteAccount } from "./admin";
 import { normalEmail } from "./signin";
+import { exportKeys } from "./keys";
 
 // ---------------------------------------------------------------- export
 
@@ -28,6 +29,7 @@ const CONTENTS: Record<Lang, { included: string[]; not_included: string[]; files
       "Every note, with its sources and the item or daily digest it came from.",
       "Every item that still exists, with its text (and, for a video, the recognized text), its analysis and its tags.",
       "A list of your files: name, type and size.",
+      "Your keys: name, kind, when each was made and last used, whether it is revoked, and the record of its use. Never a key itself.",
     ],
     not_included: [
       "Items that were deleted, by you or because their time ran out.",
@@ -43,6 +45,7 @@ const CONTENTS: Record<Lang, { included: string[]; not_included: string[]; files
       "每一篇笔记，连同它的出处和它来自的条目或每日摘要。",
       "每一条还在的条目，连同原文（有视频的，还有识别出来的文字）、解读和标签。",
       "你的文件清单：名称、类型和大小。",
+      "你的钥匙：名字、种类、什么时候建的、最后什么时候用过、是否已撤，以及它的使用记录。钥匙本身不在里面。",
     ],
     not_included: ["已经删除的条目，不论是你删的还是到期删的。", "文件本身的内容（图片、PDF 和其他附件）。", "设备、助手的凭据和用量数字。"],
     files: "文件的内容不在这份文档里。每个文件单独下载：打开它所属的条目或笔记，或用 GET /v1/assets/{id} 取。",
@@ -208,6 +211,9 @@ async function* exportParts(cx: Cx): AsyncGenerator<string> {
       .all<{ id: string; sha256: string; bytes: number; content_type: string }>();
     return { out: rows.results.map((a) => fileOf(a.id, a.content_type, a.bytes)), next: rows.results.length === PAGE ? rows.results[PAGE - 1].sha256 : null };
   });
+
+  // The keys, with the record of their use (core#186). Few, so they are one page.
+  yield* list<true>("keys", async () => ({ out: await exportKeys(env, user.id), next: null }));
 
   yield "\n}\n";
 }

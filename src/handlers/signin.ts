@@ -8,7 +8,8 @@ import { ok, type Handler } from "../types";
 import { safeEqual, sha256Hex } from "../util";
 import { createDevice, createUser, deviceView, userView } from "../services/accounts";
 import { ipKey, rateLimit } from "../services/guard";
-import type { UserRow } from "../types";
+import type { DeviceRow, UserRow } from "../types";
+import { revokeDeviceStatements } from "./keys";
 
 export const getMeta: Handler = async () =>
   ok({ contract_version: CONTRACT.version, limits: CONTRACT.limits, shared_rules: CONTRACT.sharedRules });
@@ -146,5 +147,20 @@ export const signIn: Handler = async (cx) => {
   if (!user) user = await createUser(env, email, validTimezone(cx.body.timezone) ? cx.body.timezone : "UTC", lang);
   // Whoever proves the email address owns the account: the device gets the manage tier.
   const { device, credential } = await createDevice(env, user.id, cx.body.device_name.trim(), cx.body.client, "manage", true);
+  // The same browser signing in again (core#186): the device its earlier credential belongs to goes in the same
+  // step, so that it leaves no row behind for every time it signed in. Only a device of this user, whether its
+  // credential still works or stopped working by idleness. Any other value is passed over, and the answer does not
+  // say which it was. The value is never logged.
+  const previous = typeof cx.body.previous_credential === "string" ? cx.body.previous_credential : "";
+  if (previous) {
+    try {
+      const old = await env.DB.prepare("SELECT * FROM devices WHERE credential_hash = ? AND user_id = ? AND revoked_at IS NULL AND id <> ?")
+        .bind(await sha256Hex(previous), user.id, device.id)
+        .first<DeviceRow>();
+      if (old) await env.DB.batch(revokeDeviceStatements(env, old, now()));
+    } catch (e) {
+      console.warn("sign-in: the earlier device was not revoked", String(e));
+    }
+  }
   return ok({ credential, device: deviceView(device, device.id, false), user: userView(user) }, 201);
 };

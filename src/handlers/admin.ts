@@ -22,6 +22,7 @@ import {
 import { likePattern, usageCounted } from "../services/work";
 import { addDays, localDay } from "../time";
 import { b64url, fromB64url, iso, newId, parseJson, safeEqual } from "../util";
+import { revokeMadeKeysStatements } from "./keys";
 import { mailConfigured, mintLoginCode, normalEmail } from "./signin";
 
 type Params = Record<string, string>;
@@ -823,18 +824,34 @@ const restoreUser: AdminHandler = async (env, _request, params) => {
   return json(userRowView({ ...user, suspended_at: null }));
 };
 
-/** Revokes every client device. Assistants are not touched; the user can sign in again. */
+/**
+ * Revokes every client device and every key the user made (core#186; core PR #198, cto's third point: this is the
+ * step for when something went wrong, and a sign-out that leaves the keys working is an empty one). Assistants the
+ * user connected are not touched; the assistant that stands for an `analyzer` key goes with its key. The user can
+ * sign in again and make new keys. The answer counts the devices, as it always did; the entry in the audit says
+ * how many keys went, when any did.
+ */
 const signOutUser: AdminHandler = async (env, _request, params) => {
   const user = await env.DB.prepare("SELECT id, email FROM users WHERE id = ?").bind(params.id).first<{ id: string; email: string }>();
   if (!user) throw err("not_found");
+  const t = now();
+  // One batch, which is one transaction: the devices and the keys go together or not at all, and what is counted
+  // and what is revoked is what there is at that moment. Nothing of the keys is read before it.
   const res = await env.DB.batch([
-    // First, while the devices still count as live: the entry says how many were signed out.
+    // First, while the devices and the keys still count as live: the entry says how many were signed out.
     env.DB.prepare(
       `INSERT INTO admin_audit (id, at, action, target, detail, source)
-       SELECT ?1, ?2, 'user.sign_out', ?3, ?4 || '; devices: ' || COUNT(*), 'core' FROM devices WHERE user_id = ?3 AND revoked_at IS NULL`,
-    ).bind(newId("aud"), now(), user.id, user.email),
-    env.DB.prepare("UPDATE devices SET revoked_at = ?, credential_hash = NULL WHERE user_id = ? AND revoked_at IS NULL").bind(now(), user.id),
+       SELECT ?1, ?2, 'user.sign_out', ?3,
+              ?4 || '; devices: ' || (SELECT COUNT(*) FROM devices WHERE user_id = ?3 AND revoked_at IS NULL)
+                 || (SELECT CASE WHEN COUNT(*) > 0 THEN '; keys: ' || COUNT(*) ELSE '' END FROM keys WHERE user_id = ?3 AND device_id IS NULL AND revoked_at IS NULL),
+              'core'`,
+    ).bind(newId("aud"), t, user.id, user.email),
+    env.DB.prepare("UPDATE devices SET revoked_at = ?, credential_hash = NULL WHERE user_id = ? AND revoked_at IS NULL").bind(t, user.id),
     env.DB.prepare("DELETE FROM push_targets WHERE user_id = ?").bind(user.id),
+    // A device that was listed as a key (core#186): what the record of its use hangs on is marked revoked with it.
+    env.DB.prepare("UPDATE keys SET revoked_at = ? WHERE user_id = ? AND device_id IS NOT NULL AND revoked_at IS NULL").bind(t, user.id),
+    // The keys the user made, and the assistants that stand for them: each as when its user revokes it.
+    ...revokeMadeKeysStatements(env, user.id, t),
   ]);
   return json({ revoked: res[1].meta.changes ?? 0 });
 };
@@ -851,6 +868,7 @@ const revokeUserDevice: AdminHandler = async (env, _request, params) => {
   await env.DB.batch([
     env.DB.prepare("UPDATE devices SET revoked_at = ?, credential_hash = NULL WHERE id = ? AND user_id = ? AND revoked_at IS NULL").bind(now(), row.device_id, params.id),
     env.DB.prepare("DELETE FROM push_targets WHERE device_id = ? AND user_id = ?").bind(row.device_id, params.id),
+    env.DB.prepare("UPDATE keys SET revoked_at = ? WHERE id = ? AND user_id = ? AND device_id IS NOT NULL AND revoked_at IS NULL").bind(now(), row.device_id, params.id),
     auditStatement(env, "user.device_revoke", params.id, `${row.email}; device ${row.device_id} (${row.name ?? ""})`),
   ]);
   return noContent();
