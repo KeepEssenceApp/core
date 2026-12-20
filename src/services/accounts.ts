@@ -191,6 +191,18 @@ export function nameMax(madeKey: boolean): number {
   return madeKey ? Math.min(ofBody, LIMITS.key_name_max_chars) : ofBody;
 }
 
+/**
+ * The name a rename gives a device or an assistant that is not a key: its ends trimmed, and something left. How long
+ * it may be is not asked here: the body of the operation was held against the contract with the ends already trimmed
+ * (`RENAMES` in `app.ts`). A key the user made goes through the same three steps in `renameMadeKey`, and a row of
+ * devices in `renameDeviceGroup`.
+ */
+export function givenName(raw: string): string {
+  const name = raw.trim();
+  if (!name) throw err("bad_request", "要有一个名字。", "A name is required.");
+  return name;
+}
+
 export function deviceView(d: DeviceRow, thisDeviceId: string | null, notifications: boolean) {
   return {
     id: d.id,

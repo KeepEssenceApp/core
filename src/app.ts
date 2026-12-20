@@ -121,6 +121,20 @@ const PRECHECKS: Record<string, (body: Record<string, any>) => void> = {
 };
 
 /**
+ * The operations that give something another name. The ends of the name are trimmed before the body is held against
+ * the contract, so that the limit holds the name that is kept and not the blanks around it: a name of exactly the
+ * limit with a blank after it is taken. A name of nothing but blanks is left as it came: its handler refuses it, in
+ * the words that handler has for a missing name.
+ */
+const RENAMES = new Set(["updateDevice", "updateAssistant", "renameKey", "renameDeviceGroup"]);
+
+function trimNewName(cx: Cx): void {
+  if (!RENAMES.has(cx.op.operationId) || typeof cx.body.name !== "string") return;
+  const name = cx.body.name.trim();
+  if (name) cx.body.name = name;
+}
+
+/**
  * A save that was refused before its handler ran, on the device's row (`last_save`, core#102): a body the schema does
  * not take, when its `kind` can still be read, and a file announced with more bytes than one file may have. Anything
  * else that fails here is not a refusal of a save and is not written.
@@ -146,6 +160,7 @@ async function noteRefusedEarly(cx: Cx, e: unknown): Promise<void> {
 async function checked(cx: Cx, handler: Handler): Promise<Result | Response> {
   try {
     PRECHECKS[cx.op.operationId]?.(cx.body);
+    trimNewName(cx);
     if (cx.op.body && cx.op.operationId !== "assistantEndpoint") assertValid(cx.body, cx.op.body, cx.op.operationId === "submitResult" ? "invalid_result" : "bad_request");
   } catch (e) {
     await noteRefusedEarly(cx, e);

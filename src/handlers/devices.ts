@@ -11,6 +11,7 @@ import {
   deviceIsLive,
   deviceView,
   getUser,
+  givenName,
   isSuspended,
   listAssistants,
   nameMax,
@@ -253,13 +254,14 @@ export const updateDevice: Handler = async (cx) => {
       if (name !== undefined && name.trim() !== key.name) await renameMadeKey(cx.env, cx.user!, key, name);
       return ok(keyAssistantEntry(assistant, key));
     }
-    if (name !== undefined && name.trim() !== assistant.name) {
+    const next = name === undefined ? assistant.name : givenName(name);
+    if (next !== assistant.name) {
       try {
-        await cx.env.DB.prepare("UPDATE assistants SET name = ? WHERE id = ? AND user_id = ?").bind(name.trim(), assistant.id, cx.user!.id).run();
+        await cx.env.DB.prepare("UPDATE assistants SET name = ? WHERE id = ? AND user_id = ?").bind(next, assistant.id, cx.user!.id).run();
       } catch {
         throw err("conflict", "已经有一只助手叫这个名字。", "Another assistant already has this name.");
       }
-      assistant.name = name.trim();
+      assistant.name = next;
     }
     return ok(assistantDeviceView(assistant));
   }
@@ -267,7 +269,7 @@ export const updateDevice: Handler = async (cx) => {
     if (device.tier === "manage") await assertNotLastManager(cx.env, cx.user!.id, device.id);
     device.tier = tier;
   }
-  if (name !== undefined) device.name = name.trim();
+  if (name !== undefined) device.name = givenName(name);
   await cx.env.DB.batch([
     cx.env.DB.prepare("UPDATE devices SET name = ?, tier = ? WHERE id = ? AND user_id = ?").bind(device.name, device.tier, device.id, cx.user!.id),
     // What the record of its use keeps of a device that is, or was, listed as a key: its name follows.
