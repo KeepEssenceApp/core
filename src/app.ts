@@ -121,17 +121,30 @@ const PRECHECKS: Record<string, (body: Record<string, any>) => void> = {
 };
 
 /**
- * The operations that give something another name. The ends of the name are trimmed before the body is held against
- * the contract, so that the limit holds the name that is kept and not the blanks around it: a name of exactly the
- * limit with a blank after it is taken. A name of nothing but blanks is left as it came: its handler refuses it, in
- * the words that handler has for a missing name.
+ * The operations that give something a name, another one (core#207) or its first (core#209), and the field of the
+ * body that carries it. The ends of the name are trimmed before the body is held against the contract, so that the
+ * limit holds the name that is kept and not the blanks around it: a name of exactly the limit with a blank after it
+ * is taken. A name of nothing but blanks is left as it came: its handler refuses it, in the words that handler has
+ * for a missing name.
  */
-const RENAMES = new Set(["updateDevice", "updateAssistant", "renameKey", "renameDeviceGroup"]);
+const NAMED = new Map<string, "name" | "device_name">([
+  ["updateDevice", "name"],
+  ["updateAssistant", "name"],
+  ["renameKey", "name"],
+  ["renameDeviceGroup", "name"],
+  ["signIn", "device_name"],
+  ["createDeviceCode", "device_name"],
+  ["approveDeviceCode", "device_name"],
+  ["createKey", "name"],
+  ["createConnectCredential", "name"],
+  ["decideAuthorizationRequest", "name"],
+]);
 
-function trimNewName(cx: Cx): void {
-  if (!RENAMES.has(cx.op.operationId) || typeof cx.body.name !== "string") return;
-  const name = cx.body.name.trim();
-  if (name) cx.body.name = name;
+function trimGivenName(cx: Cx): void {
+  const field = NAMED.get(cx.op.operationId);
+  if (!field || typeof cx.body[field] !== "string") return;
+  const name = cx.body[field].trim();
+  if (name) cx.body[field] = name;
 }
 
 /**
@@ -160,7 +173,7 @@ async function noteRefusedEarly(cx: Cx, e: unknown): Promise<void> {
 async function checked(cx: Cx, handler: Handler): Promise<Result | Response> {
   try {
     PRECHECKS[cx.op.operationId]?.(cx.body);
-    trimNewName(cx);
+    trimGivenName(cx);
     if (cx.op.body && cx.op.operationId !== "assistantEndpoint") assertValid(cx.body, cx.op.body, cx.op.operationId === "submitResult" ? "invalid_result" : "bad_request");
   } catch (e) {
     await noteRefusedEarly(cx, e);
