@@ -87,6 +87,37 @@ function redirectAllowed(uri: string): boolean {
 }
 
 /**
+ * An http address on the loopback interface, written the plain way, in its three parts: `http://` and the host, in
+ * exactly these letters; the port, when one is written, as a number with no zero before it; and what follows, which
+ * is nothing or begins a path or a query. It is read from the text itself, never through `new URL`: that makes one
+ * address of many that are written differently (`127.1` and `0x7f.0.0.1` become `127.0.0.1`, capitals become small
+ * letters, `:80` goes, `/a/../b` is folded, `\` becomes `/`).
+ */
+const LOOPBACK_HTTP = /^(http:\/\/(?:localhost|127\.0\.0\.1|\[::1\]))(?::([1-9][0-9]{0,4}))?((?:[/?][\s\S]*)?)$/;
+
+/** Such an address with its port left out. Null for any other address, and for a port that is none: above 65535. */
+function withoutLoopbackPort(uri: string): string | null {
+  const parts = LOOPBACK_HTTP.exec(uri);
+  if (parts === null || (parts[2] !== undefined && Number(parts[2]) > 65535)) return null;
+  return parts[1] + parts[3];
+}
+
+/**
+ * Whether the address a request asks with is one of those the client registered. They are compared letter for
+ * letter. One thing is not compared (RFC 8252 7.3): the port, when both are http addresses on the loopback interface
+ * written the plain way, because a program on the user's own machine listens on whichever port is free. Scheme, host,
+ * path and query are compared as written there too: `localhost` is not `127.0.0.1`, https is not http, and an
+ * address written another way (`LOCALHOST`, `127.1`, a port of `0`, `:` and no number) is compared whole, port
+ * included. What an address may be at all is another question (redirectAllowed), asked after this one.
+ */
+function registeredRedirect(registered: string[], asked: string): boolean {
+  if (registered.includes(asked)) return true;
+  const plain = withoutLoopbackPort(asked);
+  // Only text is an address: the pattern would read anything else in a row as the text it turns into.
+  return plain !== null && registered.some((uri) => typeof uri === "string" && withoutLoopbackPort(uri) === plain);
+}
+
+/**
  * An address on the web, written the plain way: one of these schemes (written with the colon), then `//`, then a host
  * with no `@` before it; no backslash, no white space and no control character anywhere; URI_MAX characters at most.
  * `https:/path` and `https:path` are not: a browser reads those as a path on the page they stand on.
@@ -220,10 +251,11 @@ export const authorize: Handler = async (cx) => {
   const q = cx.query;
   const client = await resolveClient(cx.env, q.client_id);
   if (!client) throw err("bad_request", "不认识这个 client_id。", "Unknown client_id.");
-  if (!client.redirect_uris.includes(q.redirect_uri)) {
+  if (!registeredRedirect(client.redirect_uris, q.redirect_uri)) {
     throw err("bad_request", "redirect_uri 和这个客户端登记的不一致。", "redirect_uri does not match the ones this client registered.");
   }
-  // The rules of registration, asked again: a client registered before a rule was added is held to it too.
+  // The rules of registration, asked again: a client registered before a rule was added is held to it too. From here
+  // on the address is the one the request asked with, its port included: it is the one kept and the one sent back to.
   if (!redirectAllowed(q.redirect_uri)) throw err("bad_request", "redirect_uri 不是允许的地址。", "redirect_uri is not an address that is allowed.");
   if (!/^[A-Za-z0-9_-]{43,128}$/.test(q.code_challenge)) throw err("bad_request", "code_challenge 格式不对。", "code_challenge has the wrong format.");
   if (q.resource && !String(q.resource).startsWith(cx.origin)) throw err("bad_request", "resource 不是这个核心。", "resource is not this core.");
@@ -374,6 +406,7 @@ export const token: Handler = async (cx) => {
     }
     if (row.expires_at <= now()) return oauthError("invalid_grant", "code expired");
     if (b.client_id !== undefined && b.client_id !== row.client_id) return oauthError("invalid_grant", "client_id does not match");
+    // Compared with the address this authorisation was asked with, not with the registered ones: the whole of it, port included.
     if (b.redirect_uri !== undefined && b.redirect_uri !== row.redirect_uri) return oauthError("invalid_grant", "redirect_uri does not match");
     const challenge = b64url(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(b.code_verifier)));
     if (challenge !== row.code_challenge) return oauthError("invalid_grant", "code_verifier does not match");
