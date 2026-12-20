@@ -386,7 +386,7 @@ describe("K30 a device connected earlier with the save tier is listed as a write
     // Among the devices it is the device it was, and says which key it is.
     const devices = (await call(env, "GET", "/v1/devices", { token: ann.token })).json.devices;
     expect(devices.find((d: any) => d.id === old.deviceId)).toMatchObject({ tier: "save", key_id: old.deviceId });
-    expect("key_id" in devices.find((d: any) => d.id === reader.deviceId)).toBe(false);
+    expect(devices.find((d: any) => d.id === reader.deviceId).key_id).toBeNull();
 
     // Its use is recorded like a key's, from now on.
     const saved = await call(env, "POST", "/v1/items", { token: old.token, body: { kind: "text", text: "From the shortcut." }, idem: idem(), headers: ua("Shortcuts/1") });

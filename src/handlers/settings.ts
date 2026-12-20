@@ -5,7 +5,7 @@ import { err } from "../errors";
 import { addMonths, localDay, validTimezone } from "../time";
 import { NO_CONTENT, ok, type AssistantRow, type Cx, type Handler, type Step, type UserRow } from "../types";
 import { iso, newId, parseJson, randomToken, sha256Hex } from "../util";
-import { getUser, hasConnectCredential, listAssistants, revokeAssistant } from "../services/accounts";
+import { getUser, givenName, hasConnectCredential, listAssistants, revokeAssistant } from "../services/accounts";
 import { storageOf } from "../services/assets";
 import { rateLimit } from "../services/guard";
 import type { KeyRow } from "../services/keys";
@@ -274,8 +274,9 @@ export const updateAssistant: Handler = async (cx) => {
       }
     }
   }
-  if (cx.body.name !== undefined && cx.body.name.trim() !== a.name) {
-    a.name = cx.body.name.trim();
+  const next = cx.body.name === undefined ? a.name : givenName(cx.body.name);
+  if (next !== a.name) {
+    a.name = next;
     statements.push(cx.env.DB.prepare("UPDATE assistants SET name = ? WHERE id = ? AND user_id = ?").bind(a.name, a.id, user.id));
   }
   if (statements.length > 0) {

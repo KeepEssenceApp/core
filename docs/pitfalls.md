@@ -689,3 +689,37 @@ cto 在 core#147 复核后定的。`safeEqual`（`src/util.ts`）把两边各做
 - **使用记录不让请求失败。** `noteKeyUse` 写不进去只在日志里记一行，调用方拿到的答复一样。被拒的、出错的调用不记也不算用过；`initialize`、`tools/list`、`ping` 答对了算用过（「最后使用」会动）但不记一行；只有通知的请求（202）不算。读和干活按天、按动作、按来的是谁并成一行，一天最多分 10 个名字，多出来的并到没名字的那一行。
 - **迁移 `0110_keys.sql` 只加不改**：三张新表和七个索引，全是 `IF NOT EXISTS`，不动任何已有的表和行，所以旧版本的进程可以和新版本的进程对着同一个库跑（升级时两个颜色重叠的那几秒）。**回退：换回旧镜像就行，三张表留着不碍事。** 旧版不认识钥匙：每把钥匙都回 401，以前接入的保存档设备照常（它的凭据一直在 `devices` 里）；`analyzer` 钥匙背后的那行 `assistants` 在旧版的助手页上还看得见（它在旧版眼里是一个接入的助手，只是没有凭据能进来），用户可以断开；谁把某个角色交给了它，那个角色的活就等着，和任何不来的接入助手一样，换回这一版钥匙又能用。**要连表也拿掉**（功能不要了才做，做过的钥匙全部作废）：先确认没有角色还指着钥匙的助手（`SELECT COUNT(*) FROM users WHERE role_analysis IN (SELECT assistant_id FROM keys WHERE assistant_id IS NOT NULL) OR role_digest IN (…) OR role_deep_read IN (…) OR role_deep_dive IN (…)` 应当是 0，不是 0 先在产品里把角色改回去），然后 `UPDATE assistants SET revoked_at = CAST(strftime('%s','now') AS INTEGER) * 1000 WHERE revoked_at IS NULL AND id IN (SELECT assistant_id FROM keys WHERE assistant_id IS NOT NULL); DROP TABLE key_activity; DROP TABLE key_activity_daily; DROP TABLE keys; DELETE FROM d1_migrations WHERE name = '0110_keys.sql';`，库结构就和迁移之前一字不差。两条路都用真的进程走过：`scripts/keys-upgrade-walk.mjs <旧版的树> <这一版的树> <标签>`（旧版建库、这一版升级、再起一次、旧版在升级后的库上跑、整个回退、两版各再起一次，每一步读库文件核对）。`test-node/migrate.test.ts` 里那条用例只看结构：`KEYS_MIGRATION_BASE=<另一份检出的 migrations 目录>` 让它从别的版本的迁移文件起步，`KEYS_MIGRATION_PROOF=<文件>` 让它把结果写一行到那个文件。
 - **给助手看的那几句字还没有，代码里也不放占位的字**（cto 在 core PR #198 上定的；字是 spec#67 的）。在那之前：`/llms.txt` 回 404（它仍然是核心自己的地址，`isCorePath` 里有它，所以同一个域名上的网页不会拿自己的页面去答它）；`/mcp` 的 401 是每个操作都用的那一句，后面不接「去哪里读怎么接入」；核心前缀之外的地址和以前一样（有网页就交给网页，没有就是 JSON 的 404）。契约（`contract/openapi.yaml` 开头「An address that is no operation」那一段和 `getAssistantGuide`）说的那一行 404 和那一页，要等字来了另开一张单接上：接的地方是 `src/handlers/keys.ts` 的 `getAssistantGuide`、`src/mcp.ts` 的 `handleMcp` 里那个 401、`src/index.ts` 里交给网页的那两行。`test/assistant-guide.test.ts` 现在拴的就是「没有占位」：接的时候那三条用例要跟着改。
+
+## 设备项的改名上限 `name_max`（core#207，spec#83）
+
+**现象。** 设备列表里，用户建出来的存入钥匙那一项和以前接入的只存入档设备那一项，都是带 `key_id` 的客户端项，改名的上限却不一样：前一个 40，后一个 60。页面分不出是哪一种，照 60 限的改名框里敲得出 41 到 60 个字，点保存才回 400。
+
+**现在怎么做。** 每一项自己带 `name_max`：`updateDevice` 对这一项真会收的字数。页面照它限，不自己认是哪一种。
+
+- **数不在代码里写第二份。** `nameMax()`（`src/services/accounts.ts`）每次现读两处，哪一处都不抄：契约里 `updateDevice` 请求体 `name` 的 `maxLength`（现在 60），和 `LIMITS.key_name_max_chars`（现在 40，`renameMadeKey` 查的就是它）。设备（算作存入钥匙的也是）和不是钥匙的助手只有前一道：处理函数里没有长度判断，是 `app.ts` 的 `run` 在处理函数之前照请求体查的。用户建的钥匙（存入钥匙自己那一项、解读钥匙的那只助手）两道都过，说的是两个里小的那个。别在视图或 `nameMax` 里写 40、60：`test/device-name-max-207.test.ts` 有一条在用例里把这两个数各挪一下，看每一项说的数和被拒的那一个字是不是一起动。
+- **哪一项说哪个数，跟着它改名走哪一道检查。** `keyEntry`、`keyAssistantEntry`（`src/handlers/devices.ts`）说钥匙的那个，改名走 `renameMadeKey`；`deviceView`、`assistantDeviceView` 说请求体的那个。以后多一种设备项，先看它改名走哪一道，再定它说哪个数，并在那份用例的 `world()` 里加上这一种。
+- **`Device` 不只是列表里的一行。** 登录、短码轮询、批准短码、`getThisDevice`、`updateDevice` 回的也是它，契约里 `name_max` 是必有的，所以加在两个视图函数里，不是只在 `listDevices` 里拼。
+- **不是钥匙的助手，经 `updateDevice` 是 60，经 `updateAssistant` 是 40。** 两个口不一样是原来就有的，cto 在 spec#83 上定这一轮不改行为；`name_max` 说的是 `updateDevice` 这个口。要统一是另一张单的事，那时这一项说的数会自己跟着请求体走，除非给这种项另加一道检查（那就要让 `nameMax` 知道）。
+- **契约里的字段进了 `required`，`npm run gen` 可以一字不差。** 生成的文件只有请求那一边（路由、参数、请求体、上限、工具）；回应的 schema 和例子不在里面。所以「`gen` 无差别」不说明 core 回的和契约一致：拴住这件事的是拿契约副本现解析的用例，`test/keys-contract.test.ts`（K29，换了副本、core 还没带这个字段时它先红）和上面那份的最后一条。
+
+## 设备项的 `key_id`：不是钥匙的项带 `null`，不是不带（core#207）
+
+**现象。** 契约的 `Device.key_id` 写的是「是钥匙的项给钥匙的编号，别的项是 null」，core 原来对别的项干脆不带这个字段，而且只在列表和改名的回应里才拼它：同一台只存入档的设备，在列表里带 `key_id`，在短码轮询、批准短码、`getThisDevice` 里不带。
+
+**现在怎么做**（cto 在这张单上定的：六个回应一个样子）。`key_id` 在两个视图函数里定，不在各个回应里拼：`deviceView` 对只存入档的设备给它自己的编号（它就是一把存入钥匙），别的档给 `null`；`assistantDeviceView` 给 `null`，解读钥匙的那只助手由 `keyAssistantEntry` 换成钥匙的编号。登录、短码轮询、批准短码、`getThisDevice`、`listDevices`、`updateDevice` 回的都是这两个视图，所以都带。
+
+- **别拿「有没有这个字段」来认是不是钥匙**，看它是不是 `null`。用例里也一样：`"key_id" in …` 这种断言守的是「不带」，不是「不是钥匙」。
+- 设备升到读档、管理档，`key_id` 变 `null`；降回只存入档，又是它自己的编号。用例在 `test/device-key-id-207.test.ts`。
+
+## 改名的规矩：先去两头空白，空的回 400，再按码点比上限（core#207）
+
+**现象。** 同一个名字，走不同的口结果不一样。设备（三种档）和不是钥匙的助手，用全是空白的名字改名回 200，名字变成空的；用户建的钥匙回 400。上限也分两种比法：钥匙是先去掉两头空白再比，别的行是请求体校验拿原样的名字比，所以「刚好上限个字，后面多一个空格」钥匙收、设备回 400。
+
+**现在怎么做**（cto 在这张单上定的，三步，所有改名的口一样）。`updateDevice`、`updateAssistant`、`renameKey`、`renameDeviceGroup`：先去掉名字两头的空白；去完是空的回 400，原来的名字不动；剩下的按码点数和上限比。上限的数照各口原来的，这张单一个数都没改。
+
+- **去空白要在请求体校验之前。** 设备和不是钥匙的助手的 60、`updateAssistant` 的 40，处理函数里没有判断，是 `app.ts` 的 `checked()` 在处理函数之前照契约的请求体比的。只在处理函数里 `trim()` 不够：带着空白的名字到不了处理函数。所以是 `trimNewName`（`src/app.ts`，`RENAMES` 那个集合）在校验之前把 `cx.body.name` 换成去掉空白的。以后多一个改名的操作：把它的 `operationId` 加进 `RENAMES`，处理函数里用 `givenName`（`src/services/accounts.ts`），再在 `test/rename-rule-207.test.ts` 的 `WAYS` 里加一行。
+- **全是空白的名字，`trimNewName` 原样留着，不换成空串。** 换成空串会先被请求体的 `minLength: 1` 挡住，回的是「字段 name：至少 1 个字」，不是处理函数里那一句。空的由处理函数拒：钥匙是「要给钥匙起个名字。」（`renameMadeKey`、`renameKey` 的设备分支），设备和不是钥匙的助手是「要有一个名字。」（`givenName`），一行设备一起改名也是这一句（`renameDeviceGroup` 自己的那一行）。
+- **「空白」是 `String.prototype.trim()` 去的那一套**：空格、制表、换行、U+00A0、全角空格 U+3000 都在里面。零宽空格 U+200B 不在：只有它的名字现在仍然收，看上去是空的。
+- **数的是码点（`charLen`），不是 `.length`。** 一个表情是两个 UTF-16 单元、一个码点。也不是「看上去的一个字」：用连接符拼起来的表情算好几个。
+- **不是钥匙的助手，`updateAssistant` 仍然是 40**，虽然它在列表里说的 `name_max` 是 60（那是 `updateDevice` 这个口的数）。cto 定的：这张不动数，两个口不一样另开单，先改契约再改 core。
+- **被拒的改名什么都不写。** `updateDevice` 同时带 `tier` 和全空白的 `name`：400，档也不改（名字在写库之前查）。

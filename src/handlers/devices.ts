@@ -11,8 +11,10 @@ import {
   deviceIsLive,
   deviceView,
   getUser,
+  givenName,
   isSuspended,
   listAssistants,
+  nameMax,
   revokeAssistant,
   tierRank,
   userView,
@@ -150,12 +152,12 @@ export const denyDeviceCode: Handler = async (cx) => {
  * client, under the id of the key. A client that knows nothing of keys still shows it and can revoke it.
  */
 function keyEntry(k: KeyRow) {
-  return { id: k.id, name: k.name, category: "client" as const, tier: "save" as const, created_at: iso(k.created_at), last_used_at: iso(k.last_used_at), notifications: false, this_device: false, key_id: k.id };
+  return { id: k.id, name: k.name, name_max: nameMax(true), category: "client" as const, tier: "save" as const, created_at: iso(k.created_at), last_used_at: iso(k.last_used_at), notifications: false, this_device: false, key_id: k.id };
 }
 
 /** The assistant that stands for an `analyzer` key, as its entry: under the key's name, with the id of the key. */
 function keyAssistantEntry(a: AssistantRow, k: KeyRow) {
-  return { ...assistantDeviceView(a), name: k.name, last_used_at: iso(k.last_used_at), key_id: k.id };
+  return { ...assistantDeviceView(a), name: k.name, name_max: nameMax(true), last_used_at: iso(k.last_used_at), key_id: k.id };
 }
 
 /** The key the user made that an id names among the devices: by its own id (`writer`) or by its assistant's. */
@@ -177,8 +179,8 @@ export const listDevices: Handler = async (cx) => {
   const ofAssistant = new Map(made.filter((k) => k.assistant_id !== null).map((k) => [k.assistant_id, k]));
   return ok({
     devices: [
-      // A device with the save tier is listed as a key (`listKeys`), and is here as the device it is.
-      ...(devices.results as DeviceRow[]).filter(deviceIsLive).map((d) => ({ ...deviceView(d, cx.device!.id, withPush.has(d.id)), ...(d.tier === "save" ? { key_id: d.id } : {}) })),
+      // A device with the save tier is listed as a key (`listKeys`), and is here as the device it is: its view says so.
+      ...(devices.results as DeviceRow[]).filter(deviceIsLive).map((d) => deviceView(d, cx.device!.id, withPush.has(d.id))),
       ...made.filter((k) => k.kind === "writer").map(keyEntry),
       ...assistants.map((a) => (ofAssistant.has(a.id) ? keyAssistantEntry(a, ofAssistant.get(a.id)!) : assistantDeviceView(a))),
     ],
@@ -252,13 +254,14 @@ export const updateDevice: Handler = async (cx) => {
       if (name !== undefined && name.trim() !== key.name) await renameMadeKey(cx.env, cx.user!, key, name);
       return ok(keyAssistantEntry(assistant, key));
     }
-    if (name !== undefined && name.trim() !== assistant.name) {
+    const next = name === undefined ? assistant.name : givenName(name);
+    if (next !== assistant.name) {
       try {
-        await cx.env.DB.prepare("UPDATE assistants SET name = ? WHERE id = ? AND user_id = ?").bind(name.trim(), assistant.id, cx.user!.id).run();
+        await cx.env.DB.prepare("UPDATE assistants SET name = ? WHERE id = ? AND user_id = ?").bind(next, assistant.id, cx.user!.id).run();
       } catch {
         throw err("conflict", "已经有一只助手叫这个名字。", "Another assistant already has this name.");
       }
-      assistant.name = name.trim();
+      assistant.name = next;
     }
     return ok(assistantDeviceView(assistant));
   }
@@ -266,7 +269,7 @@ export const updateDevice: Handler = async (cx) => {
     if (device.tier === "manage") await assertNotLastManager(cx.env, cx.user!.id, device.id);
     device.tier = tier;
   }
-  if (name !== undefined) device.name = name.trim();
+  if (name !== undefined) device.name = givenName(name);
   await cx.env.DB.batch([
     cx.env.DB.prepare("UPDATE devices SET name = ?, tier = ? WHERE id = ? AND user_id = ?").bind(device.name, device.tier, device.id, cx.user!.id),
     // What the record of its use keeps of a device that is, or was, listed as a key: its name follows.
@@ -275,7 +278,7 @@ export const updateDevice: Handler = async (cx) => {
   if (device.tier === "save") {
     await cx.env.DB.prepare("DELETE FROM push_targets WHERE device_id = ? AND user_id = ?").bind(device.id, cx.user!.id).run();
   }
-  return ok({ ...deviceView(device, cx.device!.id, false), ...(device.tier === "save" ? { key_id: device.id } : {}) });
+  return ok(deviceView(device, cx.device!.id, false));
 };
 
 export const revokeDevice: Handler = async (cx) => {

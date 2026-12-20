@@ -1,6 +1,7 @@
 // Users, devices and assistants: who is calling, and what they may do.
 import { DAY, MINUTE, now } from "../clock";
 import { LIMITS, type Env } from "../env";
+import { CONTRACT } from "../generated/contract";
 import { err, type Lang } from "../errors";
 import type { AssistantActor, AssistantRow, DeviceRow, Step, Tier, UserRow } from "../types";
 import { lastFailedView, lastSaveView } from "./last-save";
@@ -171,10 +172,42 @@ export async function createDevice(
   return { device, credential };
 }
 
+const UPDATE_DEVICE = CONTRACT.operations.find((op) => op.operationId === "updateDevice");
+
+/**
+ * How long the name of an entry among the devices may be, as the entry says it itself (`Device.name_max`): the most
+ * characters `updateDevice` takes as its name. Neither number is written here. Each is read, when it is asked for,
+ * from the place the check that refuses a longer name reads it, so the number an entry shows and the number it is
+ * held to cannot come apart:
+ * - every entry is held to the `maxLength` the contract gives `name` in the body of `updateDevice`. No handler
+ *   checks that: a request is held against the body of its operation before its handler runs (`run` in `app.ts`).
+ *   A device, also one listed as a key, and an assistant that is not a key are held to nothing else;
+ * - a key the user made (`createKey`: the entry of a `writer` key, and the assistant of an `analyzer` key) is held
+ *   to the limit of a key's name as well, by `renameMadeKey`, and that one is the shorter.
+ */
+export function nameMax(madeKey: boolean): number {
+  const ofBody = UPDATE_DEVICE?.body?.properties?.name?.maxLength;
+  if (typeof ofBody !== "number") throw new Error("the contract gives the name in the body of updateDevice no maxLength");
+  return madeKey ? Math.min(ofBody, LIMITS.key_name_max_chars) : ofBody;
+}
+
+/**
+ * The name a rename gives a device or an assistant that is not a key: its ends trimmed, and something left. How long
+ * it may be is not asked here: the body of the operation was held against the contract with the ends already trimmed
+ * (`RENAMES` in `app.ts`). A key the user made goes through the same three steps in `renameMadeKey`, and a row of
+ * devices in `renameDeviceGroup`.
+ */
+export function givenName(raw: string): string {
+  const name = raw.trim();
+  if (!name) throw err("bad_request", "要有一个名字。", "A name is required.");
+  return name;
+}
+
 export function deviceView(d: DeviceRow, thisDeviceId: string | null, notifications: boolean) {
   return {
     id: d.id,
     name: d.name,
+    name_max: nameMax(false),
     category: "client" as const,
     client: d.client,
     tier: d.tier,
@@ -182,6 +215,8 @@ export function deviceView(d: DeviceRow, thisDeviceId: string | null, notificati
     last_used_at: iso(d.last_used_at),
     notifications,
     this_device: d.id === thisDeviceId,
+    // A device with the save tier is listed as a `writer` key under its own id (`listKeys`); any other is no key.
+    key_id: d.tier === "save" ? d.id : null,
     last_save: lastSaveView(d),
     last_failed: lastFailedView(d),
   };
@@ -191,12 +226,15 @@ export function assistantDeviceView(a: AssistantRow) {
   return {
     id: a.id,
     name: a.name,
+    name_max: nameMax(false),
     category: "assistant" as const,
     steps: parseJson<string[]>(a.steps, []),
     created_at: iso(a.connected_at ?? 0),
     last_used_at: iso(a.last_seen_at),
     notifications: false,
     this_device: false,
+    // No key, unless it stands for an `analyzer` key: the entry of that one names the key (`keyAssistantEntry`).
+    key_id: null as string | null,
   };
 }
 
