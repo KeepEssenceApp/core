@@ -569,6 +569,14 @@ paths:
         any assistant. A `writer` key made with `createKey` is here as a client entry with the tier `save` and
         without `client`, under the id of the key. Each of these three carries `key_id`. A revoked key is not
         here.
+
+        Each entry says how long its name may be (`name_max`). For a key made with `createKey` it is
+        `key_name_max_chars`: that is the entry of a `writer` key, and the assistant that stands for an `analyzer`
+        key. For a device it is 60, also for one with the save tier that is listed as a key. For an assistant
+        that is not a key it is 60. Entries that are held to different limits can look alike: a `writer` key made
+        with `createKey` and a device with the save tier are both client entries with `key_id`. A page limits the
+        field in which an entry is renamed to the `name_max` of that entry and does not work out for itself which
+        sort of entry it has.
       x-tier: manage
       responses:
         "200":
@@ -580,6 +588,47 @@ paths:
                 required: [devices]
                 properties:
                   devices: { type: array, items: { $ref: "#/components/schemas/Device" } }
+              examples:
+                three_sorts_of_entry:
+                  summary: A device with the save tier, a `writer` key made with `createKey`, and an assistant that is not a key.
+                  description: >
+                    The first two are both client entries with the save tier and `key_id`. The name of the device may
+                    have 60 characters, the name of the key made with `createKey` 40, the name of the assistant that
+                    is not a key 60: each entry says so in `name_max`.
+                  value:
+                    devices:
+                      - id: dev_0000000000000001
+                        name: Shortcut on the phone
+                        category: client
+                        client: shortcut
+                        tier: save
+                        created_at: "2026-11-02T08:15:00.000Z"
+                        last_used_at: "2026-12-19T21:40:12.000Z"
+                        notifications: false
+                        this_device: false
+                        key_id: dev_0000000000000001
+                        last_save: null
+                        last_failed: null
+                        name_max: 60
+                      - id: key_0000000000000002
+                        name: Script that saves reading lists
+                        category: client
+                        tier: save
+                        created_at: "2026-12-20T03:05:00.000Z"
+                        last_used_at: null
+                        notifications: false
+                        this_device: false
+                        key_id: key_0000000000000002
+                        name_max: 40
+                      - id: ast_0000000000000003
+                        name: Evening reader at home
+                        category: assistant
+                        steps: [analysis, digest]
+                        created_at: "2026-10-14T10:30:00.000Z"
+                        last_used_at: "2026-12-20T08:00:03.000Z"
+                        notifications: false
+                        this_device: false
+                        name_max: 60
 
   /v1/devices/me:
     get:
@@ -639,7 +688,8 @@ paths:
         For an entry that is a key (`key_id`): a new name is the key's new name too, as `renameKey` gives it. The
         name of a key made with `createKey` is held to the limit of a key's name, `key_name_max_chars`: a longer
         one is 400 `bad_request`. A device keeps the limit its name has had, 60 characters, also while it is
-        listed as a key. For a
+        listed as a key. Which of the two holds for an entry, the entry says itself: `Device.name_max` is the
+        limit this operation holds its name to. For a
         key made with `createKey`, a `tier` other than the one its entry has is 400 `bad_request`: the kind of
         such a key cannot be changed. A device is not held to that: its tier is raised and lowered as before.
         While it has the save tier it is listed as a `writer` key (`listKeys`); raised to the read or the manage
@@ -2023,6 +2073,19 @@ paths:
         it fails. The same bytes asked for again once there is room are answered `upload`, or
         `stored` when the bytes are still there.
 
+        The upload itself is one request: PUT the bytes to `upload_url`. When it went through, the
+        answer is 204 with no body, and no other answer says so: a client takes 204 alone as an
+        upload that went through, and takes any other 2xx as an answer this service did not give.
+        Whether the bytes have arrived is not told by this answer; that is judged by
+        `POST /v1/assets/{id}/complete`.
+
+        Where uploads go, and what an upload that went through is answered with, never change
+        quietly: either change breaks the clients already released that go by the paragraph
+        above. Should uploads ever go somewhere else, this contract first gets a new field by
+        which a client can tell where its upload goes, then the browser extension, and whichever
+        other client goes by the 204, brings out a release that reads it, and only after that
+        does the place change.
+
         What counts towards the quota is what the user can still see: every stored file that an
         item the user still has, or a note, refers to, and every stored file nothing refers to yet
         (uploaded, waiting for its item). A file counts once, however many items and notes refer
@@ -2065,7 +2128,7 @@ paths:
                 properties:
                   asset_id: { type: string }
                   status: { type: string, enum: [stored, upload, over_quota] }
-                  upload_url: { type: string, format: uri, description: "PUT the bytes here within 10 minutes, with the same length and type." }
+                  upload_url: { type: string, format: uri, description: "PUT the bytes here within 10 minutes, with the same length and type. A PUT that went through is answered 204 with no body." }
                   expires_at: { type: string, format: date-time }
         "413": { $ref: "#/components/responses/Error" }
         "415": { $ref: "#/components/responses/Error" }
@@ -3210,10 +3273,22 @@ components:
 
     Device:
       type: object
-      required: [id, name, category, created_at]
+      required: [id, name, category, created_at, name_max]
       properties:
         id: { type: string }
         name: { type: string }
+        name_max:
+          type: integer
+          minimum: 1
+          description: >
+            The most characters the name of this entry may have: `updateDevice` answers a longer one with 400
+            `bad_request`. The core says it for each entry, by the rule that entry is held to. For an entry that is
+            a key made with `createKey`, which is the entry of a `writer` key and the assistant that stands for an
+            `analyzer` key, it is `key_name_max_chars`. For every other entry it is 60, the limit a device's name
+            has had: a device, also while it is listed as a key, and an assistant that is not a key. A page limits
+            the field in which the entry is renamed to this number and does not work out for itself which sort of
+            entry it has. The limits themselves are the ones that held before this field: it only says them. A
+            client that does not read it goes on as before.
         category: { type: string, enum: [client, assistant] }
         client: { $ref: "#/components/schemas/ClientKind" }
         tier: { $ref: "#/components/schemas/Tier" }

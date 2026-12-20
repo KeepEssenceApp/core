@@ -13,6 +13,7 @@ import {
   getUser,
   isSuspended,
   listAssistants,
+  nameMax,
   revokeAssistant,
   tierRank,
   userView,
@@ -150,12 +151,12 @@ export const denyDeviceCode: Handler = async (cx) => {
  * client, under the id of the key. A client that knows nothing of keys still shows it and can revoke it.
  */
 function keyEntry(k: KeyRow) {
-  return { id: k.id, name: k.name, category: "client" as const, tier: "save" as const, created_at: iso(k.created_at), last_used_at: iso(k.last_used_at), notifications: false, this_device: false, key_id: k.id };
+  return { id: k.id, name: k.name, name_max: nameMax(true), category: "client" as const, tier: "save" as const, created_at: iso(k.created_at), last_used_at: iso(k.last_used_at), notifications: false, this_device: false, key_id: k.id };
 }
 
 /** The assistant that stands for an `analyzer` key, as its entry: under the key's name, with the id of the key. */
 function keyAssistantEntry(a: AssistantRow, k: KeyRow) {
-  return { ...assistantDeviceView(a), name: k.name, last_used_at: iso(k.last_used_at), key_id: k.id };
+  return { ...assistantDeviceView(a), name: k.name, name_max: nameMax(true), last_used_at: iso(k.last_used_at), key_id: k.id };
 }
 
 /** The key the user made that an id names among the devices: by its own id (`writer`) or by its assistant's. */
