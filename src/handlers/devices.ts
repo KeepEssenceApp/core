@@ -50,6 +50,9 @@ interface CodeRow {
 
 export const createDeviceCode: Handler = async (cx) => {
   await rateLimit(cx.env, `device-code:${await ipKey(cx.env, cx.request)}`, num(cx.env.PUBLIC_RATE_PER_10_MIN, 30), 10 * MINUTE);
+  // The name the device asks with is the name it gets when the code is approved with no other: one of nothing but
+  // blanks is refused, and no code is made (core#209).
+  const name = givenName(cx.body.device_name);
   const code = newCode();
   const pollSecret = "kp_" + randomToken(32);
   // A first-time user of the shortcut signs in before approving, and that takes longer than a code lasts
@@ -60,7 +63,7 @@ export const createDeviceCode: Handler = async (cx) => {
     `INSERT INTO device_codes (code_hash, poll_secret_hash, device_name, client, requested_tier, status, expires_at, created_at)
      VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)`,
   )
-    .bind(await codeHash(code), await sha256Hex(pollSecret), cx.body.device_name.trim(), cx.body.client, cx.body.requested_tier, expires, now())
+    .bind(await codeHash(code), await sha256Hex(pollSecret), name, cx.body.client, cx.body.requested_tier, expires, now())
     .run();
   const app = cx.env.APP_ORIGIN || cx.origin;
   return ok({ code, poll_secret: pollSecret, expires_at: iso(expires), approve_url: `${app}/approve?code=${encodeURIComponent(code)}` }, 201);
@@ -125,10 +128,12 @@ export const approveDeviceCode: Handler = async (cx) => {
   if (tierRank(tier) > tierRank(row.requested_tier)) {
     throw err("bad_request", "权限可以调低，不能调到比对方请求的高。", "The tier may be lowered, never raised above what was requested.");
   }
+  // With no name given the device keeps the name it asked with. A name given here is held like any first name: one
+  // of nothing but blanks (or of nothing) is refused, before the code is taken, so the code stays pending (core#209).
+  const name = cx.body.device_name === undefined ? row.device_name : givenName(cx.body.device_name);
   // Single use: only the request that flips the code from pending may create the device.
   const taken = await cx.env.DB.prepare("UPDATE device_codes SET status = 'approving' WHERE code_hash = ? AND status = 'pending'").bind(row.code_hash).run();
   if (taken.meta.changes === 0) throw err("gone");
-  const name = (cx.body.device_name ?? "").trim() || row.device_name;
   const { device } = await createDevice(cx.env, cx.user!.id, name, row.client, tier, false);
   await cx.env.DB.prepare("UPDATE device_codes SET status = 'approved', user_id = ?, device_id = ? WHERE code_hash = ?")
     .bind(cx.user!.id, device.id, row.code_hash)

@@ -192,9 +192,10 @@ export function nameMax(madeKey: boolean): number {
 }
 
 /**
- * The name a rename gives a device or an assistant that is not a key: its ends trimmed, and something left. How long
+ * The name a device is given when it is made (signing in, asking for a short code, approving one with a name), and
+ * the name a rename gives a device or an assistant that is not a key: its ends trimmed, and something left. How long
  * it may be is not asked here: the body of the operation was held against the contract with the ends already trimmed
- * (`RENAMES` in `app.ts`). A key the user made goes through the same three steps in `renameMadeKey`, and a row of
+ * (`NAMED` in `app.ts`). A key the user made goes through the same three steps in `renameMadeKey`, and a row of
  * devices in `renameDeviceGroup`.
  */
 export function givenName(raw: string): string {

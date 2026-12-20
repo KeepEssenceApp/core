@@ -6,7 +6,7 @@ import { err, type Lang } from "../errors";
 import { validTimezone } from "../time";
 import { ok, type Handler } from "../types";
 import { safeEqual, sha256Hex } from "../util";
-import { createDevice, createUser, deviceView, userView } from "../services/accounts";
+import { createDevice, createUser, deviceView, givenName, userView } from "../services/accounts";
 import { ipKey, rateLimit } from "../services/guard";
 import type { DeviceRow, UserRow } from "../types";
 import { revokeDeviceStatements } from "./keys";
@@ -127,6 +127,9 @@ export const requestLoginCode: Handler = async (cx) => {
 export const signIn: Handler = async (cx) => {
   const env = cx.env;
   await rateLimit(env, `sign-in:${await ipKey(env, cx.request)}`, num(env.PUBLIC_RATE_PER_10_MIN, 30), 10 * MINUTE);
+  // The device is given its name here. One of nothing but blanks is refused before the code is looked at, so the
+  // code is not used up and no account is made: the same code signs in with a name (core#209).
+  const deviceName = givenName(cx.body.device_name);
   const email = normalEmail(cx.body.email);
   const wrong = err("unauthorized", "验证码不对，或已经失效。", "The code is wrong or no longer valid.");
   const row = await env.DB.prepare("SELECT * FROM login_codes WHERE email = ?")
@@ -146,7 +149,7 @@ export const signIn: Handler = async (cx) => {
   const lang: Lang = row.lang === "zh" || row.lang === "en" ? row.lang : cx.lang;
   if (!user) user = await createUser(env, email, validTimezone(cx.body.timezone) ? cx.body.timezone : "UTC", lang);
   // Whoever proves the email address owns the account: the device gets the manage tier.
-  const { device, credential } = await createDevice(env, user.id, cx.body.device_name.trim(), cx.body.client, "manage", true);
+  const { device, credential } = await createDevice(env, user.id, deviceName, cx.body.client, "manage", true);
   // The same browser signing in again (core#186): the device its earlier credential belongs to goes in the same
   // step, so that it leaves no row behind for every time it signed in. Only a device of this user, whether its
   // credential still works or stopped working by idleness. Any other value is passed over, and the answer does not
