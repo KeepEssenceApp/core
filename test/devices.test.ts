@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { advance, DAY, MINUTE, now } from "../src/clock";
 import { runHourly } from "../src/cron";
-import { call, connectDevice, db, loginCode, makeEnv, signIn, TZ } from "./helpers";
+import { beforeStatement, call, connectDevice, db, loginCode, makeEnv, signIn, TZ } from "./helpers";
 
 const ask = (env: any, tier = "read") => call(env, "POST", "/v1/device-codes", { body: { device_name: "Reader", client: "eink", requested_tier: tier } });
 
@@ -354,20 +354,75 @@ describe("K2 short codes", () => {
     expect((await call(env, "GET", "/v1/devices", { token: ann.token })).json.devices.map((d: any) => d.id)).toEqual([ann.deviceId]);
   });
 
-  it("K2 short codes: a code left at approving answers 410 to the poll and to a second approval, and goes after a day", async () => {
+  it("K2 short codes: a code left at approving answers the poll as one that still waits until it expires and 410 after, 410 to a second approval, and goes after a day", async () => {
     const env = makeEnv();
     const ann = await signIn(env);
     const stuck = (await ask(env)).json;
     await env.DB.prepare("UPDATE device_codes SET status = 'approving'").run();
-    expect((await call(env, "GET", `/v1/device-codes/${stuck.code}`, { token: stuck.poll_secret })).status).toBe(410);
+    // A code half-way through its approval answers the poll as one that still waits (core#202).
+    expect((await call(env, "GET", `/v1/device-codes/${stuck.code}`, { token: stuck.poll_secret })).json).toEqual({ status: "pending" });
     expect((await call(env, "POST", `/v1/device-codes/${stuck.code}/approve`, { token: ann.token, body: {} })).status).toBe(410);
     // Still there just before the day is over, gone just after: it does not get the 30 days of an approved code.
     advance(DAY);
     await runHourly(env);
     expect(await db(env, "SELECT status FROM device_codes")).toEqual([{ status: "approving" }]);
+    // Expired by now, and the row is still there: the poll answers 410, as for a waiting code that expired.
+    expect((await call(env, "GET", `/v1/device-codes/${stuck.code}`, { token: stuck.poll_secret })).status).toBe(410);
     advance(11 * MINUTE);
     await runHourly(env);
     expect(await db(env, "SELECT status FROM device_codes")).toEqual([]);
+  });
+
+  describe("a poll that arrives while the code is being approved (core#202)", () => {
+    // An approval takes the code (`approving`), makes the device, then marks the code approved: three statements,
+    // one after the other. These are the two it runs with the code half-way.
+    const HALF_WAY = [
+      ["before the device is made", /^INSERT INTO devices /],
+      ["after the device is made and before the code is marked approved", /^UPDATE device_codes SET status = 'approved'/],
+    ] as const;
+
+    for (const [where, statement] of HALF_WAY) {
+      it(`core#202: a poll in the middle of the approval, ${where}, is told to keep waiting, not 410; the next poll gets the credential`, async () => {
+        const env = makeEnv();
+        const ann = await signIn(env);
+        const { code, poll_secret } = (await ask(env)).json;
+        const poll = () => call(env, "GET", `/v1/device-codes/${code}`, { token: poll_secret });
+        // The waiting client asks while the approval is under way: the real approval, held just before that statement.
+        const during: unknown[] = [];
+        const meanwhile = beforeStatement(env, statement, async () => {
+          const [row] = await db(env, "SELECT status FROM device_codes");
+          const answer = await poll();
+          during.push([row.status, answer.status, answer.json]);
+        });
+        const approved = await call(meanwhile, "POST", `/v1/device-codes/${code}/approve`, { token: ann.token, body: {} });
+        expect(approved.status).toBe(200);
+        // It asked once, the code was half-way, and it was answered as a code that still waits.
+        expect(during).toEqual([["approving", 200, { status: "pending" }]]);
+        // Asking did not disturb the approval: the next poll collects the credential of the device that was made, once.
+        const got = await poll();
+        expect(got.json.status).toBe("approved");
+        expect(got.json.grant.device.id).toBe(approved.json.id);
+        expect((await call(env, "GET", "/v1/devices/me", { token: got.json.grant.credential })).status).toBe(200);
+        expect((await poll()).status).toBe(410);
+        expect(await db(env, "SELECT status FROM device_codes")).toEqual([{ status: "used" }]);
+      });
+    }
+
+    it("core#202: a code half-way answers as a waiting code does, no longer than one: only with the poll_secret, and 410 once it has expired", async () => {
+      const env = makeEnv();
+      const waiting = (await ask(env)).json;
+      const poll = (token = waiting.poll_secret) => call(env, "GET", `/v1/device-codes/${waiting.code}`, { token });
+      await env.DB.prepare("UPDATE device_codes SET status = 'approving'").run();
+      expect((await poll("kp_wrong")).status).toBe(401);
+      // One second before the code expires it still waits; from the moment it expires it is gone.
+      advance(10 * MINUTE - 1000);
+      expect((await poll()).json).toEqual({ status: "pending" });
+      advance(1000);
+      const late = await poll();
+      expect(`${late.status} ${late.json.error?.code}`).toBe("410 gone");
+      // Asking wrote nothing on the row.
+      expect(await db(env, "SELECT status, user_id, device_id FROM device_codes")).toEqual([{ status: "approving", user_id: null, device_id: null }]);
+    });
   });
 });
 

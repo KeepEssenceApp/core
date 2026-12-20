@@ -252,6 +252,40 @@ export function watchedDb(env: Env, beforeBatch?: () => Promise<void>): { env: E
   return { env: { ...env, DB }, seen };
 }
 
+/**
+ * The same environment with one statement held back: `before` runs once, just before the first statement whose text
+ * `statement` matches is run. That is where another request lands that arrives between two writes of a request
+ * which hands its statements to the database one at a time, where `watchedDb` has no batch to wait for. Only for a
+ * statement that is run on its own (`run`, `first`, `all`, `raw`), not for one that is put into a batch.
+ */
+export function beforeStatement(env: Env, statement: RegExp, before: () => Promise<void>): Env {
+  let waiting: (() => Promise<void>) | undefined = before;
+  const real = env.DB as any;
+  /** The prepared statement, running the hook before it runs itself; bound, it is such a statement again. */
+  const held = (prepared: any): any =>
+    new Proxy(prepared, {
+      get(target, prop) {
+        const value = target[prop];
+        if (typeof value !== "function") return value;
+        if (prop === "bind") return (...values: unknown[]) => held(target.bind(...values));
+        return async (...args: unknown[]) => {
+          const hook = waiting;
+          waiting = undefined;
+          if (hook) await hook();
+          return target[prop](...args);
+        };
+      },
+    });
+  const DB = new Proxy(real, {
+    get(target, prop) {
+      if (prop === "prepare") return (sql: string) => (statement.test(sql) ? held(target.prepare(sql)) : target.prepare(sql));
+      const value = target[prop];
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  }) as D1Database;
+  return { ...env, DB };
+}
+
 export async function db(env: Env, sql: string, ...binds: unknown[]): Promise<any[]> {
   return (await env.DB.prepare(sql).bind(...binds).all()).results;
 }
