@@ -472,16 +472,27 @@ describe("K19 connect credential: the fallback for an assistant that can only be
     const annsBot = await created(env, ann, { ...CHAT, name: "Ann's bot" });
     const bobsBot = await created(env, bob, { ...CHAT, name: "Bob's bot" });
 
-    // Each credential lists its own account's item and nothing of the other. The word of the other account is
-    // looked for with the space it has before it in the title and in the text: the list holds the id of the item,
-    // and sixteen characters drawn from sixty-four spell "tea" about once in 18,700 ids, never " tea" (core#208).
+    // Each credential lists its own account's item and nothing of the other. The list holds the id of the item,
+    // and sixteen characters drawn from sixty-four spell "tea" about once in 18,700 ids, so the list is looked
+    // through without the ids that are in the database, whichever table holds them. Only a whole run of id
+    // characters that is one of these ids is left out: anything else stays in, however much it looks like an id
+    // (core#208).
+    const ids = new Set<string>();
+    for (const { name } of await db(env, "SELECT name FROM sqlite_master WHERE type = 'table'")) {
+      if (/^(sqlite_|_cf_|d1_)/i.test(name)) continue;
+      const rows = await db(env, `SELECT id FROM "${name}"`).catch(() => []); // a table without an id column
+      for (const row of rows) if (typeof row.id === "string") ids.add(row.id);
+    }
+    expect([ids.has(annsItem), ids.has(bobsItem)]).toEqual([true, true]);
+    const withoutIds = (text: string) => text.replace(/[\w-]+/g, (run) => (ids.has(run) ? "" : run));
+    expect(withoutIds(`{"item_id":"${annsItem}","title":"itm_tea_is_no_id"}`)).toBe('{"item_id":"","title":"itm_tea_is_no_id"}');
     for (const [bot, own, other, word] of [
-      [annsBot, annsItem, bobsItem, " coffee"],
-      [bobsBot, bobsItem, annsItem, " tea"],
+      [annsBot, annsItem, bobsItem, "coffee"],
+      [bobsBot, bobsItem, annsItem, "tea"],
     ] as [typeof annsBot, string, string, string][]) {
       const list = await tool(env, bot.credential, "list_deep_dive_candidates");
       expect(list.data.candidates.map((c: any) => c.item_id)).toEqual([own]);
-      expect(JSON.stringify(list.data)).not.toContain(word);
+      expect(withoutIds(JSON.stringify(list.data))).not.toContain(word);
       expect((await tool(env, bot.credential, "get_context", { id: own, for: "deep_dive" })).isError).toBe(false);
       expect((await tool(env, bot.credential, "get_context", { id: other, for: "deep_dive" })).status).toBe(404);
       expect((await call(env, "GET", `/v1/assistant/items/${other}/context?for=deep_dive`, { token: bot.credential })).status).toBe(404);
