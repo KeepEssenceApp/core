@@ -178,8 +178,8 @@ export const listDevices: Handler = async (cx) => {
   const ofAssistant = new Map(made.filter((k) => k.assistant_id !== null).map((k) => [k.assistant_id, k]));
   return ok({
     devices: [
-      // A device with the save tier is listed as a key (`listKeys`), and is here as the device it is.
-      ...(devices.results as DeviceRow[]).filter(deviceIsLive).map((d) => ({ ...deviceView(d, cx.device!.id, withPush.has(d.id)), ...(d.tier === "save" ? { key_id: d.id } : {}) })),
+      // A device with the save tier is listed as a key (`listKeys`), and is here as the device it is: its view says so.
+      ...(devices.results as DeviceRow[]).filter(deviceIsLive).map((d) => deviceView(d, cx.device!.id, withPush.has(d.id))),
       ...made.filter((k) => k.kind === "writer").map(keyEntry),
       ...assistants.map((a) => (ofAssistant.has(a.id) ? keyAssistantEntry(a, ofAssistant.get(a.id)!) : assistantDeviceView(a))),
     ],
@@ -276,7 +276,7 @@ export const updateDevice: Handler = async (cx) => {
   if (device.tier === "save") {
     await cx.env.DB.prepare("DELETE FROM push_targets WHERE device_id = ? AND user_id = ?").bind(device.id, cx.user!.id).run();
   }
-  return ok({ ...deviceView(device, cx.device!.id, false), ...(device.tier === "save" ? { key_id: device.id } : {}) });
+  return ok(deviceView(device, cx.device!.id, false));
 };
 
 export const revokeDevice: Handler = async (cx) => {

@@ -203,6 +203,8 @@ export function deviceView(d: DeviceRow, thisDeviceId: string | null, notificati
     last_used_at: iso(d.last_used_at),
     notifications,
     this_device: d.id === thisDeviceId,
+    // A device with the save tier is listed as a `writer` key under its own id (`listKeys`); any other is no key.
+    key_id: d.tier === "save" ? d.id : null,
     last_save: lastSaveView(d),
     last_failed: lastFailedView(d),
   };
@@ -219,6 +221,8 @@ export function assistantDeviceView(a: AssistantRow) {
     last_used_at: iso(a.last_seen_at),
     notifications: false,
     this_device: false,
+    // No key, unless it stands for an `analyzer` key: the entry of that one names the key (`keyAssistantEntry`).
+    key_id: null as string | null,
   };
 }
 

@@ -701,3 +701,12 @@ cto 在 core#147 复核后定的。`safeEqual`（`src/util.ts`）把两边各做
 - **`Device` 不只是列表里的一行。** 登录、短码轮询、批准短码、`getThisDevice`、`updateDevice` 回的也是它，契约里 `name_max` 是必有的，所以加在两个视图函数里，不是只在 `listDevices` 里拼。
 - **不是钥匙的助手，经 `updateDevice` 是 60，经 `updateAssistant` 是 40。** 两个口不一样是原来就有的，cto 在 spec#83 上定这一轮不改行为；`name_max` 说的是 `updateDevice` 这个口。要统一是另一张单的事，那时这一项说的数会自己跟着请求体走，除非给这种项另加一道检查（那就要让 `nameMax` 知道）。
 - **契约里的字段进了 `required`，`npm run gen` 可以一字不差。** 生成的文件只有请求那一边（路由、参数、请求体、上限、工具）；回应的 schema 和例子不在里面。所以「`gen` 无差别」不说明 core 回的和契约一致：拴住这件事的是拿契约副本现解析的用例，`test/keys-contract.test.ts`（K29，换了副本、core 还没带这个字段时它先红）和上面那份的最后一条。
+
+## 设备项的 `key_id`：不是钥匙的项带 `null`，不是不带（core#207）
+
+**现象。** 契约的 `Device.key_id` 写的是「是钥匙的项给钥匙的编号，别的项是 null」，core 原来对别的项干脆不带这个字段，而且只在列表和改名的回应里才拼它：同一台只存入档的设备，在列表里带 `key_id`，在短码轮询、批准短码、`getThisDevice` 里不带。
+
+**现在怎么做**（cto 在这张单上定的：六个回应一个样子）。`key_id` 在两个视图函数里定，不在各个回应里拼：`deviceView` 对只存入档的设备给它自己的编号（它就是一把存入钥匙），别的档给 `null`；`assistantDeviceView` 给 `null`，解读钥匙的那只助手由 `keyAssistantEntry` 换成钥匙的编号。登录、短码轮询、批准短码、`getThisDevice`、`listDevices`、`updateDevice` 回的都是这两个视图，所以都带。
+
+- **别拿「有没有这个字段」来认是不是钥匙**，看它是不是 `null`。用例里也一样：`"key_id" in …` 这种断言守的是「不带」，不是「不是钥匙」。
+- 设备升到读档、管理档，`key_id` 变 `null`；降回只存入档，又是它自己的编号。用例在 `test/device-key-id-207.test.ts`。
