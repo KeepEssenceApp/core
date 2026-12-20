@@ -258,6 +258,16 @@ export const updateAssistant: Handler = async (cx) => {
     if (cx.body.name !== undefined && cx.body.name.trim() !== key.name) await renameMadeKey(cx.env, user, key, cx.body.name);
     return ok(assistantView(a, { key, status: "in_use" }));
   }
+  // The built-in assistant comes with the product and keeps the name it is stored under (core#212). That name given
+  // again, its ends trimmed, is not a rename. Any other one is refused here, before anything else in the request is
+  // looked at, so nothing of the request is made. A name with nothing left in it is not another name: it goes on to
+  // the rule every name is held to, below.
+  if (a.built_in && cx.body.name !== undefined) {
+    const asked = cx.body.name.trim();
+    if (asked && asked !== a.name) {
+      throw err("bad_request", "这是 KeepEssence 自带的助手，名字改不了。", "This assistant comes with KeepEssence. Its name can’t be changed.");
+    }
+  }
   const statements: D1PreparedStatement[] = [];
   if (cx.body.steps !== undefined) {
     const steps = [...new Set<Step>(cx.body.steps)];
