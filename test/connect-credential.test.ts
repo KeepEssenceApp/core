@@ -472,10 +472,12 @@ describe("K19 connect credential: the fallback for an assistant that can only be
     const annsBot = await created(env, ann, { ...CHAT, name: "Ann's bot" });
     const bobsBot = await created(env, bob, { ...CHAT, name: "Bob's bot" });
 
-    // Each credential lists its own account's item and nothing of the other.
+    // Each credential lists its own account's item and nothing of the other. The word of the other account is
+    // looked for with the space it has before it in the title and in the text: the list holds the id of the item,
+    // and sixteen characters drawn from sixty-four spell "tea" about once in 18,700 ids, never " tea" (core#208).
     for (const [bot, own, other, word] of [
-      [annsBot, annsItem, bobsItem, "coffee"],
-      [bobsBot, bobsItem, annsItem, "tea"],
+      [annsBot, annsItem, bobsItem, " coffee"],
+      [bobsBot, bobsItem, annsItem, " tea"],
     ] as [typeof annsBot, string, string, string][]) {
       const list = await tool(env, bot.credential, "list_deep_dive_candidates");
       expect(list.data.candidates.map((c: any) => c.item_id)).toEqual([own]);

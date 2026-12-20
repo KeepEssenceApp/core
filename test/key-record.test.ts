@@ -18,6 +18,27 @@ const used = async (env: Env, user: Session, id: string) => {
 };
 const T = "2026-11-24T04:00:00.000Z";
 
+/** A value that is an id and nothing else: a prefix, then the sixteen characters an id is made of. */
+const AN_ID = /^[a-z]+_[A-Za-z0-9_-]{16}$/;
+
+/**
+ * Where rows of the record hold one of the words: `column: word` for each place. The name and the value of every
+ * column are looked through, but for one sort of value: what a column of ids holds when it is an id and nothing
+ * else. Sixteen characters drawn from sixty-four spell a given word of three letters about once in 18,700 ids, and
+ * an id that does is not the word kept (core#208).
+ */
+function wordsIn(rows: Record<string, unknown>[], words: string[]): string[] {
+  const found: string[] = [];
+  for (const row of rows) {
+    for (const [column, value] of Object.entries(row)) {
+      const anId = /(^|_)id$/.test(column) && typeof value === "string" && AN_ID.test(value);
+      const text = anId || value === null ? column : `${column} ${String(value)}`;
+      for (const word of words) if (text.includes(word)) found.push(`${column}: ${word}`);
+    }
+  }
+  return found;
+}
+
 describe("K33 the record of a key's use", () => {
   it("K33 record: reading is merged by day, action and caller; a change is a line of its own with the item", async () => {
     const env = makeEnv();
@@ -61,10 +82,27 @@ describe("K33 the record of a key's use", () => {
     expect(rest.next_cursor).toBeNull();
     // The record holds no address, no text and no file of an item: the title is read from the item when it is shown.
     const kept = [...(await db(env, "SELECT * FROM key_activity")), ...(await db(env, "SELECT * FROM key_activity_daily"))];
-    expect(JSON.stringify(kept)).not.toContain("Tea");
-    expect(JSON.stringify(kept)).not.toContain("thought");
+    expect(wordsIn(kept, ["Tea", "thought"])).toEqual([]);
     await call(env, "DELETE", `/v1/items/${id}`, { token: ann.token });
     expect((await record(env, ann, analyzer.id)).entries.filter((e: any) => e.type === "single").map((e: any) => [e.item_id, e.title])).toEqual([[id, null], [id, null]]);
+  });
+
+  it("K33 record: the look for an item's words in the record passes over an id that spells one, and over nothing else", () => {
+    // The first id is one the core made: with it the look at the rows as one text was red.
+    const row = { id: "kal_P-yeZag4j4TeaJXr", user_id: "usr_AAAAthoughtAAAAA", key_id: "key_AAAAAAAAAAAAAAAA", at: 1, action: "edit", client: null, item_id: "itm_TeaTeaTeaTeaTeaT", title: null, expires_at: 2 };
+    expect(JSON.stringify([row])).toContain("Tea");
+    expect(JSON.stringify([row])).toContain("thought");
+    expect(wordsIn([row], ["Tea", "thought"])).toEqual([]);
+    // Anywhere else a word is found: the title, the caller, a number, the name of a column.
+    expect(wordsIn([{ ...row, title: "Tea" }], ["Tea", "thought"])).toEqual(["title: Tea"]);
+    expect(wordsIn([{ ...row, client: "A thought/1.0" }], ["Tea", "thought"])).toEqual(["client: thought"]);
+    expect(wordsIn([{ ...row, at: 42 }], ["42"])).toEqual(["at: 42"]);
+    expect(wordsIn([row], ["expires"])).toEqual(["expires_at: expires"]);
+    // And in a column of ids, as soon as what it holds is not an id and nothing else.
+    expect(wordsIn([{ ...row, item_id: "Tea" }], ["Tea", "thought"])).toEqual(["item_id: Tea"]);
+    expect(wordsIn([{ ...row, id: "kal_Tea" }], ["Tea", "thought"])).toEqual(["id: Tea"]);
+    expect(wordsIn([{ ...row, item_id: "itm_TeaTeaTeaTeaTeaT, a thought" }], ["Tea", "thought"])).toEqual(["item_id: Tea", "item_id: thought"]);
+    expect(wordsIn([{ ...row, user_id: "Tea_AAAAthoughtAAAAA" }], ["Tea", "thought"])).toEqual(["user_id: Tea", "user_id: thought"]);
   });
 
   it("K33 record: a call that is refused or answered with an error leaves no line and is not a use", async () => {
