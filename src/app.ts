@@ -122,12 +122,10 @@ const PRECHECKS: Record<string, (body: Record<string, any>) => void> = {
 
 /**
  * The operations that give something a name, another one (core#207) or its first (core#209), and the field of the
- * body that carries it. The ends of the name are trimmed before the body is held against the contract, so that the
- * limit holds the name that is kept and not the blanks around it: a name of exactly the limit with a blank after it
- * is taken. A name of nothing but blanks is left as it came: its handler refuses it, in the words that handler has
- * for a missing name.
+ * body that carries it; `registerClient` is the name a client gives itself (core#211). The name is looked at before
+ * the body is held against the contract, by `givenNameHeld` below.
  */
-const NAMED = new Map<string, "name" | "device_name">([
+const NAMED = new Map<string, "name" | "device_name" | "client_name">([
   ["updateDevice", "name"],
   ["updateAssistant", "name"],
   ["renameKey", "name"],
@@ -138,13 +136,53 @@ const NAMED = new Map<string, "name" | "device_name">([
   ["createKey", "name"],
   ["createConnectCredential", "name"],
   ["decideAuthorizationRequest", "name"],
+  ["registerClient", "client_name"],
 ]);
 
-function trimGivenName(cx: Cx): void {
+/**
+ * Nothing to see: nothing is left once the blanks and the format characters (Unicode Cf: the zero width space and
+ * joiner, the word joiner, the soft hyphen, ...) are taken out of it, wherever they stand.
+ */
+const NOTHING_TO_SEE = /^[\s\p{Cf}]*$/u;
+/** A control character (Unicode Cc: NUL, a tab, a newline, U+0085, ...), or a surrogate that is not half of a pair. */
+const NOT_IN_A_NAME = /[\p{Cc}\p{Cs}]/u;
+/** The words a name with such a character in it is refused in: the person sees them, and cannot see the character. */
+const NOT_IN_A_NAME_WORDS = {
+  zh: "名字里有不能用的字，可能是看不见的。把名字重新打一遍再试。",
+  en: "That name has a character that can’t be used. It may be invisible. Type the name again.",
+};
+
+/**
+ * One rule for a name, whichever operation of `NAMED` gives it, in this order (core#207, core#209, core#211):
+ *   1. A name with nothing to see in it, however long it is, is an empty name. One blank is put in its place, which
+ *      gets past the lengths of the body, and the handler refuses it in the words that handler has for a missing
+ *      name. An empty string is left as it came: the body says whether the field may be empty.
+ *   2. The blanks at its two ends are taken off. Nothing else is taken out of a name: format characters beside
+ *      something to see are kept where they stand (an emoji is joined with them).
+ *   3. A name with a control character in it (a name is one line: a tab or a newline inside it is one too), or with
+ *      a surrogate that is not half of a pair (the database would keep U+FFFD in its place), is refused here.
+ *   4. What is left goes on to the body of the operation, where its length is counted in characters. The limit holds
+ *      the name that is kept and not the blanks around it: a name of exactly the limit with a blank after it is taken.
+ * The name a client gives itself when it registers is not asked for, and a client must not fail to register over it:
+ * one that is empty by 1 or would be refused by 3 is left out, and the client registers without a name.
+ */
+function givenNameHeld(cx: Cx): void {
   const field = NAMED.get(cx.op.operationId);
   if (!field || typeof cx.body[field] !== "string") return;
-  const name = cx.body[field].trim();
-  if (name) cx.body[field] = name;
+  const given: string = cx.body[field];
+  const optional = cx.op.operationId === "registerClient";
+  if (NOTHING_TO_SEE.test(given)) {
+    if (optional) delete cx.body[field];
+    else if (given) cx.body[field] = " ";
+    return;
+  }
+  const name = given.trim();
+  if (NOT_IN_A_NAME.test(name)) {
+    if (!optional) throw new ApiError("bad_request", NOT_IN_A_NAME_WORDS);
+    delete cx.body[field];
+    return;
+  }
+  cx.body[field] = name;
 }
 
 /**
@@ -173,7 +211,7 @@ async function noteRefusedEarly(cx: Cx, e: unknown): Promise<void> {
 async function checked(cx: Cx, handler: Handler): Promise<Result | Response> {
   try {
     PRECHECKS[cx.op.operationId]?.(cx.body);
-    trimGivenName(cx);
+    givenNameHeld(cx);
     if (cx.op.body && cx.op.operationId !== "assistantEndpoint") assertValid(cx.body, cx.op.body, cx.op.operationId === "submitResult" ? "invalid_result" : "bad_request");
   } catch (e) {
     await noteRefusedEarly(cx, e);
