@@ -100,6 +100,16 @@ export function signature(names: Names, id: string | null, submittedByUser = fal
   return { id: id ?? "", name: (id && names.get(id)) || "", ...(submittedByUser ? { submitted_by_user: true } : {}) };
 }
 
+/**
+ * The language an item with no title of its own is given its title in, by who reads those words (core#232). Handed
+ * back on the spot to whoever sent the request: the language of that request, which the caller passes. Stored for
+ * the user to read later, or made where there is no request at all (the built-in assistant's rounds in the minute
+ * job): the language of the account, and the caller passes none.
+ */
+export function titleLang(user: Pick<UserRow, "lang">, request: Lang | undefined): Lang {
+  return request ?? user.lang;
+}
+
 export function displayTitle(row: { title: string; content_unavailable: number; kind: string }, lang: Lang): string {
   if (row.title) return row.title;
   if (row.content_unavailable) return sharedText("content_unavailable", lang);

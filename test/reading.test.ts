@@ -86,9 +86,11 @@ describe("K13 user actions", () => {
     expect(r.json).toEqual({ assistant: { id: chat.assistantId, name: "Talker" }, opening_line: "Deep dive into this item: Tea and water", open_url: null, entry: null });
     expect(r.text).not.toContain("stays in the core");
     const zh = await call(env, "POST", "/v1/deep-dive-requests", { token: ann.token, body: { item_id: id, assistant_id: chat.assistantId }, headers: { "accept-language": "zh" } });
-    expect(zh.json.opening_line).toBe("Deep dive into this item: Tea and water"); // the line follows the user's language setting
+    // The line is read on the device that asked: it follows the language of that request, not the user's language setting (core#232).
+    expect(zh.json.opening_line).toBe("深挖这一条：Tea and water");
     await call(env, "PATCH", "/v1/settings", { token: ann.token, body: { lang: "zh" } });
-    expect((await call(env, "POST", "/v1/deep-dive-requests", { token: ann.token, body: { item_id: id } })).json.opening_line).toBe("深挖这一条：Tea and water");
+    // The helper `call` names English in every request it sends: so does this one, whatever the setting is now.
+    expect((await call(env, "POST", "/v1/deep-dive-requests", { token: ann.token, body: { item_id: id } })).json.opening_line).toBe("Deep dive into this item: Tea and water");
   });
 
   it("K13 actions: pasting the result back makes a note signed by the assistant, marked as handed in by the user, and the item leaves the queue", async () => {

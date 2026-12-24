@@ -9,7 +9,7 @@
 import { fileBlock, LANG_NAME, shownText } from "./builtin";
 import { now } from "./clock";
 import { num, type Env } from "./env";
-import { err } from "./errors";
+import { err, type Lang } from "./errors";
 import { builtinActor } from "./services/accounts";
 import { signedFileUrl } from "./services/assets";
 import { displayTitle, fileOfItem, liveItem } from "./services/items";
@@ -220,8 +220,9 @@ export interface ThreadAsk {
 /**
  * One question of a conversation about one item, answered by the user's built-in assistant with the model and the
  * effort its analysis uses. `history` is the answered turns before it, oldest first: a question, its answer, …
+ * `lang` is the language of the request that asks: an item with no title of its own is named to the model in it (core#232).
  */
-export async function askAboutItem(env: Env, user: UserRow, itemId: string, question: string, history: Turn[], origin: string, thread: ThreadAsk): Promise<AskResult> {
+export async function askAboutItem(env: Env, user: UserRow, itemId: string, question: string, history: Turn[], origin: string, lang: Lang, thread: ThreadAsk): Promise<AskResult> {
   const item = await liveItem(env, user.id, itemId);
   if (!item) throw err("not_found");
 
@@ -256,7 +257,7 @@ export async function askAboutItem(env: Env, user: UserRow, itemId: string, ques
   const context = {
     item: {
       kind: item.kind,
-      title: displayTitle(item, user.lang),
+      title: displayTitle(item, lang),
       site: item.site,
       url: item.url,
       // False: the model was given no text of the item (and no file), only its analysis, and is told to say so.
