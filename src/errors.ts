@@ -84,12 +84,30 @@ export function err(code: ErrorCode, zh?: string, en?: string): ApiError {
   return new ApiError(code, zh !== undefined && en !== undefined ? { zh, en } : undefined);
 }
 
+/**
+ * The language of a request (core#226; the contract's one rule, `info.description`). `Accept-Language` names zh or
+ * en: that one; when it names both, the one with the higher `q`, and of two with the same `q` the one listed first.
+ * It names neither, or there is none: `fallback`, which is the language of the account once it is known whose the
+ * request is, and English until then and for a request nobody is behind.
+ * A tag without `q` has 1. `q=0` says the language is not wanted, so that tag names nothing. A `q` that cannot be
+ * read counts as 1: the tag is there, and counts as it did while `q` was not read at all.
+ */
 export function pickLang(header: string | null | undefined, fallback: Lang = "en"): Lang {
   if (!header) return fallback;
+  let best: Lang | null = null;
+  let bestQ = 0;
   for (const part of header.split(",")) {
-    const tag = part.trim().toLowerCase();
-    if (tag.startsWith("zh")) return "zh";
-    if (tag.startsWith("en")) return "en";
+    const [tag, ...params] = part.split(";").map((s) => s.trim().toLowerCase());
+    const lang: Lang | null = tag!.startsWith("zh") ? "zh" : tag!.startsWith("en") ? "en" : null;
+    if (!lang) continue;
+    const given = params.find((p) => p.startsWith("q="));
+    const read = given === undefined ? 1 : Number(given.slice(2));
+    const q = Number.isFinite(read) && read >= 0 && read <= 1 && given !== "q=" ? read : 1;
+    // Strictly higher only: of two with the same `q` the one listed first stays.
+    if (q > bestQ) {
+      best = lang;
+      bestQ = q;
+    }
   }
-  return fallback;
+  return best ?? fallback;
 }
