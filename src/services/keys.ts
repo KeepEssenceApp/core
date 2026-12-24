@@ -286,11 +286,27 @@ export async function sealKey(env: Env, keyId: string, userId: string, text: str
   return { cipher: b64url(joined), version: master.version };
 }
 
+/** The master key a row's copy was encrypted under, when the row keeps a copy and that version is configured now. */
+function masterOf(env: Env, row: Pick<KeyRow, "cipher" | "cipher_version">): MasterKey | undefined {
+  if (!row.cipher || row.cipher_version === null) return undefined;
+  return masterKeys(env).find((k) => k.version === row.cipher_version);
+}
+
+/**
+ * Whether there is something to open a row's copy with: the row keeps a copy, and the master key of the version it
+ * was encrypted under is configured now. A copy whose version was taken out of the configuration stays in its row
+ * and opens no more (`openKey`, `reencryptKeyCopies`): the key goes on working and can only be replaced. This is
+ * what a list says of every key (`can_copy`), so nothing is decrypted to say it: the text of a key is brought back
+ * only when it is copied (`copyKey`), which asks the same of the same row before it opens it.
+ */
+export function copyHasMasterKey(env: Env, row: Pick<KeyRow, "cipher" | "cipher_version">): boolean {
+  return masterOf(env, row) !== undefined;
+}
+
 /** The key a row keeps a copy of. Null: no copy, no master key of its version, or a copy that does not open. */
 export async function openKey(env: Env, row: Pick<KeyRow, "id" | "user_id" | "cipher" | "cipher_version">): Promise<string | null> {
-  if (!row.cipher || row.cipher_version === null) return null;
-  const master = masterKeys(env).find((k) => k.version === row.cipher_version);
-  if (!master) return null;
+  const master = masterOf(env, row);
+  if (!master || !row.cipher) return null;
   try {
     const joined = fromB64url(row.cipher) as Uint8Array<ArrayBuffer>;
     const opened = await crypto.subtle.decrypt({ name: "AES-GCM", iv: joined.slice(0, 12), additionalData: boundTo(row.id, row.user_id) }, await aes(master), joined.slice(12));

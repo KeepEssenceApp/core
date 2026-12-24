@@ -18,11 +18,28 @@ export async function rateLimit(env: Env, key: string, limit: number, windowMs: 
   )
     .bind(key, win, (win + 1) * windowMs)
     .first<{ count: number }>();
-  if (row && row.count > limit) {
-    const e = said ? err("rate_limited", said.zh, said.en) : err("rate_limited");
-    e.headers["Retry-After"] = String(Math.max(1, Math.ceil(((win + 1) * windowMs - t) / 1000)));
-    throw e;
-  }
+  if (row && row.count > limit) throw tooMany(t, win, windowMs, said);
+}
+
+/**
+ * Looks whether the window of `key` is used up, and counts nothing: the same 429 as `rateLimit` gives when it is.
+ * For a limit that is to count only what is done, not what is asked (core#200): look here first, refuse what else
+ * there is to refuse, and count with `rateLimit` once the request goes on. On its own it holds nothing, two requests
+ * can look at the same moment; what holds the limit is the count of `rateLimit`, which counts and compares in one
+ * statement.
+ */
+export async function rateLimitSpent(env: Env, key: string, limit: number, windowMs: number, said?: Text): Promise<void> {
+  const t = now();
+  const win = Math.floor(t / windowMs);
+  const row = await env.DB.prepare("SELECT count FROM rate_limits WHERE key = ? AND win = ?").bind(key, win).first<{ count: number }>();
+  if (row && row.count >= limit) throw tooMany(t, win, windowMs, said);
+}
+
+/** The 429 of a window that is used up. `Retry-After`: the seconds until the next window begins. */
+function tooMany(t: number, win: number, windowMs: number, said?: Text): ApiError {
+  const e = said ? err("rate_limited", said.zh, said.en) : err("rate_limited");
+  e.headers["Retry-After"] = String(Math.max(1, Math.ceil(((win + 1) * windowMs - t) / 1000)));
+  return e;
 }
 
 /** A stable, non-reversible key for the caller's address. The address itself is never stored. */
