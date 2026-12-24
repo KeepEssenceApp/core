@@ -18,7 +18,10 @@ info:
       `message` is written for the user, in the language of the request.
     - A request has one language, zh or en, decided by one rule on every path, the assistant
       endpoint included. `Accept-Language` names zh or en: that one; when it names both, the one
-      with the higher `q` (a tag without `q` has 1, one with `q=0` is not named), and of two
+      with the higher `q` (a tag without `q` has 1; one with `q=0` is not named; a `q` is read
+      only as RFC 9110 writes a weight, `;q=` followed immediately by a number from 0 to 1 with
+      at most three decimals, as in `zh;q=0.9`, and a tag followed by anything else counts as
+      not written), and of two
       with the same `q` the one listed first. It names neither, or the request has none: the
       language of the account the request's credential belongs to, whichever credential it is
       (a device's, a key, an assistant's from the authorization server, a connect credential);

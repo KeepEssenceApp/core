@@ -1,6 +1,6 @@
 // Reading: digests, the deep-read queue, deep-dive requests, notes, status, calendar, counts, usage.
 import { DAY, now } from "../clock";
-import { err } from "../errors";
+import { err, type Lang } from "../errors";
 import { addDays, addMonths, daysInMonth, localDay, localParts } from "../time";
 import { NO_CONTENT, ok, type AssistantRow, type Cx, type Handler, type UserRow } from "../types";
 import { decodeCursor, encodeCursor, iso, parseJson } from "../util";
@@ -151,14 +151,18 @@ interface QueueJoined {
 const QUEUE_SQL = `SELECT q.*, i.title, i.kind, i.content_unavailable FROM deep_read_queue q
   JOIN items i ON i.id = q.item_id AND i.user_id = q.user_id WHERE q.user_id = ? AND i.archived_at IS NULL`;
 
-function queueView(q: QueueJoined, user: UserRow, names: Map<string, string>) {
+/**
+ * `lang` is the language of the request (`cx.lang`): an item with no title of its own is given its title in it, here
+ * as in the list of items (core#229). It was the account's language, which a request that names another does not ask for.
+ */
+function queueView(q: QueueJoined, user: UserRow, names: Map<string, string>, lang: Lang) {
   // Only what the core can see: waiting, being read, ready. `none` when nobody is set to read.
   const state =
     q.status === "ready" ? "ready" : !user.role_deep_read ? "none" : claimHeld(q) ? "reading" : "waiting";
   const report = q.status === "ready" ? parseJson<any>(q.report, null) : null;
   return {
     item_id: q.item_id,
-    title: displayTitle(q, user.lang),
+    title: displayTitle(q, lang),
     added_at: iso(q.added_at),
     deep_read: state,
     report: report ? { ...report, assistant: signature(names, q.assistant_id) } : null,
@@ -172,7 +176,7 @@ function queueView(q: QueueJoined, user: UserRow, names: Map<string, string>) {
 export const listQueue: Handler = async (cx) => {
   const rows = await cx.env.DB.prepare(`${QUEUE_SQL} ORDER BY q.added_at DESC LIMIT 200`).bind(cx.user!.id).all<QueueJoined>();
   const names = namesOf(await listAssistants(cx.env, cx.user!.id, true));
-  return ok({ entries: rows.results.map((q) => queueView(q, cx.user!, names)) });
+  return ok({ entries: rows.results.map((q) => queueView(q, cx.user!, names, cx.lang)) });
 };
 
 /** The queue row of one item with what the list joins to it, or nothing when the item is not in this user's queue. */
@@ -189,7 +193,7 @@ export const getQueueEntry: Handler = async (cx) => {
   const row = await queueRow(cx, cx.path.item_id);
   // Never added, taken out, another user's, or no such item: one answer for all four, so it tells nothing more.
   if (!row) throw err("not_found", "这一条不在深挖队列里。", "This item is not in the deep-dive queue.");
-  return ok(queueView(row, cx.user!, namesOf(await listAssistants(cx.env, cx.user!.id, true))));
+  return ok(queueView(row, cx.user!, namesOf(await listAssistants(cx.env, cx.user!.id, true)), cx.lang));
 };
 
 export const addToQueue: Handler = async (cx) => {
@@ -202,7 +206,7 @@ export const addToQueue: Handler = async (cx) => {
     cx.env.DB.prepare("UPDATE items SET queue_holds = 1 WHERE id = ? AND user_id = ?").bind(item.id, cx.user!.id),
   ]);
   const row = await queueRow(cx, item.id);
-  return ok(queueView(row!, cx.user!, namesOf(await listAssistants(cx.env, cx.user!.id, true))));
+  return ok(queueView(row!, cx.user!, namesOf(await listAssistants(cx.env, cx.user!.id, true)), cx.lang));
 };
 
 export const removeFromQueue: Handler = async (cx) => {
