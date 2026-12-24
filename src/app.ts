@@ -253,6 +253,17 @@ export function errorResponse(e: unknown, lang: Lang, request: Request): Respons
   return Response.json(err("server_error").body(lang), { status: 500 });
 }
 
+/**
+ * What a device is told when its permission is below what the operation asks for (core#220), in the words given
+ * for it: "Manage" is what the page of the devices calls that permission. It is said to a device only. A key that
+ * may not call an operation, and the gate of adding to the item just saved, keep the one sentence of the code: the
+ * caller there is not a device that another permission would let through.
+ */
+const DEVICE_MAY_NOT = {
+  zh: "这台设备没有做这件事的权限。在一台有「管理」权限的设备上再试。",
+  en: "This device isn’t allowed to do that. Try again on a device with Manage permission.",
+};
+
 /** A name that stands more than once in a query string or in a form. */
 function hasRepeatedName(params: URLSearchParams): boolean {
   const seen = new Set<string>();
@@ -322,7 +333,7 @@ async function run(op: ContractOperation, handler: Handler, env: Env, request: R
       cx.device = device;
       cx.user = user;
       if (!header) cx.lang = lang = user.lang;
-      if (!tierAllows(device.tier, op.tier ?? "manage")) throw err("forbidden");
+      if (!tierAllows(device.tier, op.tier ?? "manage")) throw err("forbidden", DEVICE_MAY_NOT.zh, DEVICE_MAY_NOT.en);
     } else if (op.auth === "assistant" && op.operationId !== "assistantEndpoint") {
       cx.assistant = await authAssistant(env, cx.bearer ?? null);
     }

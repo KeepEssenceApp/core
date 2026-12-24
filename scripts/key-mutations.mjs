@@ -37,7 +37,7 @@ const TAKE_OUTS = [
   ["ask-1", "a plain request of a key is held to what its kind may call", "src/app.ts", `      if (!keyMay(env, op, caller.key.kind)) throw err("forbidden");\n`, ``, KEYS],
   ["ask-2", "a tool call of a key is held to what its kind may call", "src/mcp.ts", `if (!keyMayUseTool(env, op, caller.key.kind) || !deps.run) {`, `if (!deps.run) {`, KEYS],
   ["ask-3", "the tool list of a key holds only its tools", "src/mcp.ts", `caller.key ? toolsForKey(env, caller.key.key.kind) : toolsFor(caller.actor)`, `caller.key ? CONTRACT.tools : toolsFor(caller.actor)`, KEYS],
-  ["ask-4", "a device is held to its tier (a save or read device does not reach the keys)", "src/app.ts", `      if (!tierAllows(device.tier, op.tier ?? "manage")) throw err("forbidden");\n`, ``, KEYS],
+  ["ask-4", "a device is held to its tier (a save or read device does not reach the keys)", "src/app.ts", `      if (!tierAllows(device.tier, op.tier ?? "manage")) throw err("forbidden", DEVICE_MAY_NOT.zh, DEVICE_MAY_NOT.en);\n`, ``, KEYS],
   ["ask-5", "adding to an item is only for the item the caller just saved", "src/handlers/items.ts", `const item = namedLast(cx, cx.path.id, t) ? await liveItem(cx.env, cx.user!.id, cx.path.id) : null;`, `const item = await liveItem(cx.env, cx.user!.id, cx.path.id);`, KEYS],
   ["ask-6", "whether a value is a key is asked of the table of keys for every value, whatever it begins with", "src/services/keys.ts", `  if (typeof bearer !== "string" || bearer === "") return null;\n`, `  if (typeof bearer !== "string" || !(bearer.startsWith("kw_") || bearer.startsWith("ka_"))) return null;\n`, KEYS],
   // ---- a key that does not work
