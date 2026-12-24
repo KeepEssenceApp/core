@@ -105,6 +105,8 @@ export function signature(names: Names, id: string | null, submittedByUser = fal
  * back on the spot to whoever sent the request: the language of that request, which the caller passes. Stored for
  * the user to read later, or made where there is no request at all (the built-in assistant's rounds in the minute
  * job): the language of the account, and the caller passes none.
+ * The summary the core gives an item whose content could not be had and whose analysis has none goes by the same
+ * rule and is never stored, so wherever it is handed to an assistant it is in this language too (core#237).
  */
 export function titleLang(user: Pick<UserRow, "lang">, request: Lang | undefined): Lang {
   return request ?? user.lang;

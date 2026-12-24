@@ -766,6 +766,10 @@ export async function getRules(env: Env, actor: AssistantActor, kind: WorkKind) 
   };
 }
 
+/**
+ * The analysis as an assistant is given it with an item. Where the content could not be had and the analysis has
+ * no summary, the core gives the summary itself, in `lang`: one sentence, never stored.
+ */
 function analysisOf(row: any, names: Map<string, string>, lang: Lang) {
   if (!row) return null;
   const base = { assistant: signature(names, row.assistant_id), created_at: iso(row.created_at) };
@@ -878,7 +882,9 @@ export async function getContext(env: Env, actor: AssistantActor, itemId: string
       // Not written out when there is none (`undefined` is left out of the JSON).
       auto_lookup: lookup ?? undefined,
     },
-    analysis: analysisOf(analysis, names, user.lang),
+    // The summary the core gives where there is none is read now, by whoever asked for this context: like the
+    // titles above it is in the language of that request, and in the account's where there is no request (core#237).
+    analysis: analysisOf(analysis, names, titled),
     deep_read: report ? { ...report, assistant: signature(names, queue.assistant_id) } : null,
     related: await relatedTo(env, user, item, titled),
   };
@@ -895,15 +901,19 @@ export async function getDigestContext(env: Env, actor: AssistantActor, dayParam
   // A point made from what an automatic lookup found (core#142) says so in its first words. It is not what the item
   // says, so the digest is written without it: what was found automatically stays with the item's own analysis.
   const marks = [sharedText("auto_lookup.point_prefix", "zh"), sharedText("auto_lookup.point_prefix", "en")];
+  // What the core itself words here is read now, by whoever asked for this context: the title of an item that has
+  // none of its own (core#232), and the summary of one whose content could not be had and whose analysis has none
+  // (core#237). Both are in the language of that request, and in the account's where there is no request.
+  const worded = titleLang(user, lang);
   return {
     day,
     covers: coversOf(covered, user, day),
     analyses: covered.map((c) => ({
       item_id: c.id,
-      title: displayTitle(c, titleLang(user, lang)),
+      title: displayTitle(c, worded),
       site: c.site,
       url: c.url,
-      summary: c.unavailable ? c.summary || sharedText("content_unavailable", user.lang) : c.summary,
+      summary: c.unavailable ? c.summary || sharedText("content_unavailable", worded) : c.summary,
       ...(c.unavailable ? {} : { key_fact: c.key_fact ?? "", points: parseJson<string[]>(c.points, []).filter((p) => !isMarkedPoint(p, marks)), verdict: c.verdict }),
       unavailable: c.unavailable === 1,
       signal: c.signal,
