@@ -14,7 +14,7 @@ import { createExecutionContext, waitOnExecutionContext } from "cloudflare:test"
 import { describe, expect, it } from "vitest";
 import type { Env } from "../src/env";
 import worker from "../src/index";
-import { BASE, analysis, call, claim, connectAssistant, coreTriage, db, idem, makeEnv, makeKey, saveText, signIn } from "./helpers";
+import { BASE, analysis, call, claim, connectAssistant, connectDevice, coreTriage, db, idem, makeEnv, makeKey, saveText, signIn } from "./helpers";
 
 const LANGS = ["zh", "en"] as const;
 type Lang = (typeof LANGS)[number];
@@ -25,6 +25,8 @@ const NOT_THERE = { zh: "没有这个东西。", en: "There is no such thing." }
 const NO_CREDENTIAL = { zh: "没有凭据，或凭据无效、已撤销、已过期。", en: "No credential, or it is unknown, revoked or expired." };
 /** The sentence of a tool that is not on the list of the key's kind: a refusal before the operation is reached. */
 const NOT_THIS_KEYS_TOOL = { zh: "这把钥匙不能用这个工具。", en: "This key is not allowed to use this tool." };
+/** The sentence of a device whose permission is below what the operation asks for: a refusal before the handler. */
+const DEVICE_MAY_NOT = { zh: "这台设备没有做这件事的权限。在一台有「管理」权限的设备上再试。", en: "This device isn’t allowed to do that. Try again on a device with Manage permission." };
 
 const GONE = "itm_made-up-not-there";
 /** A value that is no credential of any kind. Made up; the core has never issued it. */
@@ -212,6 +214,48 @@ describe("core#226: the language of a request, by one rule on every path", () =>
       expect(await said(), `${lang} account, no Accept-Language`).toEqual(all(lang));
       expect(await said("fr"), `${lang} account, fr named`).toEqual(all(lang));
       expect(await said(other(lang)), `${lang} account, the other language named`).toEqual(all(other(lang)));
+    }
+  });
+
+  // core#228: two cells of the rule that no case above held.
+  it("cell 2, a device whose permission is not enough: refused in the language of its account when Accept-Language names neither, or there is none", async () => {
+    const env = makeEnv();
+    for (const lang of LANGS) {
+      const a = await account(env, lang);
+      // The router refuses such a device itself, before the handler: it has to know the language by then.
+      const saves = await connectDevice(env, a.user, "save");
+      const reads = await connectDevice(env, a.user, "read");
+      /** A device that only saves asks for the list of items; one that reads asks for the list of devices. */
+      const refused = async (named?: string) => ({
+        "a device that saves, asking to read": await plain(env, "/v1/items", saves.token, named),
+        "a device that reads, asking to manage": await plain(env, "/v1/devices", reads.token, named),
+      });
+      const inLang = (l: Lang) => ({
+        "a device that saves, asking to read": [403, "forbidden", DEVICE_MAY_NOT[l]],
+        "a device that reads, asking to manage": [403, "forbidden", DEVICE_MAY_NOT[l]],
+      });
+      expect(await refused(), `${lang} account, no Accept-Language`).toEqual(inLang(lang));
+      expect(await refused("fr"), `${lang} account, fr named`).toEqual(inLang(lang));
+      // Named, it is the one named, as for every other refusal.
+      for (const named of LANGS) expect(await refused(named), `${lang} account, ${named} named`).toEqual(inLang(named));
+    }
+  });
+
+  it("cell 1, the case of a tag: EN and ZH name the language as en and zh do", async () => {
+    const env = makeEnv();
+    for (const lang of LANGS) {
+      const a = await account(env, lang);
+      // The other language than the account's each time, so that it is the header that is followed.
+      const upper = other(lang).toUpperCase();
+      expect(await refusals(env, a, upper), `${lang} account, ${upper} named`).toEqual(inLang(other(lang)));
+      const withRegion = other(lang) === "zh" ? "Zh-CN" : "eN-us";
+      expect(await refusals(env, a, withRegion), `${lang} account, ${withRegion} named`).toEqual(inLang(other(lang)));
+      expect(await refusals(env, a, `FR, ${upper};q=0.5`), `${lang} account, ${upper} named after FR`).toEqual(inLang(other(lang)));
+      // Both named in capitals: the weights decide as they do in small letters.
+      expect(await refusals(env, a, `${lang.toUpperCase()};q=0.1, ${upper};q=0.9`), `${lang} account, both in capitals, ${upper} with the higher q`).toEqual(inLang(other(lang)));
+      // And for a request nobody is behind.
+      expect(await plain(env, `/v1/items/${GONE}`, null, upper), `nobody, ${upper} named`).toEqual([401, "unauthorized", NO_CREDENTIAL[other(lang)]]);
+      expect(await tool(env, NOT_A_CREDENTIAL, "get_item", { id: GONE }, upper), `nobody, ${upper} named`).toEqual([401, "unauthorized", NO_CREDENTIAL[other(lang)]]);
     }
   });
 });
