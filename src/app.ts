@@ -299,6 +299,10 @@ async function readBody(op: ContractOperation, request: Request): Promise<{ body
 async function run(op: ContractOperation, handler: Handler, env: Env, request: Request, pathParams: Record<string, string>, exec?: ExecutionContext): Promise<Response> {
   const url = new URL(request.url);
   const header = request.headers.get("accept-language");
+  // The language of this request, by the contract's one rule (core#226): the one `Accept-Language` names; when it
+  // names neither, the language of the account the credential belongs to, from the moment it is known whose it is;
+  // English until then, and for a request nobody is behind. One language for everything this request is answered
+  // with: a refusal's sentence and whatever else the handler words for the user (`cx.lang`).
   let lang = pickLang(header);
   try {
     const cx: Cx = {
@@ -324,7 +328,7 @@ async function run(op: ContractOperation, handler: Handler, env: Env, request: R
       cx.device = keyAsDevice(caller.key);
       if (caller.assistant) cx.assistant = caller.assistant;
       noteDevice(request, cx.device);
-      if (!header) cx.lang = lang = caller.user.lang;
+      cx.lang = lang = pickLang(header, caller.user.lang);
       // What a key may call is what the contract marks for its kind, and nothing else: not the tier, not the steps.
       if (!keyMay(env, op, caller.key.kind)) throw err("forbidden");
     } else if (op.auth === "device") {
@@ -332,10 +336,12 @@ async function run(op: ContractOperation, handler: Handler, env: Env, request: R
       noteDevice(request, device);
       cx.device = device;
       cx.user = user;
-      if (!header) cx.lang = lang = user.lang;
+      cx.lang = lang = pickLang(header, user.lang);
       if (!tierAllows(device.tier, op.tier ?? "manage")) throw err("forbidden", DEVICE_MAY_NOT.zh, DEVICE_MAY_NOT.en);
     } else if (op.auth === "assistant" && op.operationId !== "assistantEndpoint") {
-      cx.assistant = await authAssistant(env, cx.bearer ?? null);
+      const who = await authAssistant(env, cx.bearer ?? null);
+      cx.assistant = who.actor;
+      cx.lang = lang = pickLang(header, who.lang);
     }
     if (cx.key || cx.device?.tier === "save") cx.client = await callerOf(env, request);
     // The operations that count the requests of one address (handlers/oauth.ts) count here, before anything of the

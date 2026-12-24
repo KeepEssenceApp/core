@@ -3,7 +3,7 @@
 import { CONTRACT } from "./generated/contract";
 import type { ContractOperation, ContractTool } from "./contract-types";
 import type { Env } from "./env";
-import { ApiError, err, type Lang } from "./errors";
+import { ApiError, err, pickLang, type Lang } from "./errors";
 import { ASSISTANT_HANDLERS, TOOL_STEPS } from "./handlers/assistant";
 import { authAssistant, bearerOf } from "./services/accounts";
 import { authKey, callerOf, clientName, keyAsDevice, keyMayUseTool, mintSession, noteKeyUse, type KeyCaller } from "./services/keys";
@@ -199,7 +199,20 @@ export async function handleMcp(env: Env, request: Request, lang: Lang, origin: 
     // A key first: whether the value is one is asked of the table of keys, by its hash. One that does not work (unknown,
     // revoked, of a suspended account) is answered by them, with the 401 they give for a value they do not know.
     const key = await authKey(env, bearer);
-    caller = key ? { key } : { actor: await authAssistant(env, bearer) };
+    let account: Lang;
+    if (key) {
+      caller = { key };
+      account = key.user.lang;
+    } else {
+      const assistant = await authAssistant(env, bearer);
+      caller = { actor: assistant.actor };
+      account = assistant.lang;
+    }
+    // The language of the request, by the rule every other path follows (core#226). `lang` came as the router read
+    // it from `Accept-Language` alone: the router leaves this endpoint's caller to this function, so it is here
+    // that it becomes known whose the request is, and here that a request naming neither language gets the
+    // language of that account. Until here, and for a credential that is none, it stays what the router read.
+    lang = pickLang(request.headers.get("accept-language"), account);
   } catch (e) {
     // The message is the one every 401 has. The sentence on where an assistant reads how to connect is the user
     // experience's (spec#67) and is not here yet; nothing stands in for it.

@@ -15,7 +15,26 @@ info:
     - Saving and submitting require an `Idempotency-Key` header. The same key within 7 days
       returns the first response.
     - Errors are `{ "error": { "code", "message" } }`. `code` is one of `x-error-codes`.
-      `message` is written for the user in the language of `Accept-Language` (zh or en).
+      `message` is written for the user, in the language of the request.
+    - A request has one language, zh or en, decided by one rule on every path, the assistant
+      endpoint included. `Accept-Language` names zh or en: that one; when it names both, the one
+      with the higher `q` (a tag without `q` has 1, one with `q=0` is not named), and of two
+      with the same `q` the one listed first. It names neither, or the request has none: the
+      language of the account the request's credential belongs to, whichever credential it is
+      (a device's, a key, an assistant's from the authorization server, a connect credential);
+      and English when it cannot be told whose the request is. That is so for a request with
+      no credential or with one that is not valid, and for every request that needs no
+      credential (an operation open to everyone, a signed address, an address that is none):
+      a credential sent along with such a request is not looked at.
+      What the core itself words for the user in an answer is in that language: the `message`
+      of an error; the `message` of a save (`SaveResult`); the `reason` of a result that was
+      not taken (`submitResult`); the `contents` of an export; where an item has no title of
+      its own, the title it is given (in a list, on its own, in an export, in a conversation
+      about it, on a note kept from one), and where its content could not be had and its
+      analysis has no summary, that summary; the `failure` of a turn of a conversation, and
+      the word before the question in a note kept from an answer; the mail with a sign-in code
+      when the request for it gave no `lang`, and the language of an account made with a code
+      that remembers none.
     - Any operation answers 400 `bad_request` to a request it cannot read: a parameter or a body
       that does not fit this contract (one that is required is left out, a value is of the wrong
       kind or outside what is allowed, the body is not in the format the operation takes), or

@@ -66,22 +66,27 @@ export function actorOf(row: AssistantRow): AssistantActor {
   };
 }
 
-/** Looks an assistant up by its access credential (opaque, stored hashed, one hour). */
-export async function authAssistant(env: Env, bearer: string | null): Promise<AssistantActor> {
+/**
+ * Looks an assistant up by its own credential: the access credential of one connected through the allow page
+ * (opaque, stored hashed, one hour), or a connect credential, which is kept in the same table. With the assistant
+ * comes the language of the account it works for: a request that names no language is answered in it, as a device's
+ * and a key's is (core#226).
+ */
+export async function authAssistant(env: Env, bearer: string | null): Promise<{ actor: AssistantActor; lang: Lang }> {
   if (!bearer) throw err("unauthorized");
   const row = await env.DB.prepare(
-    `SELECT a.* FROM oauth_access c JOIN assistants a ON a.id = c.assistant_id AND a.user_id = c.user_id
+    `SELECT a.*, u.lang AS account_lang FROM oauth_access c JOIN assistants a ON a.id = c.assistant_id AND a.user_id = c.user_id
      JOIN users u ON u.id = a.user_id AND u.suspended_at IS NULL
      WHERE c.credential_hash = ? AND c.expires_at > ? AND a.revoked_at IS NULL`,
   )
     .bind(await sha256Hex(bearer), now())
-    .first<AssistantRow>();
+    .first<AssistantRow & { account_lang: Lang }>();
   if (!row) throw err("unauthorized");
   const t = now();
   if (!row.last_seen_at || t - row.last_seen_at > MINUTE) {
     await env.DB.prepare("UPDATE assistants SET last_seen_at = ? WHERE id = ? AND user_id = ?").bind(t, row.id, row.user_id).run();
   }
-  return actorOf(row);
+  return { actor: actorOf(row), lang: row.account_lang };
 }
 
 /** The built-in assistant of a user, for the cron work. Null for a suspended account: nothing is done for it. */
