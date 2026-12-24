@@ -154,6 +154,12 @@ async function assistantNameFor(env: Env, userId: string, name: string, keyId: s
   return taken ? `${name} · ${keyId.slice(-6)}` : name;
 }
 
+/**
+ * What a key that is not made is told when the day's count is why (core#220): the reason and when to come back, in
+ * the words given for it, and not the one sentence every other 429 has.
+ */
+const TOO_MANY_TODAY = { zh: "今天建的钥匙太多了，过一天再建。", en: "You’ve made too many keys today. Try again in a day." };
+
 export const createKey: Handler = async (cx) => {
   const env = cx.env;
   const user = cx.user!;
@@ -162,9 +168,9 @@ export const createKey: Handler = async (cx) => {
   if (!name) throw err("bad_request", "要给钥匙起个名字。", "A name for the key is required.");
   if (charLen(name) > LIMITS.key_name_max_chars) throw err("bad_request", "名字太长。", "The name is too long.");
   await removeKeyCopiesWhenOff(env);
-  await rateLimit(env, `key-create:${user.id}`, LIMITS.keys_created_per_user_per_day, DAY);
+  await rateLimit(env, `key-create:${user.id}`, LIMITS.keys_created_per_user_per_day, DAY, TOO_MANY_TODAY);
   if ((await workingKeys(env, user.id)) >= LIMITS.keys_per_user_max) {
-    throw err("conflict", "钥匙已经到上限了，先撤掉不用的。", "The account has as many keys as it may have. Revoke one that is not used first.");
+    throw err("conflict", "钥匙已经到上限了，先撤掉不用的。", "You’ve reached the limit for keys. Revoke one you don’t use first.");
   }
   const t = now();
   const id = newId("key");

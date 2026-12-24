@@ -70,7 +70,7 @@ const TAKE_OUTS = [
   ["own-3", "the operator's sign-out revokes the keys of the account that is signed out, and of no other", "src/handlers/keys.ts", `WHERE device_id IS NULL AND user_id = ?2 AND revoked_at IS NULL"`, `WHERE device_id IS NULL AND ?2 IS NOT NULL AND revoked_at IS NULL"`, KEYS],
   // ---- making a key
   ["make-1", "at most 100 keys work at a time", "src/handlers/keys.ts", `  if ((await workingKeys(env, user.id)) >= LIMITS.keys_per_user_max) {`, `  if ((await workingKeys(env, user.id)) >= Infinity) {`, KEYS],
-  ["make-2", "at most 20 keys are made in a day", "src/handlers/keys.ts", "  await rateLimit(env, `key-create:${user.id}`, LIMITS.keys_created_per_user_per_day, DAY);\n", ``, KEYS],
+  ["make-2", "at most 20 keys are made in a day", "src/handlers/keys.ts", "  await rateLimit(env, `key-create:${user.id}`, LIMITS.keys_created_per_user_per_day, DAY, TOO_MANY_TODAY);\n", ``, KEYS],
   ["make-3", "a copy is kept only while the switch is on", "src/handlers/keys.ts", `const sealed = switchOn(env, "key_copy") ? await sealKey(env, id, user.id, minted.text) : null;`, `const sealed = await sealKey(env, id, user.id, minted.text);`, KEYS],
   ["make-4", "the steps of an analyzer key's assistant cannot be changed", "src/handlers/settings.ts", `        throw err("bad_request", "解读钥匙能做什么是固定的，不能逐步改。", "What an analyzer key may do is fixed; its steps cannot be changed.");\n`, ``, KEYS],
   ["make-5", "the kind of a writer key cannot be changed among the devices", "src/handlers/devices.ts", `      if (tier !== undefined && tier !== "save") throw err("bad_request", "钥匙的种类建了之后不能改。", "The kind of a key cannot be changed once it is made.");\n`, ``, KEYS],

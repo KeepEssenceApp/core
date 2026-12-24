@@ -1,12 +1,16 @@
 // Rate limiting and idempotency, both kept in D1.
 import { MINUTE, now } from "../clock";
 import type { Env } from "../env";
-import { ApiError, err } from "../errors";
+import { ApiError, err, type Text } from "../errors";
 import type { Result } from "../types";
 import { sha256Hex } from "../util";
 
-/** Counts one hit; throws 429 with Retry-After once `limit` is passed inside the window. */
-export async function rateLimit(env: Env, key: string, limit: number, windowMs: number): Promise<void> {
+/**
+ * Counts one hit; throws 429 with Retry-After once `limit` is passed inside the window. `said` is the sentence of
+ * that 429, for a limit whose reason the person can be told (core#220); without it, it is the one sentence every
+ * other 429 has.
+ */
+export async function rateLimit(env: Env, key: string, limit: number, windowMs: number, said?: Text): Promise<void> {
   const t = now();
   const win = Math.floor(t / windowMs);
   const row = await env.DB.prepare(
@@ -15,7 +19,7 @@ export async function rateLimit(env: Env, key: string, limit: number, windowMs: 
     .bind(key, win, (win + 1) * windowMs)
     .first<{ count: number }>();
   if (row && row.count > limit) {
-    const e = err("rate_limited");
+    const e = said ? err("rate_limited", said.zh, said.en) : err("rate_limited");
     e.headers["Retry-After"] = String(Math.max(1, Math.ceil(((win + 1) * windowMs - t) / 1000)));
     throw e;
   }
