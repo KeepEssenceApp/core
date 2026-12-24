@@ -117,7 +117,7 @@ async function generate(cx: Cx, turn: ThreadTurn) {
       { role: "user", text: question },
       { role: "assistant", text: (JSON.parse(answer) as AskResult).answer },
     ]);
-    await askAboutItem(cx.env, cx.user!, cx.path.id, turn.question, history, cx.origin, {
+    await askAboutItem(cx.env, cx.user!, cx.path.id, turn.question, history, cx.origin, cx.lang, {
       timeoutMs: waitMs(cx),
       active,
       // Only the attempt that is still waiting takes the answer, and only while its item is there: a stopped turn,

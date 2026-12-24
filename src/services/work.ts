@@ -11,7 +11,7 @@ import { getUser, listAssistants } from "./accounts";
 import { signedFileUrl } from "./assets";
 import { coveredItems, coversOf, digestDay, digestDue, type DigestRow } from "./digests";
 import { mismatchReason, wrongTotal } from "./digestcheck";
-import { countStatement, displayTitle, fileOfItem, liveItem, maxExpiryDays, namesOf, OPENING_CHARS, saveHold, sharedText, signature, WAITING_STATES } from "./items";
+import { countStatement, displayTitle, fileOfItem, liveItem, maxExpiryDays, namesOf, OPENING_CHARS, saveHold, sharedText, signature, titleLang, WAITING_STATES } from "./items";
 import { isMarkedPoint, lookupForAnalysis } from "./lookup";
 import { notifyEventStatement } from "./notify";
 
@@ -124,10 +124,13 @@ function emptyClaim(kind: WorkKind) {
 /**
  * Claims up to 10 pieces of work of one kind. The write is one conditional UPDATE, so a piece
  * goes to exactly one claim even when two assistants ask at the same moment.
+ * `lang`, here and in the functions below that take it, is the language of the request being answered, and is left
+ * out where there is none (the built-in assistants): it is what a title the core gives is in (titleLang, core#232).
  */
-export async function claimWork(env: Env, actor: AssistantActor, kind: WorkKind, limit = LIMITS.claim_max_items) {
+export async function claimWork(env: Env, actor: AssistantActor, kind: WorkKind, limit = LIMITS.claim_max_items, lang?: Lang) {
   requireStep(actor, kind);
   const user = await getUser(env, actor.userId);
+  const titled = titleLang(user, lang);
   const t = now();
   const claimId = newId("clm");
   const expires = t + claimTtl();
@@ -155,7 +158,7 @@ export async function claimWork(env: Env, actor: AssistantActor, kind: WorkKind,
         ? env.DB.prepare(sql).bind(claimId, expires, user.id, t, n, t - saveHold(env))
         : env.DB.prepare(sql).bind(claimId, expires, user.id, t, n, actor.assistantId, t - saveHold(env));
     const rows = await stmt.all<{ id: string; title: string; kind: string; content_unavailable: number }>();
-    work = rows.results.map((r) => ({ ref: r.id, title: displayTitle(r, user.lang) }));
+    work = rows.results.map((r) => ({ ref: r.id, title: displayTitle(r, titled) }));
   } else if (kind === "digest") {
     if (user.role_digest !== actor.assistantId) return emptyClaim(kind);
     const due = await digestDue(env, user);
@@ -187,7 +190,7 @@ export async function claimWork(env: Env, actor: AssistantActor, kind: WorkKind,
       )
         .bind(user.id, ...ids)
         .all<{ id: string; title: string; kind: string; content_unavailable: number }>();
-      const byId = new Map(titles.results.map((r) => [r.id, displayTitle(r, user.lang)]));
+      const byId = new Map(titles.results.map((r) => [r.id, displayTitle(r, titled)]));
       work = ids.map((id) => ({ ref: id, title: byId.get(id) ?? "" }));
     }
   }
@@ -784,7 +787,7 @@ function analysisOf(row: any, names: Map<string, string>, lang: Lang) {
  * saved within the hold is not among them: its title and its id would otherwise leave with another item's work in
  * the seconds its "undo" is on the screen (core#141).
  */
-async function relatedTo(env: Env, user: UserRow, item: ItemRow) {
+async function relatedTo(env: Env, user: UserRow, item: ItemRow, titled: Lang) {
   const related: { kind: "item" | "digest" | "note"; ref: string; title: string; excerpt?: string }[] = [];
   const [items, digests, notes] = await env.DB.batch<any>([
     env.DB.prepare(
@@ -801,19 +804,20 @@ async function relatedTo(env: Env, user: UserRow, item: ItemRow) {
       item.url ?? "",
     ),
   ]);
-  for (const r of items.results) related.push({ kind: "item", ref: r.id, title: displayTitle(r, user.lang), excerpt: r.summary ?? undefined });
+  for (const r of items.results) related.push({ kind: "item", ref: r.id, title: displayTitle(r, titled), excerpt: r.summary ?? undefined });
   for (const r of digests.results) related.push({ kind: "digest", ref: r.day, title: r.day, excerpt: truncate(r.summary ?? "", 200) });
   for (const r of notes.results) related.push({ kind: "note", ref: r.id, title: r.title, excerpt: truncate(r.body, 200) });
   return related;
 }
 
 /** What an assistant needs to work on one item. Triage gets the title, the site and the opening only. */
-export async function getContext(env: Env, actor: AssistantActor, itemId: string, purpose: "triage" | "analysis" | "deep_read" | "deep_dive", origin: string) {
+export async function getContext(env: Env, actor: AssistantActor, itemId: string, purpose: "triage" | "analysis" | "deep_read" | "deep_dive", origin: string, lang?: Lang) {
   requireStep(actor, purpose);
   const user = await getUser(env, actor.userId);
   const item = await liveItem(env, user.id, itemId);
   if (!item) throw err("not_found");
-  const title = displayTitle(item, user.lang);
+  const titled = titleLang(user, lang);
+  const title = displayTitle(item, titled);
   if (purpose === "triage") {
     return {
       item: { id: item.id, kind: item.kind, title, site: item.site, opening: truncate(item.opening, OPENING_CHARS), content_unavailable: item.content_unavailable === 1, saved_at: iso(item.created_at) },
@@ -876,11 +880,11 @@ export async function getContext(env: Env, actor: AssistantActor, itemId: string
     },
     analysis: analysisOf(analysis, names, user.lang),
     deep_read: report ? { ...report, assistant: signature(names, queue.assistant_id) } : null,
-    related: await relatedTo(env, user, item),
+    related: await relatedTo(env, user, item, titled),
   };
 }
 
-export async function getDigestContext(env: Env, actor: AssistantActor, dayParam: string) {
+export async function getDigestContext(env: Env, actor: AssistantActor, dayParam: string, lang?: Lang) {
   requireStep(actor, "digest");
   const user = await getUser(env, actor.userId);
   if (user.role_digest !== actor.assistantId) {
@@ -896,7 +900,7 @@ export async function getDigestContext(env: Env, actor: AssistantActor, dayParam
     covers: coversOf(covered, user, day),
     analyses: covered.map((c) => ({
       item_id: c.id,
-      title: displayTitle(c, user.lang),
+      title: displayTitle(c, titleLang(user, lang)),
       site: c.site,
       url: c.url,
       summary: c.unavailable ? c.summary || sharedText("content_unavailable", user.lang) : c.summary,
@@ -943,9 +947,10 @@ export async function searchDigestsAndNotes(env: Env, actor: AssistantActor, q: 
 // ---------------------------------------------------------------- deep dive
 
 /** What the user could dig into now: the queue, the latest digest's worth list, today's analyses. */
-export async function listDeepDiveCandidates(env: Env, actor: AssistantActor, q?: string) {
+export async function listDeepDiveCandidates(env: Env, actor: AssistantActor, q?: string, lang?: Lang) {
   requireStep(actor, "deep_dive");
   const user = await getUser(env, actor.userId);
+  const titled = titleLang(user, lang);
   const out = new Map<string, { item_id: string; title: string; summary?: string; from: "queue" | "digest" | "today"; deep_read_ready?: boolean }>();
   const [queue, digest, today] = await env.DB.batch<any>([
     env.DB.prepare(
@@ -962,7 +967,7 @@ export async function listDeepDiveCandidates(env: Env, actor: AssistantActor, q?
     ).bind(user.id),
   ]);
   for (const r of queue.results) {
-    out.set(r.id, { item_id: r.id, title: displayTitle(r, user.lang), summary: r.summary ?? undefined, from: "queue", deep_read_ready: r.status === "ready" });
+    out.set(r.id, { item_id: r.id, title: displayTitle(r, titled), summary: r.summary ?? undefined, from: "queue", deep_read_ready: r.status === "ready" });
   }
   const worth = parseJson<{ item_id: string; line: string }[]>(digest.results[0]?.worth, []).filter((w) => !out.has(w.item_id));
   if (worth.length > 0) {
@@ -975,11 +980,11 @@ export async function listDeepDiveCandidates(env: Env, actor: AssistantActor, q?
     const live = new Map(rows.results.map((r: any) => [r.id, r]));
     for (const w of worth) {
       const r = live.get(w.item_id);
-      if (r) out.set(r.id, { item_id: r.id, title: displayTitle(r, user.lang), summary: w.line, from: "digest", deep_read_ready: false });
+      if (r) out.set(r.id, { item_id: r.id, title: displayTitle(r, titled), summary: w.line, from: "digest", deep_read_ready: false });
     }
   }
   for (const r of today.results) {
-    if (!out.has(r.id)) out.set(r.id, { item_id: r.id, title: displayTitle(r, user.lang), summary: r.summary ?? undefined, from: "today", deep_read_ready: false });
+    if (!out.has(r.id)) out.set(r.id, { item_id: r.id, title: displayTitle(r, titled), summary: r.summary ?? undefined, from: "today", deep_read_ready: false });
   }
   let candidates = [...out.values()];
   if (q && q.trim()) {
@@ -993,8 +998,12 @@ export function openingLine(title: string, lang: Lang): string {
   return sharedText("opening_line", lang).replace("{first_line}", title);
 }
 
-/** Records that a deep dive on one item started with an assistant (or continues one started in the product). */
-export async function recordDeepDive(env: Env, user: UserRow, item: ItemRow, assistantId: string): Promise<string> {
+/**
+ * Records that a deep dive on one item started with an assistant (or continues one started in the product).
+ * The opening line kept with the record is stored, not read by whoever asks now: it is in the language of the
+ * account, whichever way the deep dive started (core#232).
+ */
+export async function recordDeepDive(env: Env, user: UserRow, item: ItemRow, assistantId: string): Promise<void> {
   const t = now();
   const line = openingLine(displayTitle(item, user.lang), user.lang);
   await env.DB.batch([
@@ -1004,7 +1013,6 @@ export async function recordDeepDive(env: Env, user: UserRow, item: ItemRow, ass
     ).bind(newId("ddr"), user.id, item.id, assistantId, line, t, t),
     env.DB.prepare("UPDATE deep_read_queue SET last_activity_at = ? WHERE user_id = ? AND item_id = ?").bind(t, user.id, item.id),
   ]);
-  return line;
 }
 
 export async function registerDeepDive(env: Env, actor: AssistantActor, itemId: string) {

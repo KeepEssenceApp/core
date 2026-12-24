@@ -23,7 +23,7 @@ const actor = (cx: Cx) => cx.assistant!;
 
 export const ASSISTANT_HANDLERS: Record<string, Handler> = {
   getWork: async (cx) => ok(await listWork(cx.env, actor(cx))),
-  claimWork: async (cx) => ok(await claimWork(cx.env, actor(cx), cx.body.kind, cx.body.limit)),
+  claimWork: async (cx) => ok(await claimWork(cx.env, actor(cx), cx.body.kind, cx.body.limit, cx.lang)),
   renewClaim: async (cx) => ok(await renewClaim(cx.env, actor(cx), cx.path.id)),
   releaseClaim: async (cx) => {
     await releaseClaim(cx.env, actor(cx), cx.path.id);
@@ -34,10 +34,10 @@ export const ASSISTANT_HANDLERS: Record<string, Handler> = {
       ok(await submitResults(cx.env, actor(cx), cx.path.id, cx.body.results, cx.body.usage, cx.lang, (outcomes) => answer(ok(outcomes)))),
     ),
   getRules: async (cx) => ok(await getRules(cx.env, actor(cx), cx.query.kind)),
-  getContext: async (cx) => ok(await getContext(cx.env, actor(cx), cx.path.id, cx.query.for, cx.origin)),
-  getDigestContext: async (cx) => ok(await getDigestContext(cx.env, actor(cx), cx.path.day)),
+  getContext: async (cx) => ok(await getContext(cx.env, actor(cx), cx.path.id, cx.query.for, cx.origin, cx.lang)),
+  getDigestContext: async (cx) => ok(await getDigestContext(cx.env, actor(cx), cx.path.day, cx.lang)),
   searchDigestsAndNotes: async (cx) => ok(await searchDigestsAndNotes(cx.env, actor(cx), cx.query.q, cx.query.limit)),
-  listDeepDiveCandidates: async (cx) => ok(await listDeepDiveCandidates(cx.env, actor(cx), cx.query.q)),
+  listDeepDiveCandidates: async (cx) => ok(await listDeepDiveCandidates(cx.env, actor(cx), cx.query.q, cx.lang)),
   registerDeepDive: async (cx) => ok(await registerDeepDive(cx.env, actor(cx), cx.body.item_id)),
   saveNote: async (cx) => {
     requireStep(actor(cx), "deep_dive");

@@ -10,7 +10,7 @@ import { idempotent } from "../services/guard";
 import { claimHeld, displayTitle, liveItem, namesOf, signature } from "../services/items";
 import { createNote, findNotes, leaveQueueStatements, noteMarkdown, noteSummary, noteView, type NoteRow } from "../services/notes";
 import { setting } from "../services/settings";
-import { recordDeepDive, usageCounted } from "../services/work";
+import { openingLine, recordDeepDive, usageCounted } from "../services/work";
 import type { Env } from "../env";
 
 // ---------------------------------------------------------------- digests
@@ -226,7 +226,10 @@ export const startDeepDive: Handler = async (cx) => {
   if (!assistant || !parseJson<string[]>(assistant.steps, []).includes("deep_dive")) {
     throw err("conflict", "还没有可以深挖的助手：先接入一只，或在助手设置里选一只缺省的。", "There is no assistant to deep dive with yet: connect one, or choose a default in the assistant settings.");
   }
-  const line = await recordDeepDive(cx.env, user, item, assistant.id);
+  await recordDeepDive(cx.env, user, item, assistant.id);
+  // The line of this answer is read now, by the user on the device that asked: the sentence and the title in it are
+  // one piece of words, in the language of the request (core#232). What is kept with the record is not this line.
+  const line = openingLine(displayTitle(item, cx.lang), cx.lang);
   const queue = await cx.env.DB.prepare("UPDATE deep_read_queue SET went_at = ?, went_to = ? WHERE user_id = ? AND item_id = ? RETURNING entry, assistant_id")
     .bind(now(), assistant.id, user.id, item.id)
     .first<{ entry: string | null; assistant_id: string | null }>();
