@@ -118,8 +118,9 @@ describe("core#226: the language of a request, by one rule on every path", () =>
       expect(await refusals(env, a, `${other(lang)};q=0.5, ${lang};q=0.5`), `${lang} account, both with the same q`).toEqual(inLang(other(lang)));
       // `q=0` does not want the language: only the other one is named.
       expect(await refusals(env, a, `${lang};q=0, ${other(lang)};q=0.1`), `${lang} account, its own language with q=0`).toEqual(inLang(other(lang)));
-      // A `q` that cannot be read: the tag is there, and counts as one without `q`, as it did while `q` was not read.
-      expect(await refusals(env, a, `${lang};q=0.9, ${other(lang)};q=much`), `${lang} account, the other with a q that cannot be read`).toEqual(inLang(other(lang)));
+      // A `q` that cannot be read: the tag it stands on counts as not written, so the one written well is the one
+      // named (core#229; it counted as a tag without `q`, and the other language was the answer).
+      expect(await refusals(env, a, `${lang};q=0.9, ${other(lang)};q=much`), `${lang} account, the other with a q that cannot be read`).toEqual(inLang(lang));
       // And for a request nobody is behind.
       for (const named of LANGS) {
         expect(await plain(env, `/v1/items/${GONE}`, null, named), `nobody, ${named} named`).toEqual([401, "unauthorized", NO_CREDENTIAL[named]]);
