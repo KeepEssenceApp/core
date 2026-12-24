@@ -9,8 +9,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { build } from "esbuild";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { LIMITS } from "../src/env";
+import { LIMITS, type Env } from "../src/env";
 import { NodeD1Database } from "../src/node/d1";
+import { applyMigrations, readMigrations } from "../src/node/migrate";
+import { mintKey, sealKey } from "../src/services/keys";
 
 const ADMIN = "stop-test-admin-secret";
 const json = { "content-type": "application/json" };
@@ -1024,5 +1026,60 @@ describe("the switches of keys at the start", () => {
   ])("settings that can be read, or none: no warning (%#)", async (settings) => {
     const s = await start(settings);
     expect(about(s.out())).toEqual([]);
+  });
+
+  // core#200: while the switch `key_copy` is off the database is to hold no copy of a key. A server that starts
+  // removes what was kept while it was on, by itself: here no request of keys is made and the hourly job is off
+  // (CRON=0), which are the two other moments the copies are removed at.
+  /** The database of this test, before any server ran on it, with one key made while copying was on: its hash and its encrypted copy. */
+  async function keyWithCopy(): Promise<void> {
+    mkdirSync(join(top, "data"), { recursive: true, mode: 0o700 });
+    const db = new NodeD1Database(join(top, "data", "core.sqlite"));
+    try {
+      applyMigrations(db, readMigrations(join(import.meta.dirname, "..", "migrations")));
+      // A key as `createKey` stores it while a copy is kept: made, sealed and written with the same functions.
+      const minted = await mintKey("writer");
+      const sealed = (await sealKey({ KEY_MASTER_KEYS: master } as unknown as Env, "key_made-up", "usr_made-up", minted.text))!;
+      db.execute("INSERT INTO users (id, email, created_at) VALUES ('usr_made-up', 'made-up@example.com', 1)", []);
+      db.execute("INSERT INTO keys (id, user_id, name, kind, key_hash, head, tail, cipher, cipher_version, created_at) VALUES ('key_made-up', 'usr_made-up', 'Made-up key', 'writer', ?, ?, ?, ?, ?, 2)", [
+        minted.hash,
+        minted.head,
+        minted.tail,
+        sealed.cipher,
+        sealed.version,
+      ]);
+    } finally {
+      db.close();
+    }
+  }
+  /** What the database holds of that key now. */
+  const kept = () => {
+    const db = new NodeD1Database(join(top, "data", "core.sqlite"));
+    try {
+      return db.execute("SELECT cipher IS NOT NULL AS copy, cipher_version IS NOT NULL AS version, key_hash IS NOT NULL AS hash, revoked_at FROM keys WHERE id = 'key_made-up'", []).results;
+    } finally {
+      db.close();
+    }
+  };
+  const REMOVED = "key copies: the switch is off, 1 removed";
+
+  it.each<[string, Record<string, string>]>([
+    ["not set", {}],
+    ["set off", { KEY_COPY: "0", KEY_MASTER_KEYS: master }],
+    ["set on with no master key", { KEY_COPY: "1" }],
+  ])("the switch of copies off as the server starts (%s): the copy a key had is removed by the start itself, and the key keeps its hash", async (_how, settings) => {
+    await keyWithCopy();
+    expect(kept()).toEqual([{ copy: 1, version: 1, hash: 1, revoked_at: null }]);
+    const s = await start(settings);
+    expect(kept()).toEqual([{ copy: 0, version: 0, hash: 1, revoked_at: null }]);
+    expect(s.out().split("\n").filter((l) => l.startsWith("key copies"))).toEqual([REMOVED]);
+    expect(s.out()).not.toContain(master.slice(2));
+  });
+
+  it("the switch of copies on as the server starts: the copy a key has stays", async () => {
+    await keyWithCopy();
+    const s = await start({ KEY_COPY: "1", KEY_MASTER_KEYS: master });
+    expect(kept()).toEqual([{ copy: 1, version: 1, hash: 1, revoked_at: null }]);
+    expect(s.out()).not.toContain("key copies");
   });
 });

@@ -10,11 +10,12 @@ import { CONTRACT } from "../generated/contract";
 import { NO_CONTENT, ok, type AssistantRow, type Cx, type DeviceRow, type Handler, type UserRow } from "../types";
 import { charLen, decodeCursor, encodeCursor, iso, newId, sha256Hex } from "../util";
 import { builtinActor, deviceIsLive, revokeAssistantStatements, revokeKeyAssistantsStatements } from "../services/accounts";
-import { rateLimit } from "../services/guard";
+import { rateLimit, rateLimitSpent } from "../services/guard";
 import {
   ANALYZER_STEPS,
   DEVICE_CREDENTIAL_PREFIX,
   clearKeyRecordStatements,
+  copyHasMasterKey,
   hasRecordSql,
   listKeyRecord,
   maskedOf,
@@ -45,7 +46,9 @@ export function keyView(env: Env, k: KeyRow) {
     last_used_at: iso(k.last_used_at),
     last_used_by: k.last_used_by,
     last_action: k.last_action,
-    can_copy: k.revoked_at === null && k.cipher !== null && switchOn(env, "key_copy"),
+    // What `copyKey` would answer now (core#200): not revoked, the switch on, and a copy that a master key of this
+    // deployment is there to open. A copy left under a version that was taken out of the configuration is none.
+    can_copy: k.revoked_at === null && switchOn(env, "key_copy") && copyHasMasterKey(env, k),
     assistant_id: k.assistant_id,
     expired: false,
     revoked_at: iso(k.revoked_at),
@@ -168,10 +171,14 @@ export const createKey: Handler = async (cx) => {
   if (!name) throw err("bad_request", "要给钥匙起个名字。", "A name for the key is required.");
   if (charLen(name) > LIMITS.key_name_max_chars) throw err("bad_request", "名字太长。", "The name is too long.");
   await removeKeyCopiesWhenOff(env);
-  await rateLimit(env, `key-create:${user.id}`, LIMITS.keys_created_per_user_per_day, DAY, TOO_MANY_TODAY);
+  // The day's count is of keys that are made, not of requests (core#200). A day that is used up is said first, as it
+  // always was, and is only looked at here; then the limit of keys that work, whose refusal counts nothing; and only
+  // a request that got past both is counted, as it goes on to make the key.
+  await rateLimitSpent(env, `key-create:${user.id}`, LIMITS.keys_created_per_user_per_day, DAY, TOO_MANY_TODAY);
   if ((await workingKeys(env, user.id)) >= LIMITS.keys_per_user_max) {
     throw err("conflict", "钥匙已经到上限了，先撤掉不用的。", "You’ve reached the limit for keys. Revoke one you don’t use first.");
   }
+  await rateLimit(env, `key-create:${user.id}`, LIMITS.keys_created_per_user_per_day, DAY, TOO_MANY_TODAY);
   const t = now();
   const id = newId("key");
   const minted = await mintKey(kind);
