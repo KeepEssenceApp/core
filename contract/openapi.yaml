@@ -15,7 +15,8 @@ info:
     - Saving and submitting require an `Idempotency-Key` header. The same key within 7 days
       returns the first response.
     - Errors are `{ "error": { "code", "message" } }`. `code` is one of `x-error-codes`.
-      `message` is written for the user, in the language of the request.
+      `message` is written for whoever sent the request and is in the language of that
+      request, by the rule of the next point.
     - A request has one language, zh or en, decided by one rule on every path, the assistant
       endpoint included. `Accept-Language` names zh or en: that one; when it names both, the one
       with the higher `q` (a tag without `q` has 1; one with `q=0` is not named; a `q` is read
@@ -29,15 +30,38 @@ info:
       no credential or with one that is not valid, and for every request that needs no
       credential (an operation open to everyone, a signed address, an address that is none):
       a credential sent along with such a request is not looked at.
-      What the core itself words for the user in an answer is in that language: the `message`
-      of an error; the `message` of a save (`SaveResult`); the `reason` of a result that was
-      not taken (`submitResult`); the `contents` of an export; where an item has no title of
-      its own, the title it is given (in a list, on its own, in an export, in a conversation
-      about it, on a note kept from one), and where its content could not be had and its
-      analysis has no summary, that summary; the `failure` of a turn of a conversation, and
-      the word before the question in a note kept from an answer; the mail with a sign-in code
-      when the request for it gave no `lang`, and the language of an account made with a code
-      that remembers none.
+      What the core itself words is in one of two languages, by when it is read. Words handed
+      back on the spot to whoever sent the request, a user or an assistant alike, are in the
+      language of that request: the `message` of an error; the `message` of a save
+      (`SaveResult`); the `reason` of a result that was not taken (`submitResult`); the
+      `contents` of an export; where an item has no title of its own, the title it is given
+      (in a list, on its own, in an export, in a conversation about it;
+      and to an assistant, in a claim, in the
+      context of an item for the item and for those related to it, in the context of a
+      digest, among the candidates for a deep dive), and where its content could not be had
+      and its analysis has no summary, that summary; the `opening_line` of the answer to
+      `startDeepDive`, its sentence and the title it gives an item that has none of its own;
+      the `failure` of a turn of a conversation, which is in the language of each request
+      that reads it. Words stored for the user to read later are in the language of the
+      account, as it is when they are stored, and stay as they were stored: they follow
+      neither the language of the request that stores them, nor that of a request that reads
+      them later, nor a change of the account's language. That is so in a note kept from an
+      answer (`updateItemThreadTurn` with `keep`), for its `title` where the item has no
+      title of its own and for the word before the question at the start of its `body`; in
+      any note, for the title it remembers of the item it came out of (`origin.item_title`),
+      where that item has none of its own; in a daily digest, for the `title` of a line of
+      `worth` or of `rest` whose item has none of its own. So an item with no title of its
+      own may be named in one language where its title is handed back and in the other where
+      it was stored: in a conversation about it, and in the note kept from that
+      conversation; in the context of a digest handed to an assistant, and in the line the
+      digest stores for it; on the item itself, and in `origin.item_title` of a note that
+      came out of it. Where there is no request at all, the core's own words are in the
+      language of the account as well, such as what a built-in assistant says of an item it
+      could not read, and the text of a notification.
+      A client shows what was stored as it is: one stored before the user
+      changed language is still in the earlier language, and that is as it should be. The
+      language of the request is also that of the mail with a sign-in code when the request
+      for it gave no `lang`, and of an account made with a code that remembers none.
     - Any operation answers 400 `bad_request` to a request it cannot read: a parameter or a body
       that does not fit this contract (one that is required is left out, a value is of the wrong
       kind or outside what is allowed, the body is not in the format the operation takes), or
@@ -3731,7 +3755,7 @@ components:
                 oneOf:
                   - { $ref: "#/components/schemas/ThreadAnswer" }
                   - { type: "null" }
-              failure: { type: [string, "null"], description: "One sentence in the user's language on why there is no answer, for a `failed` turn." }
+              failure: { type: [string, "null"], description: "One sentence on why there is no answer, for a `failed` turn, in the language of the request that reads it." }
               note_id: { type: [string, "null"], description: The note this answer was kept as. }
 
     Digest:
@@ -3754,7 +3778,7 @@ components:
             required: [item_id, line]
             properties:
               item_id: { type: string }
-              title: { type: string }
+              title: { type: string, description: "Where the item has no title of its own, the one the core gave it: in the language of the account as it was when the digest was stored, whatever the language of the request (see the language of a request in `info.description`)." }
               site: { type: [string, "null"], description: "Name of the source site, the same value as the item's `site`. Never the raw address. Null when the item has no source or was deleted." }
               line: { type: string }
               verdict: { $ref: "#/components/schemas/Verdict" }
@@ -3767,7 +3791,7 @@ components:
             required: [item_id, title]
             properties:
               item_id: { type: string }
-              title: { type: string }
+              title: { type: string, description: "Where the item has no title of its own, the one the core gave it: in the language of the account as it was when the digest was stored, whatever the language of the request (see the language of a request in `info.description`)." }
               site: { type: [string, "null"], description: "Name of the source site, the same value as the item's `site`. Never the raw address. Null when the item has no source or was deleted." }
               signal: { type: [string, "null"] }
               verdict: { $ref: "#/components/schemas/Verdict" }
@@ -3816,7 +3840,7 @@ components:
       required: [id, title, created_at, item_id]
       properties:
         id: { type: string }
-        title: { type: string }
+        title: { type: string, description: "The `title` of the note (`Note`), in the same language." }
         excerpt: { type: string }
         created_at: { type: string, format: date-time }
         item_id: { type: [string, "null"], description: "The item the note came out of, the same as `origin.item_id` of the note. Always there; null when it came out of none." }
@@ -3827,7 +3851,7 @@ components:
       required: [id, title, body, created_at, assistant]
       properties:
         id: { type: string }
-        title: { type: string }
+        title: { type: string, description: "In a note kept from an answer (`updateItemThreadTurn` with `keep`) whose item has no title of its own, the one the core gave it: in the language of the account as it was when the note was stored, whatever the language of the request (see the language of a request in `info.description`)." }
         body: { type: string }
         created_at: { type: string, format: date-time }
         assistant: { $ref: "#/components/schemas/Signature" }
@@ -3836,7 +3860,7 @@ components:
           type: [object, "null"]
           properties:
             item_id: { type: [string, "null"] }
-            item_title: { type: string }
+            item_title: { type: string, description: "Where the item has no title of its own, the one the core gave it: in the language of the account as it was when the note was stored, whatever the language of the request (see the language of a request in `info.description`)." }
             item_url: { type: [string, "null"] }
             digest_day: { type: [string, "null"] }
         sources:
@@ -4163,8 +4187,8 @@ components:
                 never written as what the video, the post or the author says.
               required: [note, point_prefix, items]
               properties:
-                note: { type: string, description: "What these entries are and how an analysis may use them, in the language of the account (`shared_rules.auto_lookup.assistant_note`)." }
-                point_prefix: { type: string, description: "How a point that says something from an entry begins, in the language of the account (`shared_rules.auto_lookup.point_prefix`). For an analysis written in the other language, use that language's text." }
+                note: { type: string, description: "What these entries are and how an analysis may use them (`shared_rules.auto_lookup.assistant_note`), in the language of the request: it is worded when the context is given and is not stored." }
+                point_prefix: { type: string, description: "How a point that says something from an entry begins, in the language of the account (`shared_rules.auto_lookup.point_prefix`). For an analysis written in the other language, use that language's text. It is in the language of the account, not that of the request, because it is written at the start of a point of the analysis, which is stored for the user to read later." }
                 items:
                   type: array
                   description: "The entries handed to the analysis: those of `Item.auto_lookup` whose `url` is at most 160 characters, so that a point can hold it."
