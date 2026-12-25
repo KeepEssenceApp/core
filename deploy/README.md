@@ -641,7 +641,7 @@ systemctl list-timers keepessence-proxy-log-clean.timer --no-pager              
 sudo journalctl -u keepessence-proxy-log-clean.service -n 3 --no-pager          # 刚才那一次的一行数
 ```
 
-- 第 2 步写三个文件，别的不动：`/usr/local/lib/keepessence/proxy-log-clean.sh`（脚本的一份拷贝）、`/etc/systemd/system/keepessence-proxy-log-clean.service`（目录、目录属主的 uid 和 gid 写死在里面）、`/etc/systemd/system/keepessence-proxy-log-clean.timer`。装好之后**不读检出目录，也不读 `deploy/.env`**：脚本或目录改了，重跑一次第 2 步（跑几次结果都一样）。
+- 第 2 步写三个文件，别的不动：`/usr/local/lib/keepessence/proxy-log-clean.sh`（脚本的一份拷贝）、`/etc/systemd/system/keepessence-proxy-log-clean.service`（目录、目录属主的 uid 和 gid 写死在里面）、`/etc/systemd/system/keepessence-proxy-log-clean.timer`。装好之后**不读检出目录，也不读 `deploy/.env`**：脚本、定时文件（`deploy/proxy-log-clean.timer`）或目录改了，重跑一次第 2 步（跑几次结果都一样）。
 - 它拒绝的目录：不是绝对路径的、不存在的、是链接的、属于 root 的（日志目录属于代理的用户，清理也以那个用户跑）、名字里有字母数字和 `. _ - /` 之外的字符的。
 
 **拆掉**：
@@ -661,7 +661,7 @@ systemctl is-active keepessence-proxy-log-clean.timer     # active
 systemctl list-timers keepessence-proxy-log-clean.timer --no-pager              # LAST 在一小时之内，NEXT 是下一个第 17 分
 systemctl is-failed keepessence-proxy-log-clean.service   # 不是 failed（上一次运行拒绝或失败了，这里是 failed）
 sudo journalctl -u keepessence-proxy-log-clean.service --since -3h --no-pager   # 每小时一行数；拒绝、失败时是原因
-# 整个目录里最老一行的时刻（只打印这一个时刻）：不早于 13 天零 1 小时之前
+# 整个目录里最老一行的时刻（只打印这一个时刻）：不早于 13 天加 2 小时之前
 sudo sh -c 'cat /srv/keepessence/proxy-logs/access*.log | grep -o "^ *{\"ts\":\"[0-9T:.-]*Z" | tr -d " " | cut -c8- | sort | head -n 1'
 ```
 
@@ -715,7 +715,7 @@ sudo grep -c -i -E '"path":"/+(c|v1/+device-codes|v1/+oauth/+requests)/+[^"[]' /
 sudo sh -c 'for f in /srv/keepessence/proxy-logs/access*.log; do echo "$f $(grep -m 1 -o "^ *{\"ts\":\"[0-9T:.-]*Z" "$f" | tr -d " " | cut -c8-)"; done'
 ```
 
-- 有哪个文件的那个时刻早于 13 天零 1 小时之前：清理没在跑。照“宿主机上的定时清理”里“看它在不在跑”找原因；定时器在而服务 `failed` 的，journal 里有那一行原因，改对之后 `sudo systemctl start keepessence-proxy-log-clean.service` 当场跑一次，再看一遍。
+- 有哪个文件的那个时刻早于 13 天加 2 小时之前：清理没在跑。照“宿主机上的定时清理”里“看它在不在跑”找原因；定时器在而服务 `failed` 的，journal 里有那一行原因，改对之后 `sudo systemctl start keepessence-proxy-log-clean.service` 当场跑一次，再看一遍。
 - 定时器被拆掉了的：重装（“装上”的第 2 步，它当场跑一次）。
 - 一时装不回去的：手工跑一次同一个脚本，`sudo setpriv --reuid=10001 --regid=10001 --clear-groups sh -s -- /srv/keepessence/proxy-logs < deploy/proxy-log-clean.sh`；或者整个不留，用“关掉”里的 `find … -delete`。
 
