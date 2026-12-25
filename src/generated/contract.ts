@@ -207,7 +207,7 @@ export const CONTRACT: Contract = {
       }
     },
     "auto_lookup": {
-      "description": "What goes with `Item.auto_lookup`: the entries an automatic lookup found for a post that says little about itself. They are not the item's content, neither the author's words nor what its video says, and they may be about something else. A client shows them apart from `body` and `recognized_text`, under `label` and with `note`. `point_prefix` is how a point of an analysis that says something from an entry begins; the point also holds the entry's `url`. `assistant_note` is given to an assistant together with the entries.\n",
+      "description": "What goes with `Item.auto_lookup`: the entries an automatic lookup found for a post that says little about itself. They are not the item's content, neither the author's words nor what its video says, and they may be about something else. A client shows them apart from `body` and `recognized_text`, under `label` and with `note`. `point_prefix` is how a point of an analysis that says something from an entry begins; the point also holds the entry's `url`. `assistant_note` is given to an assistant together with the entries. Where `assistant_note` says `{point_prefix}`, the core, when it gives the note with a context (`ItemContext.item.auto_lookup`), puts in the `point_prefix` it gives beside it, which is in the language the analysis of that item is to be written in: the opening the note names is the string given beside it, whatever language the note itself is in.\n",
       "label": {
         "zh": "自动查找，不是视频内容",
         "en": "Found automatically, not from the video"
@@ -221,8 +221,8 @@ export const CONTRACT: Contract = {
         "en": "Found automatically (not from the video): "
       },
       "assistant_note": {
-        "zh": "自动查找，不是视频内容，也不是帖子正文：根据这条帖子上的文字、作者和话题在公开网页上自动找到的，可能找错。解读里凡是出自这里的话，只写在要点里，那条要点以「自动查找（不是视频内容）：」开头，并带上那一项的链接；概述、关键事实和关联提示里不写；不写成视频里说的、帖子里写的或作者说的。",
-        "en": "Found automatically. Not from the video and not the post's own text: looked up on the public web from the post's caption, author and topics, and it may be wrong. In an analysis, whatever is taken from here goes only into a point, and that point begins with \"Found automatically (not from the video): \" and holds the link of the entry it comes from. Nothing of it goes into the summary, the key fact or the related hint, and it is never written as what the video, the post or the author says."
+        "zh": "自动查找，不是视频内容，也不是帖子正文：根据这条帖子上的文字、作者和话题在公开网页上自动找到的，可能找错。解读里凡是出自这里的话，只写在要点里，那条要点以「{point_prefix}」开头，并带上那一项的链接；概述、关键事实和关联提示里不写；不写成视频里说的、帖子里写的或作者说的。",
+        "en": "Found automatically. Not from the video and not the post's own text: looked up on the public web from the post's caption, author and topics, and it may be wrong. In an analysis, whatever is taken from here goes only into a point, and that point begins with \"{point_prefix}\" and holds the link of the entry it comes from. Nothing of it goes into the summary, the key fact or the related hint, and it is never written as what the video, the post or the author says."
       }
     },
     "notifications": {

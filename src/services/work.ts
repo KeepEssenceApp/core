@@ -8,6 +8,7 @@ import { addDays, localDay, localToUtc } from "../time";
 import type { AssistantActor, AssistantRow, ItemRow, Step, UserRow, WorkKind } from "../types";
 import { iso, newId, parseJson, truncate } from "../util";
 import { getUser, listAssistants } from "./accounts";
+import { analysisTarget, ownWords } from "./analysis-language";
 import { signedFileUrl } from "./assets";
 import { coveredItems, coversOf, digestDay, digestDue, type DigestRow } from "./digests";
 import { mismatchReason, wrongTotal } from "./digestcheck";
@@ -814,6 +815,16 @@ async function relatedTo(env: Env, user: UserRow, item: ItemRow, titled: Lang) {
   return related;
 }
 
+/**
+ * The block an assistant is given beside an item for its analysis when an automatic lookup found something
+ * (core#142, core#238): the entries, how a point that says something from one begins, and what they are.
+ */
+function lookupBlock(user: UserRow, item: ItemRow, noteLang: Lang, items: ReturnType<typeof lookupForAnalysis>) {
+  const own = ownWords({ title: displayTitle(item, user.lang), body: item.body, recognized_text: item.recognized_text });
+  const point_prefix = sharedText("auto_lookup.point_prefix", analysisTarget(user.lang, user.always_my_language === 1, own).check);
+  return { note: sharedText("auto_lookup.assistant_note", noteLang).replaceAll("{point_prefix}", () => point_prefix), point_prefix, items };
+}
+
 /** What an assistant needs to work on one item. Triage gets the title, the site and the opening only. */
 export async function getContext(env: Env, actor: AssistantActor, itemId: string, purpose: "triage" | "analysis" | "deep_read" | "deep_dive", origin: string, lang?: Lang) {
   requireStep(actor, purpose);
@@ -849,8 +860,18 @@ export async function getContext(env: Env, actor: AssistantActor, itemId: string
   // What an automatic lookup found about the post (core#142), for the analysis only, and only the entries the
   // reader service marked as shown. A block of its own that says what it is: not the item's content. Absent when
   // there is nothing, so an item without it is handed out exactly as before.
+  // Neither of the two texts beside the entries is stored; each is worded here, and by a rule of its own (core#238).
+  // `point_prefix` is the start of a point of the analysis, so it is in the language that analysis is to be written
+  // in: the account's when the switch is on or the item's own language cannot be told, else the item's own. That is
+  // the judgement the built-in assistant writes by (`analysisTarget`), made here from the same words of the item
+  // (`ownWords`, with the title as that assistant is given it: no request, so the account's language), so the string
+  // given here is the one it begins such a point with. It does not follow the request.
+  // `note` is read now, by the assistant that asked for this context: like the titles above it is in the language
+  // of that request, and in the account's where there is no request. Where its sentence has the place
+  // `{point_prefix}` the string given beside it is put in, whatever language the sentence is in: the opening the
+  // note names is the one to write. No place is handed out unfilled.
   const found = purpose === "analysis" ? lookupForAnalysis(item.auto_lookup) : [];
-  const lookup = found.length > 0 ? { note: sharedText("auto_lookup.assistant_note", user.lang), point_prefix: sharedText("auto_lookup.point_prefix", user.lang), items: found } : null;
+  const lookup = found.length > 0 ? lookupBlock(user, item, titled, found) : null;
   return {
     item: {
       id: item.id,

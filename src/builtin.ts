@@ -8,6 +8,7 @@ import { builtinActor, getUser } from "./services/accounts";
 import { askModel, callModel, extractJson, modelConfigured, readObject, replyShape, ROLE_TIMEOUT_MS, type ContentBlock, type ModelBudget, type SentRequest } from "./services/model";
 import { digestDue } from "./services/digests";
 import { signedFileUrl } from "./services/assets";
+import { accountTarget, analysisTarget, itemTarget, LANG_NAME, MIN_JUDGED_LETTERS, ownWords, scriptOf, scriptsOf, type Target } from "./services/analysis-language";
 import { sharedText } from "./services/items";
 import { isLookupPoint, LOOKUP_POINTS_MAX, LOOKUP_SAID_CHARS, lookupNames, lookupPoints, mentions } from "./services/lookup";
 import { itemPictures } from "./services/pictures";
@@ -18,7 +19,9 @@ import { ANALYSIS_MAX_ATTEMPTS, analysisAttempts, capLeft, claimWork, digestCall
 import type { AssistantActor, UserRow } from "./types";
 import { charLen, shorten, truncate } from "./util";
 
-export const LANG_NAME: Record<Lang, string> = { zh: "简体中文", en: "English" };
+// The judgement of the language of an analysis lives in services/analysis-language.ts, where the context an assistant
+// is given reads it too (core#238). What was here before is still named here.
+export { analysisTarget, LANG_NAME, scriptOf, type Target };
 const VERDICTS = ["worth_deep_dive", "good_to_know", "skippable"];
 
 async function seen(env: Env, actor: AssistantActor): Promise<void> {
@@ -107,43 +110,6 @@ export async function dispatchForUser(env: Env, userId: string): Promise<number>
 
 // ---------------------------------------------------------------- worker assistant (steps: analysis, digest)
 
-/**
- * What a piece of writing is to be in, and what its language check looks for (QA #18, Cheney's option 2).
- * `name` is what the model is told. `check` is what the answer is judged against: "zh" for Chinese; "en" means
- * "not in another script" (Latin script), because the script cannot tell English from French. `from` says why:
- * the account (the switch is on, or the item's own language cannot be told) or the item itself.
- */
-export interface Target {
-  name: string;
-  check: Lang;
-  from: "account" | "item";
-}
-
-const accountTarget = (lang: Lang): Target => ({ name: LANG_NAME[lang], check: lang, from: "account" });
-
-/**
- * The language of an item's own text, by script: Chinese, Latin, or null when it cannot be told (fewer than five
- * letters, or kana, Hangul, Cyrillic ... which are neither). Same thresholds as `writtenIn`, so a text that is
- * "zh" is one that `writtenIn("zh", …)` accepts and a text that is "latin" is one that `writtenIn("en", …)` does.
- */
-export function scriptOf(text: string): "zh" | "latin" | null {
-  const { letters, han, foreign } = scriptsOf(text);
-  if (letters < MIN_JUDGED_LETTERS) return null;
-  if (han / letters >= 0.3 && foreign / letters < 0.2) return "zh";
-  if ((han + foreign) / letters < 0.3) return "latin";
-  return null;
-}
-
-const itemTarget = (script: "zh" | "latin"): Target =>
-  script === "zh" ? { name: LANG_NAME.zh, check: "zh", from: "item" } : { name: "the language the item's own text is written in", check: "en", from: "item" };
-
-/** The language of one analysis: the account's when the switch is on or the item's cannot be told, else the item's own. */
-export function analysisTarget(account: Lang, alwaysMine: boolean, ownText: string): Target {
-  if (alwaysMine) return accountTarget(account);
-  const script = scriptOf(ownText);
-  return script ? itemTarget(script) : accountTarget(account);
-}
-
 /** The language of a daily digest: the one most of the day's analyses are written in; an even split, or none to go by, the account's. */
 export function digestTarget(account: Lang, alwaysMine: boolean, summaries: string[]): Target {
   if (alwaysMine) return accountTarget(account);
@@ -166,27 +132,6 @@ const languageRule = (t: Target) =>
       `translate what you report, do not answer in the item's language. Names and short quotations may stay as they are.`
     : `Every text field you write (summary, key_fact, points, related_hint) is in ${t.name}, whatever language the item's title or the owner's rules are written in: ` +
       `do not translate it into another language. Names and short quotations may stay as they are.`;
-
-/** Letters by script: Latin, Han, kana, and everything else (Hangul, Cyrillic, Arabic ...). */
-function scriptsOf(text: string): { letters: number; latin: number; han: number; foreign: number } {
-  // What is not the writer's own words is left out: addresses and quotations (a quoted title may be in any language).
-  const own = text
-    .replace(/https?:\/\/\S+|[\w.+-]+@[\w-]+\.[\w.-]+/g, " ")
-    .replace(/“[^”]*”|"[^"]*"|「[^」]*」|『[^』]*』|《[^》]*》|«[^»]*»/g, " ");
-  let latin = 0;
-  let han = 0;
-  let foreign = 0;
-  for (const ch of own) {
-    if (!/\p{L}/u.test(ch)) continue;
-    if (/\p{Script=Latin}/u.test(ch)) latin++;
-    else if (/\p{Script=Han}/u.test(ch)) han++;
-    else foreign++; // kana, Hangul, Cyrillic ...: neither English nor Chinese
-  }
-  return { letters: latin + han + foreign, latin, han, foreign };
-}
-
-/** Fewer letters than this is a name, an acronym or a short quotation (PDF 3 页, 张伟, "ok"): it is not judged. */
-const MIN_JUDGED_LETTERS = 5;
 
 /**
  * Is this one text in the language the owner reads? A judgement by script, **a heuristic, not language
@@ -347,7 +292,7 @@ async function analyseOne(env: Env, actor: AssistantActor, itemId: string, rules
   if (ctx.item.content_unavailable) return unavailable(itemId);
   // The item's own words are its title, its text and what was recognized from its video: not the owner's rules, not a related item,
   // and not what an automatic lookup found.
-  const own = [ctx.item.title, ctx.item.body, ctx.item.recognized_text].filter(Boolean).join("\n");
+  const own = ownWords(ctx.item);
   const target = analysisTarget(rules.lang as Lang, rules.always_my_language === true, own);
   // What an automatic lookup found about the post (core#142): given on the item's first attempt only. An attempt
   // that failed, for whatever reason, is followed by attempts made exactly as for an item that has none, so the

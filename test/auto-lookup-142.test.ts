@@ -216,9 +216,13 @@ describe("core#142: an answer with `related` (a post that is only a title and to
     expect(ctx.isError).toBe(false);
     expect(ctx.data.item.body).toBe(POST_ANSWER.data.content);
     expect(ctx.data.item.auto_lookup.items).toEqual([{ kind: "repository", title: ENTRY.title, url: REPO, source: "github", reason: ENTRY.reason, confidence: 0.95, summary: ENTRY.summary }]);
+    // The account reads Chinese with the switch on, so its analyses are written in Chinese, and this request names
+    // English (the helper `call` sends `accept-language: en`): how a point begins is in the language of the analysis,
+    // what the block is is said in the request's, and it names that very opening (core#238).
     expect(ctx.data.item.auto_lookup.point_prefix).toBe(PREFIX_ZH);
-    expect(ctx.data.item.auto_lookup.note).toContain("自动查找，不是视频内容，也不是帖子正文：根据这条帖子上的文字、作者和话题在公开网页上自动找到的，可能找错。");
-    expect(ctx.data.item.auto_lookup.note).toContain("带上那一项的链接");
+    expect(ctx.data.item.auto_lookup.note).toContain(`that point begins with "${PREFIX_ZH}" and holds the link of the entry it comes from`);
+    expect(ctx.data.item.auto_lookup.note).toContain("Found automatically. Not from the video and not the post's own text: looked up on the public web from the post's caption, author and topics, and it may be wrong.");
+    expect(ctx.data.item.auto_lookup.note).toContain("holds the link of the entry it comes from");
     expect((await call(env, "GET", `/v1/assistant/items/${id}/context?for=analysis`, { token: helper.access })).json).toEqual(ctx.data);
     expect((await tool(env, chat.access, "get_context", { id, for: "deep_dive" })).data.item).not.toHaveProperty("auto_lookup");
   });
@@ -610,10 +614,11 @@ describe("core#142: the lookup goes with the item", () => {
       zh: "根据这条帖子上的文字、作者和话题自动找到的。不是视频里说的，也不是帖子里写的，可能找错。",
       en: "Found automatically from this post's caption, author and topics. Not what the video says, and not written in the post. It may be wrong.",
     });
-    // What an assistant is told quotes the mark of its own language, character for character.
-    expect(meta.shared_rules.auto_lookup.assistant_note.zh).toContain(`那条要点以「${PREFIX_ZH}」开头`);
+    // What an assistant is told has a place where the mark goes: served here as written, with the place not filled
+    // (core#238). With a context the core puts in the mark it gives beside it (auto-lookup-note-language-238.test.ts).
+    expect(meta.shared_rules.auto_lookup.assistant_note.zh).toContain("那条要点以「{point_prefix}」开头");
     expect(meta.shared_rules.auto_lookup.assistant_note.zh).toContain("根据这条帖子上的文字、作者和话题在公开网页上自动找到的");
-    expect(meta.shared_rules.auto_lookup.assistant_note.en).toContain(`that point begins with "${PREFIX_EN}" and holds the link`);
+    expect(meta.shared_rules.auto_lookup.assistant_note.en).toContain('that point begins with "{point_prefix}" and holds the link');
     // The heading of the block and the mark of a point say the same thing in the same words.
     expect(PREFIX_EN.startsWith("Found automatically")).toBe(true);
     expect(meta.shared_rules.auto_lookup.label.en.startsWith("Found automatically")).toBe(true);
