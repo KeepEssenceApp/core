@@ -468,3 +468,77 @@ describe("core#238: the opening the context gives and the opening the built-in a
     }
   });
 });
+
+// ---------------------------------------------------------------- the language is told by what was recognized from the video (core#244)
+
+/**
+ * An item whose own title and text cannot tell a language: two letters between them, fewer than five. The title is
+ * the item's own, so the core gives it none of its wording: a title the core gives is among the words that are
+ * judged from, and its letters would count here (core#243).
+ */
+const BARE = { title: "A1", text: "B2 = 6.28" };
+/** What was recognized from the sound of such an item's video, in each language. Made up. */
+const SPOKEN: Record<Lang, string> = {
+  zh: "这是一段编造的话，是从视频的声音里识别出来的，讲的是一个排版工具，没有说它叫什么名字。",
+  en: "These are made-up words recognized from the sound of a video, about a typesetting tool that the video does not name.",
+};
+/** What the model's stand-in was last given to analyse. */
+const lastGiven = (calls: any[]) => {
+  const content = calls.filter((c) => c.request.system.startsWith("You analyse")).at(-1)!.request.messages[0].content;
+  return JSON.parse(typeof content === "string" ? content : content.find((b: any) => b.type === "text").text);
+};
+
+describe("core#244: where the language of an item is told only by what was recognized from its video, the opening the context gives and the opening the built-in assistant writes are one string, the one of that language", () => {
+  // In each cell the recognized words are in the language the account is not. Judged without them the item cannot be
+  // told and the opening is the account's: the other string. So a side that leaves them out gives another string
+  // than the side that does not.
+  const cells: { lang: Lang; spoken: Lang }[] = [
+    { lang: "zh", spoken: "en" },
+    { lang: "en", spoken: "zh" },
+  ];
+  for (const cell of cells) {
+    it(`a ${cell.lang} account, an item of two letters of its own, recognized words in ${cell.spoken}: \`point_prefix\`, the opening \`note\` names and the opening the built-in assistant wrote are the ${cell.spoken} one; with the recognized words taken away the item is given the account's`, async () => {
+      const calls: any[] = [];
+      const env = makeEnv({ ...LLM, OUTBOUND: lookupModel(calls) });
+      const { filled } = await words(env);
+      const where = `${cell.lang} account, recognized words in ${cell.spoken}`;
+      const user = await owner(env, cell.lang, "off", `spoken-${cell.lang}@example.com`);
+      const id = await saveText(env, user.token, BARE.text, BARE.title);
+      await db(env, "UPDATE items SET recognized_text = ?, auto_lookup = ? WHERE id = ?", SPOKEN[cell.spoken], lookupColumn({ items: [ENTRY] }), id);
+      expect(await db(env, "SELECT title, body, recognized_text FROM items WHERE id = ?", id), where).toEqual([{ title: BARE.title, body: BARE.text, recognized_text: SPOKEN[cell.spoken] }]);
+
+      const { given, wrote, lang } = await analysedByTheBuiltIn(env, calls, user, id, where);
+      // The built-in assistant had the item's own title and text and, apart from them, the recognized words.
+      expect(lastGiven(calls), where).toMatchObject({ title: BARE.title, content: BARE.text, recognized_text: SPOKEN[cell.spoken] });
+      // It was told to write in the language of the recognized words, and began its point from the lookup with that language's opening.
+      expect(lang, where).toBe(cell.spoken);
+      expect(wrote, where).toBe(PREFIX[cell.spoken]);
+      // One string: the opening the context gave is the one the built-in assistant wrote, and it is not the account's.
+      expect(given.point_prefix, where).toBe(wrote);
+      expect(given.point_prefix, where).not.toBe(PREFIX[cell.lang]);
+      // `note` (no request here: the account's sentence) names that very string, once, and not the other.
+      expect(given.note, where).toBe(filled(cell.lang, cell.spoken));
+      expect(given.note.split(wrote), where).toHaveLength(2);
+      expect(given.note, where).not.toContain(PREFIX[cell.lang]);
+
+      // The context as a request in each language would get it: the title is the item's own in both, the opening
+      // is the same string, and `note` in the request's language names it.
+      const builtIn = (await builtinActor(env, user.userId, "worker"))!;
+      for (const passed of LANGS) {
+        const asRequest = (await getContext(env, builtIn, id, "analysis", BASE, passed)).item;
+        expect(asRequest, `${where}, ${passed} passed`).toMatchObject({ title: BARE.title, body: BARE.text, recognized_text: SPOKEN[cell.spoken] });
+        expect(asRequest.auto_lookup!.point_prefix, `${where}, ${passed} passed`).toBe(wrote);
+        expect(asRequest.auto_lookup!.note, `${where}, ${passed} passed`).toBe(filled(passed, cell.spoken));
+        expect(asRequest.auto_lookup!.note.split(wrote), `${where}, ${passed} passed`).toHaveLength(2);
+        expect(asRequest.auto_lookup!.note, `${where}, ${passed} passed`).not.toContain(PREFIX[cell.lang]);
+      }
+
+      // It is the recognized words that tell the language: the same item without them cannot be told, and the
+      // context gives it the account's opening.
+      await db(env, "UPDATE items SET recognized_text = NULL WHERE id = ?", id);
+      const without = (await getContext(env, builtIn, id, "analysis", BASE)).item;
+      expect(without, where).toMatchObject({ title: BARE.title, body: BARE.text, recognized_text: null });
+      expect(without.auto_lookup, where).toMatchObject({ point_prefix: PREFIX[cell.lang], note: filled(cell.lang, cell.lang), items: [ENTRY] });
+    });
+  }
+});
