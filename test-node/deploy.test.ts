@@ -400,10 +400,19 @@ describe("the proxy's access log (deploy/proxy/Caddyfile, deploy/docker-compose.
     expect(check).toContain(`image=$(sed -n 's/^    image: \\(caddy:[^ ]*\\)$/\\1/p' "$here/docker-compose.yml" | head -n 1)`);
     expect(check).toContain('cp "$here/docker-compose.yml" "$work/deploy/docker-compose.yml"');
     expect(check).toContain(`sed -e 's/^\\(\\t\\tlb_try_duration\\) 90s$/\\1 2s/' -e 's/^\\(\\t\\t\\troll_size\\) 100MiB$/\\1 1MiB/' "$here/proxy/Caddyfile" > "$work/deploy/proxy/Caddyfile"`);
-    // The two lines of the Caddyfile its copy changes are there to be changed; how long a file is kept is read from
+    // And the minute of the day at which the copy rolls: 12 hours after the run began, never 00:00 UTC, or the
+    // minute after that where it would be the Caddyfile's own (a run across 00:00 UTC failed for it, core#240).
+    expect(check).toContain("at=$(( ($(date +%s) / 60 + 720) % 1440 ))");
+    expect(check).toContain(`[ "$(printf '%02d:%02d' $((at / 60)) $((at % 60)))" != "$(sed -n 's/^\\t\\t\\troll_at \\([0-9][0-9]:[0-9][0-9]\\)$/\\1/p' "$here/proxy/Caddyfile")" ] || at=$(( (at + 1) % 1440 ))`);
+    expect(check).toContain(`sed 's/^\\(\\t\\t\\troll_at\\) [0-9][0-9]:[0-9][0-9]$/\\1 '"$(printf '%02d:%02d' $((at / 60)) $((at % 60)))"'/' "$work/deploy/proxy/Caddyfile" > "$work/Caddyfile"`);
+    expect(check).toContain('cat "$work/Caddyfile" > "$work/deploy/proxy/Caddyfile"');
+    // The copy differs from the Caddyfile in those three lines and in no other, or the check does not begin.
+    expect(check).toContain(`[ "$(diff "$here/proxy/Caddyfile" "$work/deploy/proxy/Caddyfile" | grep -c '^[<>]')" = 6 ] \\\n  || { echo "proxy-log-check: lb_try_duration 90s, roll_size 100MiB and roll_at with a minute of the day (00:00) are not in $here/proxy/Caddyfile, each as one line`);
+    // The three lines of the Caddyfile its copy changes are there to be changed; how long a file is kept is read from
     // the Caddyfile and left as it is.
     expect(caddyfile.match(/^\t\tlb_try_duration 90s$/gm)).toHaveLength(1);
     expect(caddyfile.match(/^\t\t\troll_size 100MiB$/gm)).toHaveLength(1);
+    expect(caddyfile.match(/^\t\t\troll_at 00:00$/gm)).toHaveLength(1);
     expect(check).toContain(`keep=$(sed -n 's/^\\t\\t\\troll_keep_for \\([0-9][0-9]*\\)d$/\\1/p' "$here/proxy/Caddyfile")`);
     expect(check).not.toMatch(/roll_keep_for[^\n]*\/[^\n]*> "\$work/);
     // $here is read from, never written to: not deploy/.env, not proxy/upstream. A project and a port of its own.
@@ -467,7 +476,7 @@ describe("the hourly cleaning of the proxy's access log on the host (deploy/prox
     const older = Number(/^older=(\d+)$/m.exec(cleaner)![1]);
     expect(older).toBe(13 * 24);
     expect(older + 1).toBeLessThan(14 * 24);
-    expect(told(timer)).toEqual(["[Unit]", "[Timer]", "OnCalendar=hourly", "Persistent=true", "[Install]", "WantedBy=timers.target"]);
+    expect(told(timer)).toEqual(["[Unit]", "[Timer]", "OnCalendar=*-*-* *:17:00 UTC", "Persistent=true", "[Install]", "WantedBy=timers.target"]);
     // What the proxy itself keeps a file for is not changed by this, and the steps give both numbers.
     expect(caddyfile.match(/^\t\t\troll_keep_for 11d$/gm)).toHaveLength(1);
     for (const said of ["每小时一次", "超过 13×24 小时的行去掉", "13 天加 1 小时", "`Persistent=true`", "不另起宿主机上的 cron"]) expect(steps, said).toContain(said);
