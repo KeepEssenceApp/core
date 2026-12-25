@@ -219,7 +219,12 @@ export const updateItemThreadTurn: Handler = async (cx) => {
   } else if (action === "keep" && row.answer && !row.note_id) {
     const { answer: text, assistant: signed } = JSON.parse(row.answer) as AskResult;
     const question = row.question.replace(/\s*\n\s*/g, " ");
-    const label = cx.lang === "zh" ? "问：" : "Question: ";
+    // A note is stored for the user to read later, so what the core itself words in it is in the language of the
+    // account, whatever language the request that keeps it names (core#236): the word before the question, and the
+    // title where the item has none of its own. The title the note remembers of its item is so too (createNote),
+    // and one note is in one language. The answer to this request is the conversation, in the request's language.
+    const stored = cx.user!.lang;
+    const label = stored === "zh" ? "问：" : "Question: ";
     try {
       // The note records the question on its own too (`question`), the very words of the body's first line without
       // the label: a list tells the notes kept from one item apart by it, and no reader has to know how the body is written.
@@ -227,7 +232,7 @@ export const updateItemThreadTurn: Handler = async (cx) => {
       // the second finds the id taken, writes nothing, and the turn already names the note.
       await createNote(
         cx.env, cx.user!,
-        { title: truncate(displayTitle(item, cx.lang), 200), body: `> ${label}${question}\n\n${text}`, question, itemId: item.id, assistantId: signed.id, assistantName: signed.name, submittedBy: "user" },
+        { title: truncate(displayTitle(item, stored), 200), body: `> ${label}${question}\n\n${text}`, question, itemId: item.id, assistantId: signed.id, assistantName: signed.name, submittedBy: "user" },
         (note) => sql(cx, `UPDATE item_thread_turns SET note_id = ?4 WHERE ${OWNER} AND id = ?3`, id, note.id),
         `note_${await sha256Hex(JSON.stringify([cx.user!.id, item.id, id]))}`,
       );
