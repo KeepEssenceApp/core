@@ -375,9 +375,9 @@ describe("core#232: a question about an item names the item to the model in the 
     }
   });
 
-  // The note's own title is left as it was: the contract names it (`info.description`: the title an item is given
-  // "on a note kept from one" is in the language of the request), so core#232 does not move it.
-  it("an answer kept as a note: the title it remembers of its item is stored, in the language of the account; its own title is as it was, in the language of the request that keeps it", async () => {
+  // The note's own title followed the request until core#236: a note is stored for the user to read later, and is in
+  // one language, the account's. More of it in test/kept-note-language-236.test.ts.
+  it("an answer kept as a note: its own title and the title it remembers of its item are stored, in the language of the account; the answer to the request that keeps it is in that request's", async () => {
     const calls: any[] = [];
     const env = makeEnv({ ...LLM, ASK_RATE_PER_MINUTE: "1000", OUTBOUND: model(calls) });
     for (const lang of LANGS) {
@@ -397,11 +397,11 @@ describe("core#232: a question about an item names the item to the model in the 
           expect(noteId, `${lang} account, ${say(named)}, item ${i}, ${how}`).toBeTruthy();
           // The answer to this request is the conversation, read now: its title is in the language of the request.
           expect(kept.title, `${lang} account, ${say(named)}, item ${i}, ${how}, the conversation's title`).toBe(want[i]);
-          // The note, whichever language it is read with later: its own title as the request that kept it named,
-          // the title it remembers of its item as the account has it.
+          // The note, whichever language it is read with later: its own title and the title it remembers of its
+          // item, both as the account has them.
           for (const later of LANGS) {
             const note = (await send(env, "GET", `/v1/notes/${noteId}`, a.user.token, later)).json;
-            expect([note.title, note.origin.item_title], `${lang} account, kept under ${say(named)} (${how}), read in ${later}, item ${i}`).toEqual([want[i], titles(lang)[i]]);
+            expect([note.title, note.origin.item_title], `${lang} account, kept under ${say(named)} (${how}), read in ${later}, item ${i}`).toEqual([titles(lang)[i], titles(lang)[i]]);
           }
         }
       }

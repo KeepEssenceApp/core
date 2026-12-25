@@ -394,7 +394,9 @@ describe("project#8 a conversation about an item, kept with the item", () => {
     const kept = await call(env, "POST", `/v1/items/${id}/thread/${tid(1)}`, { token: ann.token, body: { action: "keep", attempt: 1 }, headers: { "accept-language": "zh" } });
     const noteId = kept.json.turns[0].note_id;
     const one = (await call(env, "GET", `/v1/notes/${noteId}`, { token: ann.token })).json;
-    expect(one.body.split("\n")[0]).toBe("> 问：两分钟的说法 凭的是哪一段？");
+    // The word before the question is stored with the note, in the language of the account (English here), not in
+    // that of the page that kept it (core#236). A note whose body opens with the Chinese word: test/kept-note-language-236.test.ts.
+    expect(one.body.split("\n")[0]).toBe("> Question: 两分钟的说法 凭的是哪一段？");
     expect(one.question).toBe("两分钟的说法 凭的是哪一段？");
     expect((await call(env, "GET", `/v1/notes?item_id=${id}`, { token: ann.token })).json.notes[0].question).toBe("两分钟的说法 凭的是哪一段？");
   });
