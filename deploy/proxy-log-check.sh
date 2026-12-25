@@ -21,9 +21,12 @@
 #     it, while the proxy writes, in both ways the proxy can hold its file, with the proxy stopped, and with the
 #     access log switched off: after each, no line in the directory is older than 13 x 24 h, no line that was
 #     written meanwhile is missing, and there is no NUL byte in the log.
-# Two numbers of the Caddyfile are others in the copy it runs on: the proxy holds a request for an application it
-# cannot reach for 2 s, not 90 s, so that the requests it answers 502 itself do not take minutes; and the log is
-# rolled at 1 MiB, not 100 MiB, so that a roll can be had by writing 1 MiB. How long a file is kept is as it is.
+# Three things of the Caddyfile are others in the copy it runs on: the proxy holds a request for an application it
+# cannot reach for 2 s, not 90 s, so that the requests it answers 502 itself do not take minutes; the log is
+# rolled at 1 MiB, not 100 MiB, so that a roll can be had by writing 1 MiB; and the minute of the day at which the
+# log is rolled is not 00:00 UTC but the one 12 hours after this run began, so that the proxy does not put a new
+# access.log in the place of the one that is being checked in the middle of a run (a run across 00:00 UTC failed
+# for that, core#240). The roll at that minute is not checked here. How long a file is kept is as it is.
 # To be run again whenever the proxy's image, its `log` block or the cleaning script changes. It takes from half
 # a minute to more than three, by the machine (deploy/README.md has the times that were measured, and where).
 #
@@ -99,8 +102,15 @@ times() { local i; for i in $(seq 1 "$2"); do printf '%s ' "$1"; done; }
 mkdir -p "$work/deploy/proxy" "$work/tools"
 cp "$here/docker-compose.yml" "$work/deploy/docker-compose.yml"
 sed -e 's/^\(\t\tlb_try_duration\) 90s$/\1 2s/' -e 's/^\(\t\t\troll_size\) 100MiB$/\1 1MiB/' "$here/proxy/Caddyfile" > "$work/deploy/proxy/Caddyfile"
-[ "$(diff "$here/proxy/Caddyfile" "$work/deploy/proxy/Caddyfile" | grep -c '^[<>]')" = 4 ] \
-  || { echo "proxy-log-check: lb_try_duration 90s and roll_size 100MiB are not in $here/proxy/Caddyfile, each as one line: the copy would hold a request as long, and roll as late, as the original" >&2; exit 2; }
+# The minute of the day the copy rolls at: 12 hours from now, so that no run comes near it. It is counted from the
+# seconds since 1970, whose days are UTC days of 86400 s (the container's clock is UTC), with no option of `date`
+# that only one kind of it has. When that minute is the Caddyfile's own, it is the minute after it.
+at=$(( ($(date +%s) / 60 + 720) % 1440 ))
+[ "$(printf '%02d:%02d' $((at / 60)) $((at % 60)))" != "$(sed -n 's/^\t\t\troll_at \([0-9][0-9]:[0-9][0-9]\)$/\1/p' "$here/proxy/Caddyfile")" ] || at=$(( (at + 1) % 1440 ))
+sed 's/^\(\t\t\troll_at\) [0-9][0-9]:[0-9][0-9]$/\1 '"$(printf '%02d:%02d' $((at / 60)) $((at % 60)))"'/' "$work/deploy/proxy/Caddyfile" > "$work/Caddyfile"
+cat "$work/Caddyfile" > "$work/deploy/proxy/Caddyfile"
+[ "$(diff "$here/proxy/Caddyfile" "$work/deploy/proxy/Caddyfile" | grep -c '^[<>]')" = 6 ] \
+  || { echo "proxy-log-check: lb_try_duration 90s, roll_size 100MiB and roll_at with a minute of the day (00:00) are not in $here/proxy/Caddyfile, each as one line: the copy would hold a request as long, roll as late, or roll at the same minute of the day, as the original" >&2; exit 2; }
 printf 'to core-blue:8801\n' > "$work/deploy/proxy/upstream"
 
 # Files of other days, made up, as the proxy's user: $1 is now (seconds), $2 the days a file is kept. A rolled-off
