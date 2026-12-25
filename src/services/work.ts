@@ -849,8 +849,13 @@ export async function getContext(env: Env, actor: AssistantActor, itemId: string
   // What an automatic lookup found about the post (core#142), for the analysis only, and only the entries the
   // reader service marked as shown. A block of its own that says what it is: not the item's content. Absent when
   // there is nothing, so an item without it is handed out exactly as before.
+  // Neither of the two texts beside the entries is stored; each is worded here, and by a rule of its own (core#238).
+  // `note` is read now, by the assistant that asked for this context: like the titles above it is in the language
+  // of that request, and in the account's where there is no request. `point_prefix` is the start of a point of the
+  // analysis, which is stored for the user to read later: it is in the language of the account, whatever the
+  // request names, and is not to be moved along with `note`.
   const found = purpose === "analysis" ? lookupForAnalysis(item.auto_lookup) : [];
-  const lookup = found.length > 0 ? { note: sharedText("auto_lookup.assistant_note", user.lang), point_prefix: sharedText("auto_lookup.point_prefix", user.lang), items: found } : null;
+  const lookup = found.length > 0 ? { note: sharedText("auto_lookup.assistant_note", titled), point_prefix: sharedText("auto_lookup.point_prefix", user.lang), items: found } : null;
   return {
     item: {
       id: item.id,

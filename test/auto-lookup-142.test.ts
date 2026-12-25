@@ -216,9 +216,11 @@ describe("core#142: an answer with `related` (a post that is only a title and to
     expect(ctx.isError).toBe(false);
     expect(ctx.data.item.body).toBe(POST_ANSWER.data.content);
     expect(ctx.data.item.auto_lookup.items).toEqual([{ kind: "repository", title: ENTRY.title, url: REPO, source: "github", reason: ENTRY.reason, confidence: 0.95, summary: ENTRY.summary }]);
+    // The account reads Chinese and this request names English (the helper `call` sends `accept-language: en`):
+    // how a point begins is in the account's language, what the block is is said in the request's (core#238).
     expect(ctx.data.item.auto_lookup.point_prefix).toBe(PREFIX_ZH);
-    expect(ctx.data.item.auto_lookup.note).toContain("自动查找，不是视频内容，也不是帖子正文：根据这条帖子上的文字、作者和话题在公开网页上自动找到的，可能找错。");
-    expect(ctx.data.item.auto_lookup.note).toContain("带上那一项的链接");
+    expect(ctx.data.item.auto_lookup.note).toContain("Found automatically. Not from the video and not the post's own text: looked up on the public web from the post's caption, author and topics, and it may be wrong.");
+    expect(ctx.data.item.auto_lookup.note).toContain("holds the link of the entry it comes from");
     expect((await call(env, "GET", `/v1/assistant/items/${id}/context?for=analysis`, { token: helper.access })).json).toEqual(ctx.data);
     expect((await tool(env, chat.access, "get_context", { id, for: "deep_dive" })).data.item).not.toHaveProperty("auto_lookup");
   });
