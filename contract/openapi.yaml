@@ -223,6 +223,7 @@ x-switches:
 
 # One copy of the rules every client shares (served by GET /v1/meta).
 x-shared-rules:
+  # A `{name}` in a sentence below is a place: where the core itself gives the sentence, in an answer or in a notification, it has filled the place; `GET /v1/meta` gives the sentence as it is written here, with the place not filled.
   secret_like:
     description: >
       Content that looks like a password or a credential. A client must ask the user before
@@ -319,12 +320,16 @@ x-shared-rules:
       be about something else. A client shows them apart from `body` and `recognized_text`, under `label` and
       with `note`. `point_prefix` is how a point of an analysis that says something from an entry begins; the
       point also holds the entry's `url`. `assistant_note` is given to an assistant together with the entries.
+      Where `assistant_note` says `{point_prefix}`, the core, when it gives the note with a context
+      (`ItemContext.item.auto_lookup`), puts in the `point_prefix` it gives beside it, which is in the language
+      the analysis of that item is to be written in: the opening the note names is the string given beside it,
+      whatever language the note itself is in.
     label: { zh: "自动查找，不是视频内容", en: "Found automatically, not from the video" }
     note: { zh: "根据这条帖子上的文字、作者和话题自动找到的。不是视频里说的，也不是帖子里写的，可能找错。", en: "Found automatically from this post's caption, author and topics. Not what the video says, and not written in the post. It may be wrong." }
     point_prefix: { zh: "自动查找（不是视频内容）：", en: "Found automatically (not from the video): " }
     assistant_note:
-      zh: "自动查找，不是视频内容，也不是帖子正文：根据这条帖子上的文字、作者和话题在公开网页上自动找到的，可能找错。解读里凡是出自这里的话，只写在要点里，那条要点以「自动查找（不是视频内容）：」开头，并带上那一项的链接；概述、关键事实和关联提示里不写；不写成视频里说的、帖子里写的或作者说的。"
-      en: "Found automatically. Not from the video and not the post's own text: looked up on the public web from the post's caption, author and topics, and it may be wrong. In an analysis, whatever is taken from here goes only into a point, and that point begins with \"Found automatically (not from the video): \" and holds the link of the entry it comes from. Nothing of it goes into the summary, the key fact or the related hint, and it is never written as what the video, the post or the author says."
+      zh: "自动查找，不是视频内容，也不是帖子正文：根据这条帖子上的文字、作者和话题在公开网页上自动找到的，可能找错。解读里凡是出自这里的话，只写在要点里，那条要点以「{point_prefix}」开头，并带上那一项的链接；概述、关键事实和关联提示里不写；不写成视频里说的、帖子里写的或作者说的。"
+      en: "Found automatically. Not from the video and not the post's own text: looked up on the public web from the post's caption, author and topics, and it may be wrong. In an analysis, whatever is taken from here goes only into a point, and that point begins with \"{point_prefix}\" and holds the link of the entry it comes from. Nothing of it goes into the summary, the key fact or the related hint, and it is never written as what the video, the post or the author says."
   notifications:
     # The `title_*` sentences: what each one means stands in its first two or three characters (a folded card on Android shows no more of the heading line).
     title_analysis: { zh: "解读好了", en: "Analysis ready" }
@@ -4187,8 +4192,8 @@ components:
                 never written as what the video, the post or the author says.
               required: [note, point_prefix, items]
               properties:
-                note: { type: string, description: "What these entries are and how an analysis may use them (`shared_rules.auto_lookup.assistant_note`), in the language of the request: it is worded when the context is given and is not stored." }
-                point_prefix: { type: string, description: "How a point that says something from an entry begins, in the language of the account (`shared_rules.auto_lookup.point_prefix`). For an analysis written in the other language, use that language's text. It is in the language of the account, not that of the request, because it is written at the start of a point of the analysis, which is stored for the user to read later." }
+                note: { type: string, description: "What these entries are and how an analysis may use them (`shared_rules.auto_lookup.assistant_note`), in the language of the request: it is worded when the context is given and is not stored. The opening it names for a point is the `point_prefix` given beside it, put in where the sentence says `{point_prefix}`: the same string, in the language the analysis is to be written in, whatever the language of the note." }
+                point_prefix: { type: string, description: "How a point that says something from an entry begins (`shared_rules.auto_lookup.point_prefix`), in the language the analysis of this item is to be written in: that of the account when `always_my_language` is on or when the item's own language cannot be told, and otherwise that of the item itself (`Rules.lang`, `Rules.always_my_language`). It is in the language of the analysis, not that of the request, because it is written at the start of a point of the analysis, which is stored for the user to read later." }
                 items:
                   type: array
                   description: "The entries handed to the analysis: those of `Item.auto_lookup` whose `url` is at most 160 characters, so that a point can hold it."
