@@ -1,14 +1,18 @@
-# Starts keepessence-proxy-log-clean.service every hour, at the full hour or within the minute after it that
-# systemd allows itself (deploy/README.md, "代理的访问日志").
+# Starts keepessence-proxy-log-clean.service every hour, at 17 minutes past the hour or within the minute after
+# that which systemd allows itself (deploy/README.md, "代理的访问日志"). Not at the full hour: at 00:00 UTC the proxy
+# rolls access.log off (roll_at in deploy/proxy/Caddyfile), and a run that has listed the rolled-off files when
+# that happens leaves the one just rolled off to the next run (core#245). The hour is UTC's, whatever time zone
+# the host keeps: every 60 minutes, also on the day a zone sets its clocks back, when an hour of the host's own
+# time is there twice and a time written in it comes once.
 # Installed in /etc/systemd/system as keepessence-proxy-log-clean.timer by deploy/proxy-log-clean-install.sh.
 [Unit]
 Description=KeepEssence proxy: every hour, lines older than 13 x 24 h are taken out of the access log
 Documentation=https://github.com/KeepEssenceApp/core/blob/main/deploy/README.md
 
 [Timer]
-OnCalendar=hourly
+OnCalendar=*-*-* *:17:00 UTC
 # The time of the last run is kept on disk. When the timer is started and an hour's run was missed meanwhile (the
-# host was down), the service is run once at once, not at the next full hour.
+# host was down), the service is run once at once, not at the next 17 minutes past the hour.
 Persistent=true
 
 [Install]

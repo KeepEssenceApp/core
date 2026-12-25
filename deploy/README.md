@@ -580,9 +580,9 @@ deploy/web.sh use <tag>            # 换网页的版本（或退回上一个）�
     1. **有一天没换成**（上面那两种原因）。那个文件里就不止一天的行，名字却是后来换下来的那一刻：同一个文件每少换一次，里面最老的一行多留一天。连着少换两次，15 天。所以不要在 00:00 UTC（悉尼 11:00，冬令时 10:00）前后重建或重启代理；重建、重启之后发一个请求（`curl -sI -o /dev/null http://127.0.0.1:8801/`），定时器就起来了。
     2. **代理停着的那段时间**。换下来的文件和 `access.log` 原样留着，停几天就多留几天。
     3. **访问日志关掉之后**（“关掉”一节），或者代理退回到没有访问日志的提交之后。不再轮转，也就不再删。
-  - **第二层，宿主机上的定时清理：每小时一次，超过 13×24 小时的行去掉，按每一行自己的 `ts`。** 它不靠代理，上面三种情况都由它兜住（cto 在 core#189 上定的：评论 c7826397048、c7826535623）。装、拆、它做什么，见“宿主机上的定时清理”。最坏是 13 天加 1 小时（两次运行之间），再加 systemd 允许自己晚的至多 1 分钟和一次运行的几秒：离 14×24 小时还有将近 23 小时。
+  - **第二层，宿主机上的定时清理：每小时一次，超过 13×24 小时的行去掉，按每一行自己的 `ts`。** 它不靠代理，上面三种情况都由它兜住（cto 在 core#189 上定的：评论 c7826397048、c7826535623）。装、拆、它做什么，见“宿主机上的定时清理”。每小时的第 17 分跑（按 UTC，和宿主机的时区、夏令时无关），不在整点：00:00 UTC 是代理到点换文件的那一刻，错开它。最坏是 13 天加 1 小时（两次运行之间），再加 systemd 允许自己晚的至多 1 分钟和一次运行的几秒：离 14×24 小时还有将近 23 小时。
   - **还会留过 14 天的，只有这一层没在跑、又赶上第一层守不住的时候**：
-    1. **宿主机本身停机**超过大约 23 小时。停机的时候清不了；开机后定时器先补跑一次（`Persistent=true`），不等下一个整点。
+    1. **宿主机本身停机**超过大约 23 小时。停机的时候清不了；开机后定时器先补跑一次（`Persistent=true`），不等下一个第 17 分。
     2. **定时器被拆掉、被停用，或者每一次运行都失败**，持续超过大约 23 小时。怎么看见：见“宿主机上的定时清理”里的“看它在不在跑”。
 - **最多占多少盘**：换下来的文件最多留 30 个，再多就先删最旧的，不满 11 天也删：最多 31 个 100 MiB 的文件，约 3 GiB，来多少请求都是这个数。一行 200 到 300 字节：一天 10 万个请求约 25 MB，12 天约 300 MB。12 天里的请求要多到装满 30 个文件（一千两百万个上下），最旧的才会不满 11 天就没了。
 - **盘满了，代理照常应答**：写不进去的行就丢了，请求不受影响。每丢一行，代理自己的输出（`$C logs app`）里有一行 `write error: write /var/log/caddy/access.log: no space left on device`，里面没有请求的内容。
@@ -637,7 +637,7 @@ sudo setpriv --reuid=10001 --regid=10001 --clear-groups sh -s -- --dry-run /srv/
 #   （三个文件留着：改对之后重跑这一步，或者 --remove）
 sudo deploy/proxy-log-clean-install.sh /srv/keepessence/proxy-logs
 # 3 看
-systemctl list-timers keepessence-proxy-log-clean.timer --no-pager              # NEXT 是下一个整点
+systemctl list-timers keepessence-proxy-log-clean.timer --no-pager              # NEXT 是下一个第 17 分（按 UTC；…:17:00）
 sudo journalctl -u keepessence-proxy-log-clean.service -n 3 --no-pager          # 刚才那一次的一行数
 ```
 
@@ -658,7 +658,7 @@ systemctl list-unit-files 'keepessence*' --no-pager       # 0 unit files listed
 ```sh
 systemctl is-enabled keepessence-proxy-log-clean.timer    # enabled
 systemctl is-active keepessence-proxy-log-clean.timer     # active
-systemctl list-timers keepessence-proxy-log-clean.timer --no-pager              # LAST 在一小时之内，NEXT 是下一个整点
+systemctl list-timers keepessence-proxy-log-clean.timer --no-pager              # LAST 在一小时之内，NEXT 是下一个第 17 分
 systemctl is-failed keepessence-proxy-log-clean.service   # 不是 failed（上一次运行拒绝或失败了，这里是 failed）
 sudo journalctl -u keepessence-proxy-log-clean.service --since -3h --no-pager   # 每小时一行数；拒绝、失败时是原因
 # 整个目录里最老一行的时刻（只打印这一个时刻）：不早于 13 天零 1 小时之前
@@ -672,7 +672,7 @@ sudo sh -c 'cat /srv/keepessence/proxy-logs/access*.log | grep -o "^ *{\"ts\":\"
   ```
 
   312 小时就是 13×24。`not blanked` 后面的数是这一次没盖成、留给下一个小时的行（盖之前再读，和判的时候不一样了）：连着几个小时都不是 0 才需要看。
-- **一次运行拒绝（退出码 2，什么都没改）或没做完（退出码 1），这个服务就是 `failed`**，`systemctl --failed` 列得出它，journal 里有原因。定时器不受影响，下一个整点照样再跑。拒绝的原因都是环境不对：目录不在了、不属于它跑的那个用户了、缺工具。
+- **一次运行拒绝（退出码 2，什么都没改）或没做完（退出码 1），这个服务就是 `failed`**，`systemctl --failed` 列得出它，journal 里有原因。定时器不受影响，下一个第 17 分照样再跑。拒绝的原因都是环境不对：目录不在了、不属于它跑的那个用户了、缺工具。
 - **宿主机停机的时候清不了**，开机后先补跑一次。这是已知的边界：停机超过大约 23 小时，停机之前已经满 13 天的行会过 14 天，到开机后的那一次补跑为止。
 
 **它做什么。**
@@ -1069,7 +1069,7 @@ docker 不肯建、不肯起新容器时的退路在 `fe345e7` 上走了一遍�
 没有核对过的：
 
 - **代理的访问日志在服务器上的样子。** 本机的 `Cf-Connecting-IP` 是请求自己带的，没有经过隧道：经隧道来的请求这个头是不是每个都有、`peer` 里隧道容器的地址是什么样，要在服务器上看。Linux 上从宿主机 `127.0.0.1:8801` 来的请求 `peer` 是什么（本机是 compose 网络的网关地址）没有看过。没有真的跨过一次 00:00 UTC，也没有真的等过 11 天、14 天（上面是改了时刻、用名字里带着旧时刻的文件看的）。重建代理的那一下，隧道一侧的调用方看到什么、`cloudflared` 多久连上新的容器，没有量过。
-- **定时清理在服务器上的样子。** 没有在真的宿主机上装过。定时器到整点自己触发、重启之后先补跑一次（`Persistent`），都只在容器里看过（以 systemd 为 PID 1 的容器；补跑是把 systemd 记下的上次运行时刻往回拨、再启动定时器看的，重启的是容器，不是一台机器）。服务器上要有的东西没有在服务器上核对：POSIX 的 `sh`（核对用的是 dash）、有 `fflush` 的 `awk`（核对用的是 mawk 1.3.4）、`/usr/bin/setpriv`、`/proc/self/fd`、认得服务文件里那些选项的 systemd、日志目录属于代理的用户而不是 root。部署时装上之后看一次定时器的状态，再读一次日志里最老一行的时刻（“看它在不在跑”）。
+- **定时清理在服务器上的样子。** 没有在真的宿主机上装过。定时器到点自己触发、重启之后先补跑一次（`Persistent`），都只在容器里看过（以 systemd 为 PID 1 的容器；补跑是把 systemd 记下的上次运行时刻往回拨、再启动定时器看的，重启的是容器，不是一台机器）。服务器上要有的东西没有在服务器上核对：POSIX 的 `sh`（核对用的是 dash）、有 `fflush` 的 `awk`（核对用的是 mawk 1.3.4）、`/usr/bin/setpriv`、`/proc/self/fd`、认得服务文件里那些选项的 systemd、日志目录属于代理的用户而不是 root。部署时装上之后看一次定时器的状态，再读一次日志里最老一行的时刻（“看它在不在跑”）。
 - **不停机升级在服务器上的样子。** 上面是在 x86_64 的开发机上、没有隧道的情况下走的。没有核对：`caddy:2.11.9-alpine` 在 arm64 上跑（镜像有 arm64 版本）；`cloudflared` 连着的时候把 `app` 换成代理，它是不是下一次连接就连到代理、中间会不会被 compose 连带重启（脚本用的是 `--no-deps`，按文档不会）；`upgrade.sh` 发现隧道的容器在、往 `COMPOSE_PROFILES` 里加 `tunnel` 的那一步；隧道发来的 `cf-connecting-ip` 经代理后原样到达应用（代理不改请求头，本机只验了 `x-forwarded-proto`）。第一次在服务器上做之前，先 `$C config -q` 看配置能解析，做完按“看日志、进容器、停和起”里的命令看一遍。
 - **跨过整点的重叠切换**（整点的认领）只在测试里验过，没有在容器里等到一个真的整点。
 - **带着真的迁移的升级。** 走的几次新旧镜像的迁移文件相同。重叠切换时新进程跑新增的迁移、旧进程同时在写，以及 `--stop-first` 时迁移跑得久、请求被按住接近 90 秒，都没有实际跑过。

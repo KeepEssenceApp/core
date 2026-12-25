@@ -467,7 +467,7 @@ describe("the hourly cleaning of the proxy's access log on the host (deploy/prox
     const older = Number(/^older=(\d+)$/m.exec(cleaner)![1]);
     expect(older).toBe(13 * 24);
     expect(older + 1).toBeLessThan(14 * 24);
-    expect(told(timer)).toEqual(["[Unit]", "[Timer]", "OnCalendar=hourly", "Persistent=true", "[Install]", "WantedBy=timers.target"]);
+    expect(told(timer)).toEqual(["[Unit]", "[Timer]", "OnCalendar=*-*-* *:17:00 UTC", "Persistent=true", "[Install]", "WantedBy=timers.target"]);
     // What the proxy itself keeps a file for is not changed by this, and the steps give both numbers.
     expect(caddyfile.match(/^\t\t\troll_keep_for 11d$/gm)).toHaveLength(1);
     for (const said of ["每小时一次", "超过 13×24 小时的行去掉", "13 天加 1 小时", "`Persistent=true`", "不另起宿主机上的 cron"]) expect(steps, said).toContain(said);
