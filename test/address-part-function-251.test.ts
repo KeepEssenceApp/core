@@ -31,6 +31,8 @@ const WITH_PART: [what: string, came: string, kept: string][] = [
   ["a host that ends with a dot", "https://someone:made-up-word@example.com./x", "https://example.com./x"],
   ["a host that looks like a part of its own", "https://example.com@other.example.com/x", "https://other.example.com/x"],
   ["no path", "https://someone:made-up-word@example.com", "https://example.com"],
+  ["nothing but a slash for the path", "https://someone@example.com/", "https://example.com/"],
+  ["a slash at the end of the path", "https://someone:made-up-word@example.com/slash-at-the-end/", "https://example.com/slash-at-the-end/"],
   ["the query string begins right after the host", "https://someone:made-up-word@example.com?to=a@b", "https://example.com?to=a@b"],
   ["the # begins right after the host", "https://someone:made-up-word@example.com#a@b", "https://example.com#a@b"],
   ["a backslash where the path begins", "https://someone:made-up-word@example.com\\x?a=b", "https://example.com\\x?a=b"],
