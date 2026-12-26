@@ -7,7 +7,7 @@ import { NO_CONTENT, type Cx, type Handler, type UserRow } from "../types";
 import { iso, parseJson } from "../util";
 import { LIMITS } from "../env";
 import { listAssistants } from "../services/accounts";
-import { digestParts, type DigestRow } from "../services/digests";
+import { digestParts, isShortDigest, type DigestRow } from "../services/digests";
 import { ITEM_FROM, ITEM_SELECT, endsAt, itemView, namesOf, signature, type ItemJoined, type Names } from "../services/items";
 import { lookupView } from "../services/lookup";
 import { noteView, type NoteRow } from "../services/notes";
@@ -129,6 +129,8 @@ async function* exportParts(cx: Cx): AsyncGenerator<string> {
       return {
         day: d.day,
         read: d.read_at !== null,
+        // A short version says so (core#181): its summary is the core's own sentence, its question is "" and nobody signed it.
+        short: isShortDigest(d),
         created_at: iso(d.created_at),
         covers: parseJson<string[]>(d.covers, [d.day]),
         summary: d.summary ?? "",

@@ -4,7 +4,7 @@
 import { describe, expect, it } from "vitest";
 import { advance } from "../src/clock";
 import { runMinute } from "../src/cron";
-import { analysed, builtinModel, call, claim, db, HOUR_MS, LLM, makeEnv, refresh, submit, withHelper, type Outbound } from "./helpers";
+import { analysed, builtinModel, call, claim, db, HOUR_MS, LLM, makeEnv, refresh, SHORT_SUMMARY, submit, withHelper, type Outbound } from "./helpers";
 
 const isDigest = (c: any) => c.request.system.startsWith("You write");
 const contentOf = (c: any) => JSON.parse(typeof c.request.messages[0].content === "string" ? c.request.messages[0].content : c.request.messages[0].content[0].text);
@@ -248,7 +248,7 @@ describe("core#3 (QA's review of 6f28c34): the model is paid for two answers per
   const total = (rows: { calls: number }[]) => rows.reduce((n, r) => n + r.calls, 0);
   const written = async (env: any) => (await db(env, "SELECT status, summary, question FROM digests WHERE status = 'done'")) as { summary: string; question: string }[];
 
-  it("an answer that is not JSON on every Cron run: two answers in all, both on record, and no digest is made up", async () => {
+  it("an answer that is not JSON on every Cron run: two answers in all, both on record, and the digest that is written is the core's own short version, with nothing made up", async () => {
     const { ann } = await dayOf(16);
     const calls: any[] = [];
     const env = makeEnv({ ...LLM, OUTBOUND: builtinModel(calls, { digest: () => "not json" }) });
@@ -262,10 +262,12 @@ describe("core#3 (QA's review of 6f28c34): the model is paid for two answers per
     expect(rows.reduce((n, r) => n + r.input_tokens, 0)).toBe(240);
     expect(rows.reduce((n, r) => n + r.output_tokens, 0)).toBe(80);
     expect(rows.every((r) => r.items === 0)).toBe(true);
-    // Honest: no digest, so no summary, no question, no list of worth items from nowhere.
-    expect(await written(env)).toEqual([]);
+    // Honest: no summary, no question and no list of worth items from nowhere. Since core#181 the day is not left without
+    // a digest: the core writes the short version, whose summary is its own one sentence and whose question is empty.
+    expect(await written(env)).toEqual([{ status: "done", summary: SHORT_SUMMARY.en, question: "" }]);
     const latest = await call(env, "GET", "/v1/digests/latest", { token: ann.token });
-    expect(latest.json.summary ?? null).toBeNull();
+    expect(latest.json).toMatchObject({ short: true, summary: SHORT_SUMMARY.en, question: "", worth: [], counts: { saved: 16, worth: 0 }, assistant: { id: "", name: "" } });
+    expect(latest.json.rest).toHaveLength(16);
     // The usage the user is shown agrees with what was asked.
     const usage = (await call(env, "GET", "/v1/usage", { token: ann.token })).json.assistants.find((u: any) => u.name === "Built-in assistant");
     expect(usage).toMatchObject({ calls: 2 });
@@ -345,7 +347,7 @@ describe("core#3 (QA's review of 6f28c34): the model is paid for two answers per
   };
 
   for (const [what, answer] of ANOMALIES) {
-    it(`${what} that carries its usage on every Cron run: two answers in all, both on record at 240/80, and no digest is made up`, async () => {
+    it(`${what} that carries its usage on every Cron run: two answers in all, both on record at 240/80, and the digest that is written is the core's own short version, with nothing made up`, async () => {
       const { ann } = await dayOf(16);
       const model = odd([], [1, 2, 3, 4, 5, 6], answer, {});
       const env = makeEnv({ ...LLM, OUTBOUND: model.out });
@@ -359,8 +361,9 @@ describe("core#3 (QA's review of 6f28c34): the model is paid for two answers per
       expect(rows.reduce((n, r) => n + r.input_tokens, 0)).toBe(240);
       expect(rows.reduce((n, r) => n + r.output_tokens, 0)).toBe(80);
       expect(rows.every((r) => r.items === 0)).toBe(true);
-      expect(await written(env)).toEqual([]);
-      expect((await call(env, "GET", "/v1/digests/latest", { token: ann.token })).json.summary ?? null).toBeNull();
+      // core#181: the short version, which asked nobody (no row was added for it) and has nothing of the two answers.
+      expect(await written(env)).toEqual([{ status: "done", summary: SHORT_SUMMARY.en, question: "" }]);
+      expect((await call(env, "GET", "/v1/digests/latest", { token: ann.token })).json).toMatchObject({ short: true, summary: SHORT_SUMMARY.en, question: "", worth: [] });
       expect((await call(env, "GET", "/v1/usage", { token: ann.token })).json.assistants.find((u: any) => u.name === "Built-in assistant")).toMatchObject({ calls: 2 });
     });
 
@@ -416,7 +419,7 @@ describe("core#3 (QA's review of 6f28c34): the model is paid for two answers per
   });
 
   it("the next day's digest has a budget of its own", async () => {
-    const { ann } = await dayOf(16);
+    const { off, ann, helper } = await dayOf(16);
     const calls: any[] = [];
     const bad = builtinModel(calls, { digest: () => "not json" });
     const env = makeEnv({ ...LLM, OUTBOUND: bad });
@@ -425,11 +428,16 @@ describe("core#3 (QA's review of 6f28c34): the model is paid for two answers per
       advance(60_000);
     }
     expect(calls.filter(isDigest)).toHaveLength(2);
-    // The next evening: the same items still wait, and the model is asked again, for the new day.
+    // The sixteen items went into the first evening's short version (core#181) and do not wait any more: the next
+    // evening has an item of its own, and the model is asked again, for the new day.
     advance(24 * HOUR_MS);
     await runMinute(env);
+    expect(calls.filter(isDigest)).toHaveLength(2);
+    await refresh(off, helper);
+    await analysed(off, ann, helper, ["One more thought about tea and brewing."], SKIPPABLE);
+    await runMinute(env);
     expect(calls.filter(isDigest)).toHaveLength(3);
-    expect(ann.token).toBeTruthy();
+    expect(await db(env, "SELECT day FROM digests ORDER BY day")).toEqual([{ day: "2026-11-24" }, { day: "2026-11-25" }]);
   });
 });
 

@@ -168,6 +168,8 @@ x-limits:
   analysis_point_max_chars: 300
   analysis_points_max: 3
   digest_hour: 21
+  digest_short_hour: 23
+  digest_short_minute: 30
   notify_wait_seconds: 30
   notify_max_wait_seconds: 600
   text_max_chars: 200000
@@ -301,6 +303,14 @@ x-shared-rules:
     good_to_know: { zh: "知道就行", en: "Good to know" }
     skippable: { zh: "可以略过", en: "Skippable" }
   content_unavailable: { zh: "没取到内容", en: "Content could not be fetched" }
+  digest_short:
+    description: >
+      The short version of a daily digest (`Digest.short`): the one the core writes itself, without an
+      assistant. `summary` is the sentence the core stores as that digest's `summary`, in the language the
+      digest would have been written in. `label` is what a client shows on the digest's own page in the place
+      of the line that names the assistant: no assistant wrote this one.
+    summary: { zh: "这一份没能写出总结和睡前一问。条目都在，一条没少。", en: "The summary and the question to sleep on couldn't be written for this one. Every item is still here." }
+    label: { zh: "简版", en: "Short version" }
   video:
     description: >
       What an item says about its video, which is read apart from the item's text (`video_state`). The core
@@ -1873,7 +1883,7 @@ paths:
     get:
       tags: [read]
       operationId: getDigest
-      summary: One daily digest in its four fixed parts.
+      summary: One daily digest in its four fixed parts. A short version (`Digest.short`) has no summary of the day and no question.
       x-tier: read
       x-key: analyzer
       x-key-action: read
@@ -3769,12 +3779,32 @@ components:
       properties:
         day: { $ref: "#/components/schemas/Day" }
         read: { type: boolean }
+        short:
+          type: boolean
+          description: >
+            True for a short version: a digest the core wrote itself, without an assistant. False, or absent on
+            an older core, for a digest an assistant wrote. Only a digest that is the built-in assistant's to
+            write can become one, in two cases. One: the model has answered twice for the digest and no digest
+            came of it; it is not asked a third time and the short version is written at once. Two: the digest
+            is still not written at `x-limits.digest_short_hour`:`digest_short_minute` of its day in the user's
+            time zone, whatever the reason; from then on the model is not asked for it and the short version is
+            written. A digest that had nothing to cover before that time (its first analysis came later) is
+            still asked for, in one run; when that run gives no digest, the short version is written at once. A
+            digest another assistant is to write is never written by the core. A short version is a digest like
+            any other (one a day, it covers the same items, it can be marked read) with these differences:
+            `summary` is the sentence `x-shared-rules.digest_short.summary`; `worth` has every item whose
+            analysis judged it worth a deep dive and that the user had neither marked nor queued, with the
+            analysis's key fact as its `line`; `question` is `""`; `assistant` has an empty `id` and `name`.
+            `rest` is as in any digest. On the digest's own page a client shows
+            `x-shared-rules.digest_short.label` in the place of the line that names the assistant, and nothing
+            in the place of the question; lists of digests, the calendar and counts do not tell a short version
+            apart.
         counts:
           type: object
           properties:
             saved: { type: integer }
             worth: { type: integer }
-        summary: { type: string }
+        summary: { type: string, description: "A few sentences on what was saved. In a short version (`short`), the sentence `x-shared-rules.digest_short.summary`." }
         worth:
           type: array
           description: Items judged worth a deep dive that the user has not dealt with.
@@ -3785,7 +3815,7 @@ components:
               item_id: { type: string }
               title: { type: string, description: "Where the item has no title of its own, the one the core gave it: in the language of the account as it was when the digest was stored, whatever the language of the request (see the language of a request in `info.description`)." }
               site: { type: [string, "null"], description: "Name of the source site, the same value as the item's `site`. Never the raw address. Null when the item has no source or was deleted." }
-              line: { type: string }
+              line: { type: string, description: "One sentence with the conclusion. In a short version (`short`) it is the key fact of the item's analysis, whole, and `\"\"` when the analysis has none: then show the title alone, with no empty line and no placeholder." }
               verdict: { $ref: "#/components/schemas/Verdict" }
               available: { type: boolean, description: False once the item was deleted; the line stays. }
               in_queue: { type: boolean }
@@ -3803,8 +3833,8 @@ components:
               in_queue: { type: boolean }
               available: { type: boolean }
               can_restore: { type: boolean }
-        question: { type: string }
-        assistant: { $ref: "#/components/schemas/Signature" }
+        question: { type: string, description: "One question to sleep on. `\"\"` in a short version (`short`): then show nothing in its place, not its heading either." }
+        assistant: { $ref: "#/components/schemas/Signature", description: "The assistant that wrote the digest. In a short version (`short`) `id` and `name` are `\"\"`: no assistant wrote it." }
         previous_day: { type: [string, "null"] }
         next_day: { type: [string, "null"] }
 
@@ -4039,6 +4069,7 @@ components:
               read: { type: boolean }
               created_at: { type: [string, "null"], format: date-time }
               covers: { type: array, items: { $ref: "#/components/schemas/Day" }, description: The days this digest covers. }
+              short: { type: boolean, description: "True for a short version (`Digest.short`): the core wrote it itself, `summary` is its fixed sentence, `question` is `\"\"` and `assistant` has an empty `id` and `name`." }
               summary: { type: string }
               question: { type: string }
               worth:

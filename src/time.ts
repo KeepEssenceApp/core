@@ -48,10 +48,10 @@ export function localDay(ms: number, tz: string): string {
   return localParts(ms, tz).day;
 }
 
-/** The instant at which the wall clock in `tz` shows `day` at `hour`:00. */
-export function localToUtc(day: string, hour: number, tz: string): number {
+/** The instant at which the wall clock in `tz` shows `day` at `hour`:`minute` (`hour`:00 when no minute is given). */
+export function localToUtc(day: string, hour: number, tz: string, minute = 0): number {
   const [y, m, d] = day.split("-").map(Number);
-  const target = Date.UTC(y, m - 1, d, hour, 0);
+  const target = Date.UTC(y, m - 1, d, hour, minute);
   let guess = target;
   for (let i = 0; i < 3; i++) {
     const p = localParts(guess, tz);

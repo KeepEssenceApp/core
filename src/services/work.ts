@@ -10,7 +10,7 @@ import { iso, newId, parseJson, truncate } from "../util";
 import { getUser, listAssistants } from "./accounts";
 import { analysisTarget, ownWords } from "./analysis-language";
 import { signedFileUrl } from "./assets";
-import { coveredItems, coversOf, digestDay, digestDue, type DigestRow } from "./digests";
+import { coveredItems, coversOf, digestDay, digestDue, digestEntries, type DigestRow } from "./digests";
 import { mismatchReason, wrongTotal } from "./digestcheck";
 import { countStatement, displayTitle, fileOfItem, liveItem, maxExpiryDays, namesOf, OPENING_CHARS, saveHold, sharedText, signature, titleLang, WAITING_STATES } from "./items";
 import { isMarkedPoint, lookupForAnalysis } from "./lookup";
@@ -655,7 +655,7 @@ export async function submitResults(
         const why = mismatchReason(stated, covered.length);
         throw invalid(r.day, why.zh, why.en);
       }
-      const entries = covered.map((c) => ({ item_id: c.id, title: displayTitle(c, user.lang), verdict: c.verdict }));
+      const entries = digestEntries(covered, user.lang);
       statements.push(
         env.DB.prepare(
           `UPDATE digests SET status = 'done', summary = ?, question = ?, worth = ?, entries = ?, covers = ?, assistant_id = ?, created_at = ?,
@@ -801,7 +801,9 @@ async function relatedTo(env: Env, user: UserRow, item: ItemRow, titled: Lang) {
        WHERE i.user_id = ? AND i.archived_at IS NULL AND i.id <> ? AND i.site IS NOT NULL AND i.site = ? AND i.${settled()}
        ORDER BY i.created_at DESC LIMIT 3`,
     ).bind(user.id, item.id, item.site, now() - saveHold(env)),
-    env.DB.prepare("SELECT day, summary FROM digests WHERE user_id = ? AND status = 'done' ORDER BY day DESC LIMIT 2").bind(user.id),
+    // The two latest digests an assistant wrote. A short version (core#181: written by the core, no assistant) is left
+    // out: its summary is the sentence that says a summary is missing, which is nothing to compare an item with.
+    env.DB.prepare("SELECT day, summary FROM digests WHERE user_id = ? AND status = 'done' AND assistant_id IS NOT NULL ORDER BY day DESC LIMIT 2").bind(user.id),
     env.DB.prepare("SELECT id, title, body FROM notes WHERE user_id = ? AND (item_id = ? OR (? <> '' AND item_url = ?)) ORDER BY created_at DESC LIMIT 3").bind(
       user.id,
       item.id,

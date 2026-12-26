@@ -5,7 +5,7 @@ import { addDays, addMonths, daysInMonth, localDay, localParts } from "../time";
 import { NO_CONTENT, ok, type AssistantRow, type Cx, type Handler, type UserRow } from "../types";
 import { decodeCursor, encodeCursor, iso, parseJson } from "../util";
 import { listAssistants } from "../services/accounts";
-import { DIGEST_HOUR, digestParts, type DigestRow } from "../services/digests";
+import { DIGEST_HOUR, digestParts, isShortDigest, type DigestRow } from "../services/digests";
 import { idempotent } from "../services/guard";
 import { claimHeld, displayTitle, liveItem, namesOf, signature } from "../services/items";
 import { createNote, findNotes, leaveQueueStatements, noteMarkdown, noteSummary, noteView, type NoteRow } from "../services/notes";
@@ -43,6 +43,9 @@ async function loadDigest(cx: Cx, day: string): Promise<DigestRow> {
  * A line whose item is gone goes by what the user had done with it by then.
  * A line also says where its item came from (core#166): the item's own `site` as it is now, read from the same
  * column `Item.site` is, and null once the item is gone or when it has no source.
+ * A short version (core#181, `short`) is read the same way. The core wrote it itself: its summary is the contract's
+ * one sentence, a worth line is the analysis's key fact (`""` when it had none), its question is `""`, and its
+ * signature is empty, because no assistant wrote it.
  */
 export const getDigest: Handler = async (cx) => {
   const row = await loadDigest(cx, cx.path.day);
@@ -111,6 +114,7 @@ export const getDigest: Handler = async (cx) => {
   return ok({
     day: row.day,
     read: row.read_at !== null,
+    short: isShortDigest(row),
     counts: { saved: entries.length, worth: worth.length },
     summary: row.summary ?? "",
     worth,

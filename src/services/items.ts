@@ -47,7 +47,15 @@ export function countStatement(
   column: "saved" | "analysed" | "digests" | "notes",
   source = "",
   at = now(),
+  only?: { sql: string; binds: unknown[] },
 ): D1PreparedStatement {
+  if (only) {
+    // Counted only when `only` holds as this statement runs: for a batch whose first statement may write nothing.
+    return env.DB.prepare(
+      `INSERT INTO daily_counts (user_id, day, source, ${column}) SELECT ?, ?, ?, 1 WHERE ${only.sql}
+       ON CONFLICT (user_id, day, source) DO UPDATE SET ${column} = ${column} + 1`,
+    ).bind(user.id, localDay(at, user.timezone), source, ...only.binds);
+  }
   return env.DB.prepare(
     `INSERT INTO daily_counts (user_id, day, source, ${column}) VALUES (?, ?, ?, 1)
      ON CONFLICT (user_id, day, source) DO UPDATE SET ${column} = ${column} + 1`,
