@@ -35,6 +35,28 @@ export function urlKey(raw: string): string {
   return `${url.protocol}//${url.host.toLowerCase()}${path}${query ? "?" + query : ""}`;
 }
 
+/**
+ * The `user:password@` part of an http or https address, as text: from the first character after the scheme, its
+ * colon and the slashes of either kind that follow it, up to the last `@` that stands before the path, the query
+ * string or the `#` begins. It is looked for where the reading of an address finds it (`new URL`: it makes the key
+ * above, names the site, and says whether a page may be asked for). That reading skips blanks and control
+ * characters in front of the scheme, passes over tabs and line breaks wherever they stand, and takes any run of
+ * slashes after the colon, none included, for the two that are written there.
+ */
+const USER_INFO = /^([\u0000-\u0020]*h[\t\n\r]*t[\t\n\r]*t[\t\n\r]*p[\t\n\r]*(?:s[\t\n\r]*)?:(?:[\t\n\r]*[\\/])*)[^\\/?#]*@/i;
+
+/**
+ * An address without its `user:password@` part (core#251). A name alone, a word alone and an `@` with nothing
+ * before it are such a part too. Only the part is taken out of the text: everything else is the text that came,
+ * character for character (the letters of the scheme and the host as they were written, a slash at the end, the
+ * query string, what follows `#`, what is written with `%`). The address is not read and written again, which
+ * would write it another way. An address with no such part comes back as it came, and so does one that is not an
+ * http or https address. This is the one place the part is removed.
+ */
+export function withoutUserInfo(address: string): string {
+  return address.replace(USER_INFO, "$1");
+}
+
 /** A client-given title is used unless it is empty or just an address. */
 export function cleanTitle(title: string | undefined): string {
   const t = (title ?? "").replace(/\s+/g, " ").trim();
