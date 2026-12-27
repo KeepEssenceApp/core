@@ -182,12 +182,13 @@ describe("core#251: an item is taken in without the `user:password@` part of its
     };
     const from = (path: string) => `http://someone:made-up-word@example.com:8080/${path}?a=b#c`;
     const kept = (path: string) => `http://example.com:8080/${path}?a=b#c`;
-    const sent: [what: string, body: Record<string, unknown>, kept: string][] = [
+    const sent: [what: string, body: Record<string, unknown>, kept: string | null][] = [
       ["a text", { kind: "text", text: "Made-up words about green tea.", url: from("text") }, kept("text")],
       ["a picture", { kind: "image", asset_id: await upload("image/png", PNG([2, 5, 1])), url: from("picture") }, kept("picture")],
       ["a file", { kind: "file", asset_id: await upload("application/pdf", new TextEncoder().encode("%PDF-1.7 made-up")), url: from("file") }, kept("file")],
-      // Where it is from is not read as an address when it comes with a text: one that cannot be read loses the part all the same.
-      ["a text, from an address that cannot be read", { kind: "text", text: "Other made-up words about black tea.", url: "https://someone:made-up-word@/cannot-be-read" }, "https:///cannot-be-read"],
+      // Where it is from need not be said. One that cannot be read is not changed, and with an `@` in it is not
+      // stored: the text is saved as one that came with no address (test/address-part-unreadable-251.test.ts).
+      ["a text, from an address that cannot be read", { kind: "text", text: "Other made-up words about black tea.", url: "https://someone:made-up-word@/cannot-be-read" }, null],
     ];
     const read: Record<string, unknown> = {};
     const want: Record<string, unknown> = {};

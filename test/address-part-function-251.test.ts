@@ -58,11 +58,20 @@ const WITH_PART: [what: string, came: string, kept: string][] = [
 ];
 
 /** Addresses that `new URL` does not take, and that hold what would be the part: the text loses it all the same. */
-const CANNOT_BE_READ: [what: string, came: string, kept: string][] = [
-  ["no host after the part", "https://someone:made-up-word@/x", "https:///x"],
-  ["nothing after the part", "https://someone:made-up-word@", "https://"],
-  ["a port that is none", "https://someone:made-up-word@example.com:99999/x", "https://example.com:99999/x"],
-  ["a blank in the host", "https://someone:made-up-word@exa mple.com/x", "https://exa mple.com/x"],
+const CANNOT_BE_READ: [what: string, came: string][] = [
+  ["no host after the part", "https://someone:made-up-word@/x"],
+  ["nothing after the part", "https://someone:made-up-word@"],
+  ["a port that is none", "https://someone:made-up-word@example.com:99999/x"],
+  ["a blank in the host", "https://someone:made-up-word@exa mple.com/x"],
+  // With the piece before the first `@` taken out, each of the next four would be read: three of them as an address
+  // of example.com with a name and a word, the last as one of another host.
+  ["nothing before the @, then a slash, a part and a host", "https://@/someone:made-up-word@example.com/x"],
+  ["a part, then a slash, a part and a host", "https://another:other-word@/someone:made-up-word@example.com/x"],
+  ["a backslash between the two", "https://@\\someone:made-up-word@example.com/x"],
+  ["no host after the part, and a host as the first piece of the path", "https://someone:made-up-word@/www.example.com/x"],
+  ["three in a row", "https://@/@/someone:made-up-word@example.com/x"],
+  ["tabs and a line break in it, and no host after the part", " \thtt\nps:/\t/someone:made-up-word@\t/x"],
+  ["capitals, and no host after the part", "HTTPS://Someone:Made-Up-Word@/X"],
 ];
 
 /** Texts with no such part, and addresses that are not http or https addresses. */
@@ -138,17 +147,33 @@ describe("core#251: the one function that takes the `user:password@` part out of
     expect(read).toEqual(want);
   });
 
-  it("core#251: an address that cannot be read loses what would be its part all the same; whether it is taken at all is asked of the address as it came", () => {
+  it("core#251: an address that cannot be read comes back as it came: nothing is taken out of a text in which no part can be told from the rest", () => {
     const read: Record<string, unknown> = {};
     const want: Record<string, unknown> = {};
-    for (const [what, came, kept] of CANNOT_BE_READ) {
+    for (const [what, came] of CANNOT_BE_READ) {
       read[what] = { read_before: readAs(came) !== null, kept: withoutUserInfo(came) };
-      want[what] = { read_before: false, kept };
+      want[what] = { read_before: false, kept: came };
     }
     expect(read).toEqual(want);
-    // Why it is asked of the address as it came: without what stood before its `@`, the first of them can be read,
-    // as another address.
+    // Why: without what stood before its `@`, the first of them can be read, as another address; and the fifth is
+    // then read as an address with a name and a word.
     expect(readAs("https:///x")?.host).toBe("x");
+    expect([readAs("https:///someone:made-up-word@example.com/x")?.username, readAs("https:///someone:made-up-word@example.com/x")?.host]).toEqual(["someone", "example.com"]);
+  });
+
+  it("core#251: whatever the function gives back is never read with a name or a word, and given to it once more comes back the same", () => {
+    const all = [...WITH_PART.map(([, came]) => came), ...AS_IT_CAME, ...CANNOT_BE_READ.map(([, came]) => came)];
+    const read: Record<string, unknown> = {};
+    const want: Record<string, unknown> = {};
+    for (const came of all) {
+      const got = withoutUserInfo(came);
+      const after = readAs(got);
+      // Asked only of what is read as an http or https address: the function looks at no other.
+      const web = after !== null && /^https?:$/.test(after.protocol);
+      read[JSON.stringify(came)] = { name_and_word: web ? [after.username, after.password] : null, once_more: withoutUserInfo(got) === got };
+      want[JSON.stringify(came)] = { name_and_word: web ? ["", ""] : null, once_more: true };
+    }
+    expect(read).toEqual(want);
   });
 
   it("core#251: a very long text is answered at once, whatever it is made of", () => {
