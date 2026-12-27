@@ -53,7 +53,7 @@ interface Started {
 
 /**
  * A server on `data` (default: this test's own directory), up when it says that it listens or, as a worker, that it has no port.
- * A worker says so before it listens to SIGTERM: a case that stops one right after this waits for more (core#255, below).
+ * By then it listens to SIGTERM, a worker too since core#258: the last case of this file holds that.
  */
 async function start(settings: Record<string, string> = {}, data = join(top, "data")): Promise<Started> {
   const child = spawn(process.execPath, [join(dist, "server.mjs")], {
@@ -291,12 +291,13 @@ describe("what keeps the worker from starting", () => {
       socket.on("error", () => done(true));
     });
     expect(refused).toBe(true);
-    // The line above is not yet "it can be stopped": the worker prints it in the middle of its start, and the two
-    // lines that listen to SIGTERM and SIGINT are the start's last (src/node/server.ts). A signal that comes in
-    // between ends the process by the signal, with no status: seen once on CI, where the process was held up right
-    // there (core#255). So the signal waits for something that happens only once the start has run to its end: a job
-    // that is due is taken and its handler starts. It does not wait for a length of time: on a machine that is busy
-    // enough no number of milliseconds is long enough.
+    // The worker used to write the line above in the middle of its start, before the two lines that listen to
+    // SIGTERM and SIGINT (src/node/server.ts). A signal that came in between ended the process by the signal, with
+    // no status: seen once on CI, where the process was held up right there (core#255). Since core#258 the line is
+    // the last thing of the start, which the last case of this file holds. This case still waits, as it has since
+    // core#255, for something that happens only once the start has run to its end: a job that is due is taken and
+    // its handler starts. It does not wait for a length of time: on a machine that is busy enough no number of
+    // milliseconds is long enough.
     const db = database();
     try {
       db.queue("t.slow", "after-the-start", { ms: 0 });

@@ -274,11 +274,6 @@ const backgroundWork = process.env.CRON !== "0" && role !== "api";
 if (backgroundWork) schedule();
 const jobs = backgroundWork && jobsOn(env) ? new JobRunner(env) : undefined;
 jobs?.start();
-if (!server) {
-  console.log(`keepessence core worker: no port (ROLE=worker), scheduled work ${backgroundWork ? "on" : "off"}, jobs ${jobs ? "on" : "off"} (data in ${dataDir})`);
-  // With CRON=0 nothing else keeps the process alive: it stays, idle, until it is told to stop.
-  if (!backgroundWork) setInterval(() => {}, 60_000);
-}
 
 // SIGTERM (`docker stop`, an upgrade) and SIGINT. In order:
 //   1. No new connection is accepted, and the connections nobody is using are told that they end here (`endUnused`).
@@ -353,3 +348,12 @@ async function stop(signal: string): Promise<void> {
 }
 process.on("SIGTERM", () => void stop("SIGTERM"));
 process.on("SIGINT", () => void stop("SIGINT"));
+// The worker says that it is up here, as the last thing of its start: the two lines above are in place, so a SIGTERM
+// that follows this line is listened to. It was written before them: a signal that came in between ended the
+// process by the signal, with no status (core#258). A process that listens says so when it listens (`listening
+// on`, above), which is later than this.
+if (!server) {
+  console.log(`keepessence core worker: no port (ROLE=worker), scheduled work ${backgroundWork ? "on" : "off"}, jobs ${jobs ? "on" : "off"} (data in ${dataDir})`);
+  // With CRON=0 nothing else keeps the process alive: it stays, idle, until it is told to stop.
+  if (!backgroundWork) setInterval(() => {}, 60_000);
+}
