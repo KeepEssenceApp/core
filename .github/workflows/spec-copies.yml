@@ -1,0 +1,46 @@
+# The files here that are copies of spec files (the one list: scripts/spec-copies-lib.mjs), held against spec main,
+# byte for byte, once a night on main. This is the run that goes RED when a copy is not spec main's, and it names
+# each such file (core#252, cto: only the nightly run is red; a push and a pull request get a notice in `ci`, job
+# `check`). A red run here means: bring the copies up to date, by a ticket of its own. Red with "nothing was
+# compared" means spec could not be fetched, which says nothing about the copies.
+# Nothing waits for this workflow: `release` listens to `ci` only, and the job is not a required check (its name is
+# none of `check`, `runner`, `transcriber`). spec is a public repository: no secret is used, no credentials are kept,
+# nothing is written anywhere.
+# A scheduled workflow runs on the default branch only, and GitHub switches a schedule off after 60 days without
+# activity in the repository (it is switched on again on the repository's Actions page).
+name: spec-copies
+on:
+  schedule:
+    # Every day at 17:23 UTC, which is 04:23 AEDT (03:23 AEST). Not on the hour, where schedules start latest.
+    - cron: "23 17 * * *"
+  # By hand, on main or on a branch: gh workflow run spec-copies.yml --ref <branch>
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  spec-copies-nightly:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      # A fetch that fails does not end the job here: the next step says that nothing was compared, and is red.
+      - name: Fetch spec main
+        id: spec
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          repository: KeepEssenceApp/spec
+          ref: main
+          path: .spec-main
+          persist-credentials: false
+      - name: The copies of spec files are spec main's, byte for byte
+        env:
+          FETCHED: ${{ steps.spec.outcome }}
+        run: |
+          # A fetch that failed may leave a half-made directory: it is removed, and the script says nothing was compared.
+          if [ "$FETCHED" = success ]; then echo "spec main is at $(git -C .spec-main rev-parse HEAD)"; else echo "spec main could not be fetched (the step above failed)"; rm -rf .spec-main; fi
+          node scripts/spec-copies.mjs .spec-main
