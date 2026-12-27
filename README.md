@@ -46,11 +46,18 @@ The KeepEssence server: Node, SQLite and local files, deployed with Docker Compo
 
 契约改了之后：把新的 `openapi.yaml` 拷到 `contract/`，跑 `npm run gen`，再跑测试。生成的文件要提交；有一条测试专门检查它是不是最新的。
 
-拷贝要和 spec `main` 上的那一份逐字节相同。CI 的 `check` 最后一步（`.github/workflows/ci.yml`）每一趟都取一次 spec `main` 来比，不一样就红，并报出是哪一份、从第几个字节起不同；取 spec 取不下来时红在「Fetch spec main」那一步，那不是「拷贝有差」。比的是跑的那一刻的 spec `main`：同一个提交，spec 动了以后重跑会红。本机也能比，拿任意一份 spec 检出：
+拷贝要和 spec `main` 上的那一份逐字节相同，谁来守、什么时候红（cto 在 core#252 定的：只有每夜那一趟红）：
+
+- **每夜一趟，红**：`.github/workflows/spec-copies.yml`（名字 `spec-copies`，job `spec-copies-nightly`），每天 17:23 UTC（04:23 AEDT）在 `main` 上取一次 spec `main` 来比。有差就红，并报出是哪一份、从第几个字节起不同；那就该把拷贝同步上来（另开单）。红的是 `nothing was compared` 时，是 spec 没取下来，不是拷贝有差。看它：仓库 Actions 页的 `spec-copies`，或 `gh run list --workflow spec-copies.yml --limit 3`。也能手动跑：`gh workflow run spec-copies.yml --ref <分支>`。
+- **`ci` 里只出提示，不红**：`check` 的最后两步（`.github/workflows/ci.yml`）在每次 push 和每张 PR 上也比一次，有差时在运行上挂一条 warning、点名是哪一份，job 照绿，不挡合，也不压版本。spec 取不下来同样只是一条提示。
+- 没有哪里等这趟每夜的：`release` 只听 `ci`，`spec-copies-nightly` 也不是必过的检查。定时的 workflow 只在默认分支上跑；仓库连续 60 天没有动静，GitHub 会把定时停掉，要到 Actions 页上重新打开。
+
+比的都是跑的那一刻的 spec `main`。本机也能比，拿任意一份 spec 检出：
 
 ```sh
 git clone --depth 1 https://github.com/KeepEssenceApp/spec.git /tmp/spec
-node scripts/spec-copies.mjs /tmp/spec        # 0：都一样；1：有差（每份一行）；2：没给目录，什么都没比
+node scripts/spec-copies.mjs /tmp/spec            # 严格：0 都一样；1 有差（每份一行）；2 没东西可比
+node scripts/spec-copies.mjs --notice /tmp/spec   # 提示：打出同样的行，退出恒为 0
 ```
 
 以后本仓再多一份 spec 的拷贝：在 `scripts/spec-copies-lib.mjs` 的 `COPIES` 里加一行（spec 里的路径、本仓里的路径），别处不用改。
