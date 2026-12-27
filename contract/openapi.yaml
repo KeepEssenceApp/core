@@ -40,7 +40,8 @@ info:
       context of an item for the item and for those related to it, in the context of a
       digest, among the candidates for a deep dive), and where its content could not be had
       and its analysis has no summary, that summary; the `opening_line` of the answer to
-      `startDeepDive`, its sentence and the title it gives an item that has none of its own;
+      `startDeepDive` and to `previewDeepDive`, its sentence and the title it gives an item
+      that has none of its own;
       the `failure` of a turn of a conversation, which is in the language of each request
       that reads it. Words stored for the user to read later are in the language of the
       account, as it is when they are stored, and stay as they were stored: they follow
@@ -2004,6 +2005,13 @@ paths:
       tags: [read]
       operationId: startDeepDive
       summary: The user goes to an assistant to dig into one item. Returns how to get there.
+      description: |
+        This is the call that records that the user went. A client makes it when the user goes,
+        and not in order to show the opening line beforehand: for that there is `previewDeepDive`,
+        which gives the same answer and records nothing. Each call records a deep-dive request
+        for this item and this assistant, or renews the one there already is. When the item is in
+        the queue, it also sets `went_at` and `went_to` of its entry, and it counts as activity
+        of that entry (`queue_idle_days`).
       x-tier: read
       requestBody:
         required: true
@@ -2021,6 +2029,49 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/DeepDiveEntry" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+
+  /v1/deep-dive-requests/preview:
+    get:
+      tags: [read]
+      operationId: previewDeepDive
+      summary: What `startDeepDive` would answer for one item and one assistant, without recording that the user went.
+      description: |
+        For showing how to start before the user goes: the assistant's name, the opening line,
+        `open_url` and `entry`. The answer is the one `startDeepDive` would give at this moment
+        to the same `item_id` and `assistant_id` in a request of the same language, field by
+        field; `open_url` and `entry` are null where there is none. None of the fields depends on
+        whether the user has gone before. A client shows and copies the opening line as it is
+        given here or by `startDeepDive`, and does not put it together itself from
+        `x-shared-rules`.
+
+        It only reads. It records no deep-dive request, leaves `went_at` and `went_to` of the
+        item's entry in the queue as they are, and is not activity: the `queue_idle_days` of that
+        entry, and of a deep-dive request recorded earlier, run on as they were. It may be called
+        any number of times, for one assistant after another. Like any call, it marks the device
+        that makes it as used (`Device.last_used_at`); it changes nothing else a client can read.
+
+        It refuses what `startDeepDive` refuses, with the same codes. 404 `not_found` when the
+        item is not one of this user's items: it does not exist, belongs to another user, or has
+        left the user's lists (expired, or deleted). Otherwise 409 `conflict` when there is no
+        assistant to deep dive with: `assistant_id` names none of this user's assistants that can
+        deep dive (no such assistant, another user's, one that was disconnected, or one without
+        the step `deep_dive`), or it is left out and no default is set.
+      x-tier: read
+      parameters:
+        - { name: item_id, in: query, required: true, schema: { type: string } }
+        - name: assistant_id
+          in: query
+          schema: { type: string }
+          description: Defaults to the default deep-dive assistant (`Settings.roles.deep_dive`), as in `startDeepDive`.
+      responses:
+        "200":
+          description: How to start
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DeepDiveEntry" }
+        "404": { $ref: "#/components/responses/Error" }
         "409": { $ref: "#/components/responses/Error" }
 
   /v1/notes:
@@ -3848,7 +3899,7 @@ components:
         assistant: { $ref: "#/components/schemas/Signature" }
         opening_line: { type: string }
         open_url: { type: [string, "null"], description: "Opens a new conversation with the opening line filled in, when the product supports it." }
-        entry: { type: [string, "null"] }
+        entry: { type: [string, "null"], description: "What this assistant attached for starting a deep dive with it; usually a link. It comes from the deep-read report this very assistant handed in for this item: the `entry` of the item's entry in the queue (`QueueEntry.entry`), given only when this assistant is the one whose report it came with. Null when the item is not in the queue, when the report there was handed in by another assistant or there is no report yet, or when that report came without an `entry`. `open_url` follows it: null when this is null; this text without the blanks at its ends, when that is one `http://` or `https://` address and nothing else; null when it is any other text." }
 
     NoteSummary:
       type: object

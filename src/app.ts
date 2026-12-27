@@ -76,6 +76,7 @@ export const HANDLERS: Record<string, Handler> = {
   addToQueue: reading.addToQueue,
   removeFromQueue: reading.removeFromQueue,
   startDeepDive: reading.startDeepDive,
+  previewDeepDive: reading.previewDeepDive,
   listNotes: reading.listNotes,
   pasteNote: reading.pasteNote,
   getNote: reading.getNote,
