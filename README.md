@@ -31,6 +31,7 @@ The KeepEssence server: Node, SQLite and local files, deployed with Docker Compo
 |---|---|
 | `contract/openapi.yaml` | 契约的副本 |
 | `scripts/gen-contract.mjs` | 从契约生成 `src/generated/contract.ts`：路由、参数和请求的校验规则、数字上限、共用规则、MCP 工具清单 |
+| `scripts/spec-copies.mjs` | 拿一份 spec 检出逐字节比本仓里那几份 spec 的拷贝；哪几份，清单在 `scripts/spec-copies-lib.mjs`，只这一处 |
 | `src/app.ts` | 路由。每条路由都来自生成的契约，一个 `operationId` 对一个处理函数 |
 | `src/handlers/` | 各接口的处理函数；`admin.ts` 是管理接口 |
 | `src/services/` | 账户、条目、抓网页、读取服务顺带查到的相关原文（`lookup.ts`，单独存，不是正文）、附件、认领与交回（`work.ts`）、每日摘要、通知、Web Push、模型 |
@@ -44,6 +45,15 @@ The KeepEssence server: Node, SQLite and local files, deployed with Docker Compo
 | `docs/pitfalls.md` | 踩过的坑 |
 
 契约改了之后：把新的 `openapi.yaml` 拷到 `contract/`，跑 `npm run gen`，再跑测试。生成的文件要提交；有一条测试专门检查它是不是最新的。
+
+拷贝要和 spec `main` 上的那一份逐字节相同。CI 的 `check` 最后一步（`.github/workflows/ci.yml`）每一趟都取一次 spec `main` 来比，不一样就红，并报出是哪一份、从第几个字节起不同；取 spec 取不下来时红在「Fetch spec main」那一步，那不是「拷贝有差」。比的是跑的那一刻的 spec `main`：同一个提交，spec 动了以后重跑会红。本机也能比，拿任意一份 spec 检出：
+
+```sh
+git clone --depth 1 https://github.com/KeepEssenceApp/spec.git /tmp/spec
+node scripts/spec-copies.mjs /tmp/spec        # 0：都一样；1：有差（每份一行）；2：没给目录，什么都没比
+```
+
+以后本仓再多一份 spec 的拷贝：在 `scripts/spec-copies-lib.mjs` 的 `COPIES` 里加一行（spec 里的路径、本仓里的路径），别处不用改。
 
 ## 本地开发
 

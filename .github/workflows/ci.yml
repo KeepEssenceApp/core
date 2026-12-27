@@ -38,6 +38,25 @@ jobs:
           KE_VALKEY_URL: redis://127.0.0.1:6379
           KE_VALKEY_REQUIRED: "1"
       - run: npm run build:node
+      # core#252: the files here that are copies of spec files (the one list: scripts/spec-copies-lib.mjs) are held
+      # against spec main, byte for byte, and the step names each file that differs. spec is a public repository:
+      # no secret is used, no credentials are kept for its checkout, nothing is written back. These steps stand
+      # last, so the checkout of spec is not in the tree while the steps above run.
+      - name: Fetch spec main
+        id: spec
+        uses: actions/checkout@v4
+        with:
+          repository: KeepEssenceApp/spec
+          ref: main
+          path: .spec-main
+          persist-credentials: false
+      - name: spec main could not be fetched, nothing was compared
+        if: ${{ failure() && steps.spec.outcome == 'failure' }}
+        run: echo "::error title=spec main could not be fetched::The copies of spec files were not compared. This red does not say that a copy differs."
+      - name: The copies of spec files are spec main's, byte for byte
+        run: |
+          echo "spec main is at $(git -C .spec-main rev-parse HEAD)"
+          node scripts/spec-copies.mjs .spec-main
 
   # The page runner (runner/): its own dependencies, and a real headless Chromium for its tests.
   runner:
