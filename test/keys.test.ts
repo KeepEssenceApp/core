@@ -149,7 +149,7 @@ describe("K30 keys: what each kind may call", () => {
     expect(managing.filter((o) => o.key !== null)).toEqual([]);
     expect(CONTRACT.switches).toEqual({ key_copy: false, analyzer_key_delete: false, key_delete_keeps_title: false });
     expect(CONTRACT.tools.map((t) => t.name).sort()).toEqual([...ANALYZER_TOOLS, "delete_item"].sort());
-    expect(GUARDED).toHaveLength(80);
+    expect(GUARDED).toHaveLength(81);
   });
 
   it("K30 keys: a writer key is let in to the four operations of a save and refused everywhere else", async () => {

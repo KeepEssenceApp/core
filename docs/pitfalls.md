@@ -572,6 +572,15 @@ cto 在 core#147 复核后定的。`safeEqual`（`src/util.ts`）把两边各做
 **免费档的限制**
 每次调用 CPU 时间很短、数据库查询最多 50 次。每分钟的定时任务里，每多照顾一个用户大约要 10 到 20 次查询，所以缺省每分钟只初筛 2 个用户、解读 1 个用户的活。这个数是估的，没有在线上的免费档实测过。
 
+**深挖的「预览」和「去」：回答只在一处拼，预览一条写库的语句都没有（core#260）**
+`previewDeepDive`（`GET /v1/deep-dive-requests/preview`）回的是 `startDeepDive` 此刻会回的那一份，但不登记「去过」。两个处理函数都在 `src/handlers/reading.ts`，共用两个函数：`deepDiveParties` 认条目和助手（先条目，取不到 404；再助手，不行 409），`deepDiveEntry` 出回答的四样（助手名、开场白、`open_url`、`entry`）。要动的时候记住的：
+- **给回答加字段、改拒法，只改这两个函数**，不要在哪个处理函数里另拼一份。两份回答不一样时 `test/preview-deep-dive-260.test.ts` 会红；一模一样的第二份从回答上看不出来，所以另有 `test-node/deep-dive-one-place-260.test.ts` 读源码守着（`opening_line`、`open_url` 两个键在 `src/` 里各只写一次）。
+- **「不写库」不能拿整库前后比。** 带设备凭据的任何请求都会把那台设备的 `devices.last_used_at` 挪一下（`authDevice`，一分钟最多一次），预览也一样，契约里写明了。用例读的是三处：`deep_dive_requests` 的行、队列那一行的 `went_at`／`went_to`、两张表的 `last_activity_at`；另有一条看预览这一趟请求准备过的语句，除了设备那一句没有不是 `SELECT` 的。
+- **写「调前调后相同」的用例，每次调用前先拨钟。** 测试里的钟自己不走：同一时刻再登记一遍，`went_at`、`last_activity_at` 写进去的值和原来的一样，用例空过。
+- **`entry` 是空的或只有空白**：精读报告可以这样交上来（`DeepReadResult.entry` 没有最小长度），库里原样存着。深挖的回答（预览和「去」）出的时候把它当没有，`entry` 和 `open_url` 都回 `null`（cto 在 spec 的 PR 115 上定的）；判的是去掉两头空白（`trim()`）之后空不空，和 `open_url` 去空白用的是同一个办法。只改了出的这一处：存的没改，队列的列表和单条（`queueView` 的 `QueueEntry.entry`）还是存的什么回什么。
+- 契约里每多一个要凭据的操作，`test/keys.test.ts` 里 `GUARDED` 的个数要跟着加一（现在是 81）。
+验证方式：本机和 CI 的自动测试（上面两个文件）。没有在线上验过。
+
 ## 条目上的对话（`/v1/items/{id}/thread`，project#8）
 
 用户在条目页上问内置助手，对话留在这一条上。只有内置助手答；没有点名别的助手的参数，没有不存对话的那条路（旧分支 core#26／#32 里有，没合）。

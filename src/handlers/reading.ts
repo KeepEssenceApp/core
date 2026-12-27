@@ -2,7 +2,7 @@
 import { DAY, now } from "../clock";
 import { err, type Lang } from "../errors";
 import { addDays, addMonths, daysInMonth, localDay, localParts } from "../time";
-import { NO_CONTENT, ok, type AssistantRow, type Cx, type Handler, type UserRow } from "../types";
+import { NO_CONTENT, ok, type AssistantRow, type Cx, type Handler, type ItemRow, type UserRow } from "../types";
 import { decodeCursor, encodeCursor, iso, parseJson } from "../util";
 import { listAssistants } from "../services/accounts";
 import { DIGEST_HOUR, digestParts, type DigestRow } from "../services/digests";
@@ -216,34 +216,74 @@ export const removeFromQueue: Handler = async (cx) => {
 
 // ---------------------------------------------------------------- deep dive
 
-/** The user goes to an assistant. The opening line carries no content; the assistant fetches it. */
-export const startDeepDive: Handler = async (cx) => {
+/**
+ * The item and the assistant a deep dive is between, for `startDeepDive` and for `previewDeepDive` alike (core#260).
+ * What the one refuses the other refuses, in the same order and with the same codes, because both ask here. The item
+ * first: 404 when it is not a live item of this user (no such item, another user's, expired or deleted). Then the
+ * assistant, the one that is named or else the account's default: 409 when it is not a live assistant of this user
+ * that has the step `deep_dive`, and when none is named and no default is set. It only reads.
+ */
+async function deepDiveParties(cx: Cx, itemId: string, assistantId: string | undefined): Promise<{ item: ItemRow; assistant: AssistantRow }> {
   const user = cx.user!;
-  const item = await liveItem(cx.env, user.id, cx.body.item_id);
+  const item = await liveItem(cx.env, user.id, itemId);
   if (!item) throw err("not_found");
-  const wanted = cx.body.assistant_id ?? user.role_deep_dive;
+  const wanted = assistantId ?? user.role_deep_dive;
   const assistant = wanted ? (await listAssistants(cx.env, user.id)).find((a) => a.id === wanted) : undefined;
   if (!assistant || !parseJson<string[]>(assistant.steps, []).includes("deep_dive")) {
     throw err("conflict", "还没有可以深挖的助手：先接入一只，或在助手设置里选一只缺省的。", "There is no assistant to deep dive with yet: connect one, or choose a default in the assistant settings.");
   }
-  await recordDeepDive(cx.env, user, item, assistant.id);
-  // The line of this answer is read now, by the user on the device that asked: the sentence and the title in it are
-  // one piece of words, in the language of the request (core#232). What is kept with the record is not this line.
-  const line = openingLine(displayTitle(item, cx.lang), cx.lang);
-  const queue = await cx.env.DB.prepare("UPDATE deep_read_queue SET went_at = ?, went_to = ? WHERE user_id = ? AND item_id = ? RETURNING entry, assistant_id")
-    .bind(now(), assistant.id, user.id, item.id)
+  return { item, assistant };
+}
+
+/**
+ * How to start a deep dive on this item with this assistant: the four fields of `DeepDiveEntry`. This is the one place
+ * they are made (core#260): `startDeepDive` and `previewDeepDive` both answer with what it returns, so the two answers
+ * cannot come apart. It only reads, and nothing in it depends on whether the user has gone before.
+ *  - The line is read now, by the user on the device that asked: the sentence and the title in it are one piece of
+ *    words, in the language of the request (core#232). What is kept with a record of a deep dive is not this line.
+ *  - An entry exists only when this very assistant attached one to its deep-read report: the `entry` of the item's
+ *    row in the queue, when the report of that row was handed in by this assistant.
+ *  - An entry with nothing in it once the blanks at its two ends are taken off (`""`, or blanks only) is no entry:
+ *    null. A report may be handed in with such an `entry` and it is stored as it came; it is here, where it is given
+ *    out, that it counts as none (cto on spec PR 115, for core#260). The queue's own list still gives what is stored.
+ *  - `open_url` follows `entry`: null when that is null; the entry without the blanks at its ends when that is one
+ *    http(s) address and nothing else; null for any other text.
+ */
+async function deepDiveEntry(cx: Cx, item: ItemRow, assistant: AssistantRow) {
+  const queue = await cx.env.DB.prepare("SELECT entry, assistant_id FROM deep_read_queue WHERE user_id = ? AND item_id = ?")
+    .bind(cx.user!.id, item.id)
     .first<{ entry: string | null; assistant_id: string | null }>();
-  // An entry exists only when this very assistant attached one to its deep-read report.
-  const entry = queue && queue.assistant_id === assistant.id ? queue.entry : null;
-  return ok(
-    {
-      assistant: { id: assistant.id, name: assistant.name },
-      opening_line: line,
-      open_url: entry && /^https?:\/\/\S+$/i.test(entry.trim()) ? entry.trim() : null,
-      entry,
-    },
-    201,
-  );
+  const attached = queue && queue.assistant_id === assistant.id ? queue.entry : null;
+  const entry = attached !== null && attached.trim() ? attached : null;
+  return {
+    assistant: { id: assistant.id, name: assistant.name },
+    opening_line: openingLine(displayTitle(item, cx.lang), cx.lang),
+    open_url: entry && /^https?:\/\/\S+$/i.test(entry.trim()) ? entry.trim() : null,
+    entry,
+  };
+}
+
+/**
+ * The user goes to an assistant. The opening line carries no content; the assistant fetches it. This is the call
+ * that records that the user went: the deep-dive request, and on the item's row in the queue the activity,
+ * `went_at` and `went_to`. The answer is made after that, by the code `previewDeepDive` answers with.
+ */
+export const startDeepDive: Handler = async (cx) => {
+  const user = cx.user!;
+  const { item, assistant } = await deepDiveParties(cx, cx.body.item_id, cx.body.assistant_id);
+  await recordDeepDive(cx.env, user, item, assistant.id);
+  await cx.env.DB.prepare("UPDATE deep_read_queue SET went_at = ?, went_to = ? WHERE user_id = ? AND item_id = ?").bind(now(), assistant.id, user.id, item.id).run();
+  return ok(await deepDiveEntry(cx, item, assistant), 201);
+};
+
+/**
+ * What `startDeepDive` would answer for this item and this assistant, without recording that the user went (core#260).
+ * Nothing on this path writes: no deep-dive request, nothing on the item's row in the queue (`went_at`, `went_to`,
+ * `last_activity_at`). It may be called any number of times, for one assistant after another.
+ */
+export const previewDeepDive: Handler = async (cx) => {
+  const { item, assistant } = await deepDiveParties(cx, cx.query.item_id, cx.query.assistant_id);
+  return ok(await deepDiveEntry(cx, item, assistant));
 };
 
 // ---------------------------------------------------------------- notes

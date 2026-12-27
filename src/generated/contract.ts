@@ -2073,6 +2073,41 @@ export const CONTRACT: Contract = {
       }
     },
     {
+      "operationId": "previewDeepDive",
+      "method": "GET",
+      "path": "/v1/deep-dive-requests/preview",
+      "auth": "device",
+      "tier": "read",
+      "tool": null,
+      "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
+      "idempotent": false,
+      "params": [
+        {
+          "name": "item_id",
+          "in": "query",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "assistant_id",
+          "in": "query",
+          "required": false,
+          "schema": {
+            "type": "string"
+          },
+          "description": "Defaults to the default deep-dive assistant (`Settings.roles.deep_dive`), as in `startDeepDive`."
+        }
+      ],
+      "bodyType": null,
+      "bodyRequired": false,
+      "body": null
+    },
+    {
       "operationId": "listNotes",
       "method": "GET",
       "path": "/v1/notes",
