@@ -1350,7 +1350,7 @@ export const CONTRACT: Contract = {
             "type": "string",
             "format": "uri",
             "maxLength": 2000,
-            "description": "Required for `link`. Optional origin for the others."
+            "description": "Required for `link`. Optional origin for the others. A user name or password in the address is not stored."
           },
           "title": {
             "type": "string",
@@ -3909,7 +3909,7 @@ export const CONTRACT: Contract = {
             "type": "string",
             "format": "uri",
             "maxLength": 2000,
-            "description": "Required for `link`. Optional origin for the others."
+            "description": "Required for `link`. Optional origin for the others. A user name or password in the address is not stored."
           },
           "title": {
             "type": "string",
