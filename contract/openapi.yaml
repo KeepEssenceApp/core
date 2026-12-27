@@ -221,7 +221,7 @@ x-switches:
       item's title, and nothing else of the item. Off: that line holds the item's id only.
       Without `analyzer_key_delete` it has nothing to act on.
 
-# one copy of the rules every client shares (served by GET /v1/meta).
+# One copy of the rules every client shares (served by GET /v1/meta).
 x-shared-rules:
   # A `{name}` in a sentence below is a place: where the core itself gives the sentence, in an answer or in a notification, it has filled the place; `GET /v1/meta` gives the sentence as it is written here, with the place not filled.
   secret_like:
