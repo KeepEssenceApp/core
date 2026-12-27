@@ -31,6 +31,8 @@ import {
   OPENING_CHARS,
   sharedText,
   urlKey,
+  withoutUserInfo,
+  canBeRead,
   type ItemJoined,
 } from "../services/items";
 import { likePattern } from "../services/work";
@@ -241,6 +243,17 @@ async function save(cx: Cx, answer: Answer): Promise<Result> {
   if (b.url !== undefined && !/^https?:\/\//i.test(b.url)) {
     throw because("bad_address", err("bad_request", "网址必须以 http:// 或 https:// 开头。", "The address must start with http:// or https://."));
   }
+  // The address without its `user:password@` part (core#251), and from here on the only one: it is what is stored,
+  // what the page is asked for at and what the title rules read, for every kind of item and whoever sent it (a
+  // device of any client, a key, the save_item tool: they all come through here). `b.url` is read once more below,
+  // for the key of a link. The key is made from the address as it came, as it always was, and never held the part.
+  //
+  // An address that cannot be read is not changed, whatever the kind (the function gives it back as it came). A
+  // link's is refused below, as before. Where a text, a picture or a file is from need not be said: one that cannot
+  // be read and has an `@` in it, wherever the `@` stands, is not stored, and the item is saved as one that came
+  // with no address. One that cannot be read and has no `@` is stored as it came, as before.
+  const leftOut = b.url !== undefined && b.kind !== "link" && b.url.includes("@") && !canBeRead(b.url);
+  const url = b.url === undefined || leftOut ? undefined : withoutUserInfo(b.url);
   // The same thing saved again: nothing is added, the pictures of the request neither. What the answer says besides:
   // whether the copied text is wanted, and, for a press that repeats the device's last one and has nothing new to
   // save, that a picture of the screen may be added to the item (`attach_to`). A text's fingerprint is remembered
@@ -311,8 +324,8 @@ async function save(cx: Cx, answer: Answer): Promise<Result> {
 
   const id = newId("itm");
   // A browser sends the page's title, and Xiaohongshu's ends in its own name: not part of what the note is called.
-  const clientTitle = withoutSiteTag(cleanTitle(b.title), b.url);
-  const site = defaultSite(b.url);
+  const clientTitle = withoutSiteTag(cleanTitle(b.title), url);
+  const site = defaultSite(url);
   const title = clientTitle || firstSentence(text) || (b.kind === "link" ? (site ?? "") : "");
   const fetchNeeded = b.kind === "link" && (!text || !clientTitle);
   // A link saved with the fingerprint of a copied text: the text itself comes after this answer when the core has
@@ -332,7 +345,7 @@ async function save(cx: Cx, answer: Answer): Promise<Result> {
   const statements = [
     ...itemStatements(
       cx,
-      { id, kind: b.kind, url: b.url ?? null, key, title, titleFrom: clientTitle ? "client" : "derived", text, assetId: imageStored ? asset!.id : null, entry: b.entry, fetch: fetchNeeded },
+      { id, kind: b.kind, url: url ?? null, key, title, titleFrom: clientTitle ? "client" : "derived", text, assetId: imageStored ? asset!.id : null, entry: b.entry, fetch: fetchNeeded },
       t,
       owner,
     ),
@@ -360,7 +373,7 @@ async function save(cx: Cx, answer: Answer): Promise<Result> {
   if (fetchNeeded) {
     // The answer does not wait for the page, and the page is not asked for until the hold is over: an item deleted
     // before that never had its address sent anywhere (core#141). Cron picks the item up if this never finishes.
-    const job = fetchAfterHold(env, { id, user_id: user.id, url: b.url!, title, title_from: clientTitle ? "client" : "derived", body: text || null }, t).catch(() => {});
+    const job = fetchAfterHold(env, { id, user_id: user.id, url: url!, title, title_from: clientTitle ? "client" : "derived", body: text || null }, t).catch(() => {});
     if (cx.exec) cx.exec.waitUntil(job);
   }
   return saved;
