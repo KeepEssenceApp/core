@@ -2,7 +2,8 @@
 // item and one assistant, and records nothing: no deep-dive request, nothing on the item's row in the queue. The four
 // fields of the answer are made in one place for both operations (`deepDiveEntry`, src/handlers/reading.ts), and both
 // refuse in one place (`deepDiveParties`). Also here: an `entry` that is empty or blanks only is no entry on either
-// (cto on spec PR 115). Synthetic accounts and text only.
+// (cto on spec PR 115); what counts as empty, where it is stored and the queue's own ways out are in
+// test/entry-empty-260.test.ts. Synthetic accounts and text only.
 import { describe, expect, it } from "vitest";
 import { advance, DAY, MINUTE, now, SECOND } from "../src/clock";
 import { runHourly } from "../src/cron";
@@ -445,7 +446,7 @@ describe("core#260: a preview refuses what going refuses, and who may call it is
 });
 
 describe("core#260: an entry that is empty or only blanks is no entry", () => {
-  it("core#260 entry: `entry` and `open_url` are null for it, on a preview as on going; an address, an address with blanks around it and other words are given as before; what is stored stays as it was handed in", async () => {
+  it("core#260 entry: `entry` and `open_url` are null for it, on a preview as on going; an address, an address with blanks around it and other words are given as before; an empty one is stored as none, any other as it was handed in", async () => {
     const env = makeEnv();
     const ann = await signIn(env);
     const helper = await connectAssistant(env, ann, { name: "Helper", kind: "scheduled", steps: ["deep_read", "deep_dive"] });
@@ -479,8 +480,8 @@ describe("core#260: an entry that is empty or only blanks is no entry", () => {
     const gave = (r: { json: any }) => ({ entry: r.json.entry, open_url: r.json.open_url });
     for (const [i, c] of cases.entries()) {
       const id = ids[i]!;
-      // Kept as it was handed in: the rule is about what is given out here, not about what is stored.
-      expect(await stored(id), `${c.what}: stored`).toBe(c.handed ?? null);
+      // What is kept is what is given: none for an empty one, by the same rule that is asked here; any other as it was handed in.
+      expect(await stored(id), `${c.what}: stored`).toBe(c.entry);
       const looked = await preview(env, ann.token, id);
       expect(looked.status, c.what).toBe(200);
       expect(gave(looked), `${c.what}: the preview`).toEqual({ entry: c.entry, open_url: c.open_url });
@@ -492,7 +493,7 @@ describe("core#260: an entry that is empty or only blanks is no entry", () => {
       const others = [await preview(env, ann.token, id, { assistant: talker.assistantId }), await start(env, ann.token, id, { assistant: talker.assistantId })];
       expect(others.map((r) => r.status), c.what).toEqual([200, 201]);
       for (const r of others) expect(gave(r), `${c.what}: the other assistant`).toEqual({ entry: null, open_url: null });
-      expect(await stored(id), `${c.what}: stored, after going`).toBe(c.handed ?? null);
+      expect(await stored(id), `${c.what}: stored, after going`).toBe(c.entry);
     }
     // In the queue with no report yet: nobody has attached anything.
     const waiting = await saveText(env, ann.token, "Made-up words that nobody has read closely yet.", "Waiting");

@@ -689,11 +689,12 @@ export async function submitResults(
         refuse(r.item_id, "not_queued");
         continue;
       }
+      // An `entry` with nothing in it is kept as none, not as an empty string; one that has something is kept as it came (`entryOrNull`, core#260).
       statements.push(
         env.DB.prepare(
           `UPDATE deep_read_queue SET status = 'ready', report = ?, assistant_id = ?, entry = ?, last_activity_at = ?, claim_id = NULL, claim_expires_at = NULL
            WHERE user_id = ? AND item_id = ?`,
-        ).bind(JSON.stringify({ read: r.read, found: r.found, questions: r.questions }), actor.assistantId, r.entry ?? null, t, user.id, r.item_id),
+        ).bind(JSON.stringify({ read: r.read, found: r.found, questions: r.questions }), actor.assistantId, entryOrNull(r.entry), t, user.id, r.item_id),
       );
       if (actor.builtIn && user.notify) statements.push(notifyEventStatement(env, user.id, r.item_id, "deep_read"));
       accept(r.item_id);
@@ -1027,6 +1028,25 @@ export async function listDeepDiveCandidates(env: Env, actor: AssistantActor, q?
 
 export function openingLine(title: string, lang: Lang): string {
   return sharedText("opening_line", lang).replace("{first_line}", title);
+}
+
+/** The five zero-width characters that count as nothing in an `entry`: U+200B, U+200C, U+200D, U+2060 and U+FEFF. No others. */
+const ENTRY_ZERO_WIDTH = /[\u200B-\u200D\u2060\uFEFF]/g;
+
+/**
+ * The `entry` an assistant attached to its deep-read report, as it is kept and as it is given out: null when it is
+ * empty, else exactly what was handed in (core#260). This is the one judgement of "empty" and nobody has a second:
+ * where the report is stored (`submitResults`), the item's entry in the queue (`queueView`, src/handlers/reading.ts)
+ * and the answer of a deep dive (`deepDiveEntry` there, for `startDeepDive` and `previewDeepDive`) all ask here.
+ *  - Empty is: nothing is left once the five zero-width characters are taken out and then the blanks at the two ends
+ *    are taken off (`trim()`). The five go first, so that blanks and zero-width characters in any order are empty too.
+ *  - It judges only whether there is anything. An `entry` that is not empty is returned as it came, with the blanks at
+ *    its ends and with any zero-width character in it: nothing is taken off what is stored or given out.
+ *  - A row stored before this rule may hold an empty string. It is not rewritten; read through here it is null.
+ */
+export function entryOrNull(entry: string | null | undefined): string | null {
+  if (entry === null || entry === undefined) return null;
+  return entry.replace(ENTRY_ZERO_WIDTH, "").trim() === "" ? null : entry;
 }
 
 /**

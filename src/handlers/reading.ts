@@ -10,7 +10,7 @@ import { idempotent } from "../services/guard";
 import { claimHeld, displayTitle, liveItem, namesOf, signature } from "../services/items";
 import { createNote, findNotes, leaveQueueStatements, noteMarkdown, noteSummary, noteView, type NoteRow } from "../services/notes";
 import { setting } from "../services/settings";
-import { openingLine, recordDeepDive, usageCounted } from "../services/work";
+import { entryOrNull, openingLine, recordDeepDive, usageCounted } from "../services/work";
 import type { Env } from "../env";
 
 // ---------------------------------------------------------------- digests
@@ -169,7 +169,8 @@ function queueView(q: QueueJoined, user: UserRow, names: Map<string, string>, la
     went_at: iso(q.went_at),
     went_to: q.went_to ? signature(names, q.went_to) : null,
     fetched_at: iso(q.fetched_at),
-    entry: q.entry,
+    // Null when it is empty, by the one rule there is (`entryOrNull`, core#260): a row from before that rule may hold "".
+    entry: entryOrNull(q.entry),
   };
 }
 
@@ -243,18 +244,18 @@ async function deepDiveParties(cx: Cx, itemId: string, assistantId: string | und
  *    words, in the language of the request (core#232). What is kept with a record of a deep dive is not this line.
  *  - An entry exists only when this very assistant attached one to its deep-read report: the `entry` of the item's
  *    row in the queue, when the report of that row was handed in by this assistant.
- *  - An entry with nothing in it once the blanks at its two ends are taken off (`""`, or blanks only) is no entry:
- *    null. A report may be handed in with such an `entry` and it is stored as it came; it is here, where it is given
- *    out, that it counts as none (cto on spec PR 115, for core#260). The queue's own list still gives what is stored.
+ *  - An entry with nothing in it is no entry: null. What "nothing in it" means is said in one place, `entryOrNull`
+ *    (src/services/work.ts), which is also asked where a report is stored and where the queue gives its entries
+ *    (`queueView`), so the three cannot judge differently (cto on spec PR 115 and on the PR of core#260).
  *  - `open_url` follows `entry`: null when that is null; the entry without the blanks at its ends when that is one
- *    http(s) address and nothing else; null for any other text.
+ *    http(s) address and nothing else; null for any other text. That rule is as it was: the zero-width characters
+ *    count only in judging whether an entry is empty, and nothing is taken out of one that is not.
  */
 async function deepDiveEntry(cx: Cx, item: ItemRow, assistant: AssistantRow) {
   const queue = await cx.env.DB.prepare("SELECT entry, assistant_id FROM deep_read_queue WHERE user_id = ? AND item_id = ?")
     .bind(cx.user!.id, item.id)
     .first<{ entry: string | null; assistant_id: string | null }>();
-  const attached = queue && queue.assistant_id === assistant.id ? queue.entry : null;
-  const entry = attached !== null && attached.trim() ? attached : null;
+  const entry = entryOrNull(queue && queue.assistant_id === assistant.id ? queue.entry : null);
   return {
     assistant: { id: assistant.id, name: assistant.name },
     opening_line: openingLine(displayTitle(item, cx.lang), cx.lang),

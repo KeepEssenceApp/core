@@ -577,9 +577,14 @@ cto 在 core#147 复核后定的。`safeEqual`（`src/util.ts`）把两边各做
 - **给回答加字段、改拒法，只改这两个函数**，不要在哪个处理函数里另拼一份。两份回答不一样时 `test/preview-deep-dive-260.test.ts` 会红；一模一样的第二份从回答上看不出来，所以另有 `test-node/deep-dive-one-place-260.test.ts` 读源码守着（`opening_line`、`open_url` 两个键在 `src/` 里各只写一次）。
 - **「不写库」不能拿整库前后比。** 带设备凭据的任何请求都会把那台设备的 `devices.last_used_at` 挪一下（`authDevice`，一分钟最多一次），预览也一样，契约里写明了。用例读的是三处：`deep_dive_requests` 的行、队列那一行的 `went_at`／`went_to`、两张表的 `last_activity_at`；另有一条看预览这一趟请求准备过的语句，除了设备那一句没有不是 `SELECT` 的。
 - **写「调前调后相同」的用例，每次调用前先拨钟。** 测试里的钟自己不走：同一时刻再登记一遍，`went_at`、`last_activity_at` 写进去的值和原来的一样，用例空过。
-- **`entry` 是空的或只有空白**：精读报告可以这样交上来（`DeepReadResult.entry` 没有最小长度），库里原样存着。深挖的回答（预览和「去」）出的时候把它当没有，`entry` 和 `open_url` 都回 `null`（cto 在 spec 的 PR 115 上定的）；判的是去掉两头空白（`trim()`）之后空不空，和 `open_url` 去空白用的是同一个办法。只改了出的这一处：存的没改，队列的列表和单条（`queueView` 的 `QueueEntry.entry`）还是存的什么回什么。
+- **`entry` 是空的就当没有，「空」只有一个判法：`entryOrNull`（`src/services/work.ts`）。** 精读报告可以带着空的 `entry` 交上来（`DeepReadResult.entry` 没有最小长度）。判法是：先去掉五个零宽字符（U+200B、U+200C、U+200D、U+2060、U+FEFF），再去两头空白（`trim()`），什么都不剩就是空，回 `null`。三处都问它，不另写一份：存报告的地方（`submitResults`，空的存成 `null`）、队列的三个出口（`queueView`：列表、单条、加进队列的回答）、深挖的回答（`deepDiveEntry`：预览和「去」，`open_url` 跟着 `null`）。cto 在 spec 的 PR 115 和本单的 PR 上定的。要动的时候记住的：
+  - **它只管空不空。** 不空的 `entry` 存的和回的都是交上来的原样，两头的空白、夹着的零宽字符都不去。`open_url` 的判法没动（`trim()` 之后是不是单独一个 http(s) 地址），零宽字符在那里不特殊处理：地址后面跟着一个 U+200B，`open_url` 里就带着它。
+  - **先去零宽、再 `trim()`，顺序不能反。** 反过来的话「零宽、空白、零宽」这样夹着的会剩下中间的空白，判成不空。
+  - **五个就是五个，别顺手换成 `\p{Cf}` 或者别的「看不见的字符」的集合。** `trim()` 自己去的那些（U+00A0、U+3000、U+2028 之类，U+FEFF 也在里面）算空；别的看不见的字符（U+180E、U+00AD、U+200E、U+2800 等）不算空，一个这样的字符就是一条 `entry`。要加字符是 cto 定的事；`test/entry-empty-260.test.ts` 最后一条把今天的读数钉着，改了集合它会红。
+  - **库里在这条规矩之前存下的空串没有改**（没有迁移）。读出来走同一个判法，回的是 `null`；读不会把那一行改写。
+  - **新加一个读或写 `deep_read_queue.entry` 的地方，要过 `entryOrNull`。** `test-node/deep-dive-one-place-260.test.ts` 读源码守着：`src/` 里的 `.entry` 都得在 `entryOrNull(` 那一行上，会碰到这一列的语句只有四句（队列的 `SELECT q.*`、深挖的 `SELECT entry`、存报告的 `UPDATE`、`getContext` 的 `SELECT *`，最后这句不用 `entry`，助手拿不到它）。存条目时那个 `entry`（`SaveRequest.entry`，从哪个入口存的）是同名的另一样东西，在 `src/handlers/items.ts`，不归这个判法管。
 - 契约里每多一个要凭据的操作，`test/keys.test.ts` 里 `GUARDED` 的个数要跟着加一（现在是 81）。
-验证方式：本机和 CI 的自动测试（上面两个文件）。没有在线上验过。
+验证方式：本机和 CI 的自动测试（上面两个文件和 `test/entry-empty-260.test.ts`）。没有在线上验过。
 
 ## 条目上的对话（`/v1/items/{id}/thread`，project#8）
 
