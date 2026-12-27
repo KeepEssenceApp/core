@@ -50,7 +50,10 @@ interface Started {
   runs: () => { kind: string; ref: string; seq: number; attempts: number; at: number }[];
 }
 
-/** A server on `data` (default: this test's own directory), up when it says that it listens or, as a worker, that it has no port. */
+/**
+ * A server on `data` (default: this test's own directory), up when it says that it listens or, as a worker, that it has no port.
+ * A worker says so before it listens to SIGTERM: a case that stops one right after this waits for more (core#255, below).
+ */
 async function start(settings: Record<string, string> = {}, data = join(top, "data")): Promise<Started> {
   const child = spawn(process.execPath, [join(dist, "server.mjs")], {
     env: {
@@ -287,6 +290,19 @@ describe("what keeps the worker from starting", () => {
       socket.on("error", () => done(true));
     });
     expect(refused).toBe(true);
+    // The line above is not yet "it can be stopped": the worker prints it in the middle of its start, and the two
+    // lines that listen to SIGTERM and SIGINT are the start's last (src/node/server.ts). A signal that comes in
+    // between ends the process by the signal, with no status: seen once on CI, where the process was held up right
+    // there (core#255). So the signal waits for something that happens only once the start has run to its end: a job
+    // that is due is taken and its handler starts. It does not wait for a length of time: on a machine that is busy
+    // enough no number of milliseconds is long enough.
+    const db = database();
+    try {
+      db.queue("t.slow", "after-the-start", { ms: 0 });
+      await until(() => s.runs().length === 1, 5000, "the worker to take a job, which it does only after its start has run to its end");
+    } finally {
+      db.close();
+    }
     s.child.kill("SIGTERM");
     expect(await s.exited).toMatchObject({ status: 0, signal: null });
 
