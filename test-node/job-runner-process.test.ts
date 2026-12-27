@@ -1,6 +1,7 @@
 // The worker inside the real server process (src/node/server.ts), stopped, killed and switched off: what the stop
 // does to the jobs it is running, how long the stop takes, what the next process does with a job whose process died,
-// and which settings keep the worker and the scheduled work from starting.
+// which settings keep the worker and the scheduled work from starting, and that a process which has said that it
+// is up can be stopped.
 //
 // The server is bundled as `npm run build:node` bundles it, through an entry that first registers kinds of jobs of
 // the tests' own (fixtures/job-worker-entry.ts): the server has none yet. Rows are put into the jobs table from
@@ -330,4 +331,30 @@ describe("what keeps the worker from starting", () => {
     expect(claimed[1]).toEqual([]);
     expect(claimed[2]).toEqual(claimed[0]);
   }, 90_000);
+});
+
+describe("the line that says the process is up", () => {
+  it("is written once the process listens to SIGTERM: sent that signal at the moment it has written the line, each ROLE stops with status 0", async () => {
+    // The process sends the signal to itself, at the moment it has written the line, and says on stderr that it
+    // does (TEST_SIGTERM_AT_UP_LINE in fixtures/job-worker-entry.ts). A test that reads the line and then sends
+    // the signal is always later than that: it sees a start that says "up" too early only when the process
+    // happens to be held up in between, which was once in hundreds of runs (core#258).
+    const roles = ["worker", "all", "api"];
+    const servers = await Promise.all(roles.map((role) => start({ ROLE: role, TEST_SIGTERM_AT_UP_LINE: "1" }, join(top, role))));
+    const read = await Promise.all(
+      servers.map(async (s, i) => {
+        const { status, signal } = await s.exited;
+        const up = s.out().search(/listening on http|keepessence core worker: no port/);
+        return {
+          role: roles[i],
+          saidUp: up !== -1,
+          sentItselfTheSignal: s.out().includes("job-worker-entry: the line that says it is up is written, SIGTERM to this process now\n"),
+          thenSaidStopping: up !== -1 && s.out().includes("SIGTERM: stopping", up),
+          status,
+          signal,
+        };
+      }),
+    );
+    expect(read).toEqual(roles.map((role) => ({ role, saidUp: true, sentItselfTheSignal: true, thenSaidStopping: true, status: 0, signal: null })));
+  });
 });
