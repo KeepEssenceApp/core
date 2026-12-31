@@ -294,6 +294,7 @@ export const CONTRACT: Contract = {
   "errorCodes": [
     "bad_request",
     "unauthorized",
+    "key_revoked",
     "forbidden",
     "not_found",
     "conflict",
@@ -389,7 +390,9 @@ export const CONTRACT: Contract = {
       "clear_thread",
       "attach",
       "delete",
-      "copy"
+      "copy",
+      "blocked",
+      "tried_after_revoke"
     ]
   },
   "operations": [

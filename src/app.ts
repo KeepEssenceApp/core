@@ -19,6 +19,7 @@ import { ADMIN_ROUTES, runAdmin } from "./handlers/admin";
 import { getMeta, requestLoginCode, signIn } from "./handlers/signin";
 import { handleMcp } from "./mcp";
 import { authAssistant, authDevice, bearerOf, tierAllows } from "./services/accounts";
+import { letIn, noteRefusal } from "./services/key-refusals";
 import { authKey, callerOf, keyAsDevice, keyMay, recorded } from "./services/keys";
 import * as keys from "./handlers/keys";
 import { kindOf, kindOfType, noteLastSave } from "./services/last-save";
@@ -258,7 +259,8 @@ export function errorResponse(e: unknown, lang: Lang, request: Request): Respons
  * What a device is told when its permission is below what the operation asks for (core#220), in the words given
  * for it: "Manage" is what the page of the devices calls that permission. It is said to a device only. A key that
  * may not call an operation, and the gate of adding to the item just saved, keep the one sentence of the code: the
- * caller there is not a device that another permission would let through.
+ * caller there is not a device that another permission would let through. Of those two, only the first leaves the
+ * line `blocked` in the record of a key (core#250): the gate refuses one request, not what a key of that kind may do.
  */
 const DEVICE_MAY_NOT = {
   zh: "这台设备没有做这件事的权限。在一台有「管理」权限的设备上再试。",
@@ -321,7 +323,8 @@ async function run(op: ContractOperation, handler: Handler, env: Env, request: R
     // Who is calling, and may they.
     // A key first (core#186): whether the value is a key is asked of the table of keys, by its hash. One that is
     // not found there, or is found and does not work, goes on to the credentials there were before, which answer
-    // 401 for what they do not know. No credential is told from another by how it begins.
+    // 401 for what they do not know. No credential is told from another by how it begins. One 401 is not theirs: a
+    // key the user made and revoked is told that it was revoked (core#250; `letIn`, services/key-refusals.ts).
     const caller = op.auth === "device" || (op.auth === "assistant" && op.operationId !== "assistantEndpoint") ? await authKey(env, cx.bearer) : null;
     if (caller) {
       cx.key = caller.key;
@@ -331,16 +334,20 @@ async function run(op: ContractOperation, handler: Handler, env: Env, request: R
       noteDevice(request, cx.device);
       cx.lang = lang = pickLang(header, caller.user.lang);
       // What a key may call is what the contract marks for its kind, and nothing else: not the tier, not the steps.
-      if (!keyMay(env, op, caller.key.kind)) throw err("forbidden");
+      // Refused here, the record of the key says that it was blocked (core#250), and not what it asked for.
+      if (!keyMay(env, op, caller.key.kind)) {
+        await noteRefusal(env, { keyId: caller.key.id, user: caller.user, action: "blocked", client: await callerOf(env, request) });
+        throw err("forbidden");
+      }
     } else if (op.auth === "device") {
-      const { device, user } = await authDevice(env, cx.bearer ?? null);
+      const { device, user } = await letIn(env, request, cx.bearer, () => authDevice(env, cx.bearer ?? null));
       noteDevice(request, device);
       cx.device = device;
       cx.user = user;
       cx.lang = lang = pickLang(header, user.lang);
       if (!tierAllows(device.tier, op.tier ?? "manage")) throw err("forbidden", DEVICE_MAY_NOT.zh, DEVICE_MAY_NOT.en);
     } else if (op.auth === "assistant" && op.operationId !== "assistantEndpoint") {
-      const who = await authAssistant(env, cx.bearer ?? null);
+      const who = await letIn(env, request, cx.bearer, () => authAssistant(env, cx.bearer ?? null));
       cx.assistant = who.actor;
       cx.lang = lang = pickLang(header, who.lang);
     }

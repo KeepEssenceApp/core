@@ -11,6 +11,7 @@ import { NO_CONTENT, ok, type AssistantRow, type Cx, type DeviceRow, type Handle
 import { charLen, decodeCursor, encodeCursor, iso, newId, sha256Hex } from "../util";
 import { builtinActor, deviceIsLive, revokeAssistantStatements, revokeKeyAssistantsStatements } from "../services/accounts";
 import { rateLimit, rateLimitSpent } from "../services/guard";
+import { forgetRefusalLine, forgetRefusals } from "../services/key-refusals";
 import {
   ANALYZER_STEPS,
   DEVICE_CREDENTIAL_PREFIX,
@@ -28,6 +29,7 @@ import {
   sealKey,
   switchOn,
   switchesView,
+  SIGNED_OUT_KEY_SET,
   type KeyKind,
   type KeyRow,
 } from "../services/keys";
@@ -191,6 +193,7 @@ export const createKey: Handler = async (cx) => {
     name,
     kind,
     key_hash: minted.hash,
+    revoked_hash: null,
     head: minted.head,
     tail: minted.tail,
     cipher: sealed?.cipher ?? null,
@@ -335,11 +338,13 @@ export async function revokeMadeKey(env: Env, user: UserRow, key: KeyRow): Promi
 
 /**
  * The statements that revoke every key the user made and that still works: what the operator's sign-out of an
- * account does besides revoking its devices. Each key goes as it does when its user revokes it (`revokeMadeKey`):
- * the hash and the encrypted copy leave the row, the row stays as what the record of its use hangs on, and an
- * `analyzer` key takes the assistant that stands for it with it: what that assistant had claimed is released, and a
- * role it held falls back as for any assistant that is disconnected. Keys of other accounts, keys revoked earlier
- * and devices listed as keys are not touched here.
+ * account does besides revoking its devices. The hash that lets a key in and the encrypted copy leave the row, the
+ * row stays as what the record of its use hangs on, and an `analyzer` key takes the assistant that stands for it
+ * with it: what that assistant had claimed is released, and a role it held falls back as for any assistant that is
+ * disconnected. Unlike a revoke by the key's user (`revokeMadeKey`), no hash is kept aside (`SIGNED_OUT_KEY_SET`):
+ * it was not the owner who revoked the key, so it is not told that the owner did, and it is `unauthorized` from the
+ * next request on. Keys of other accounts, keys revoked earlier and devices listed as keys are not touched here: a
+ * key its user revoked before the sign-out keeps the hash it had.
  *
  * Nothing is read beforehand. Which keys and which assistants there are is asked inside the statements, so in the
  * one batch they run in, which is one transaction, they are the ones there are at that moment. The assistants go
@@ -350,7 +355,7 @@ export async function revokeMadeKey(env: Env, user: UserRow, key: KeyRow): Promi
 export function revokeMadeKeysStatements(env: Env, userId: string, t: number): D1PreparedStatement[] {
   return [
     ...revokeKeyAssistantsStatements(env, userId, t),
-    env.DB.prepare("UPDATE keys SET revoked_at = ?1, key_hash = NULL, cipher = NULL, cipher_version = NULL WHERE device_id IS NULL AND user_id = ?2 AND revoked_at IS NULL").bind(t, userId),
+    env.DB.prepare(`UPDATE keys SET revoked_at = ?1, ${SIGNED_OUT_KEY_SET} WHERE device_id IS NULL AND user_id = ?2 AND revoked_at IS NULL`).bind(t, userId),
   ];
 }
 
@@ -396,17 +401,24 @@ export const clearKeyActivity: Handler = async (cx) => {
     // Who came last and what was done last are what the record said: they go with it. When it was used stays.
     cx.env.DB.prepare("UPDATE keys SET last_used_by = NULL, last_action = NULL WHERE id = ? AND user_id = ?").bind(id, cx.user!.id),
   ]);
+  // What was refused to the key and is counted but not written yet (core#250) is of the record that was cleared.
+  forgetRefusals(id);
   return NO_CONTENT;
 };
 
 export const clearKeyActivityEntry: Handler = async (cx) => {
   const found = await findKey(cx, cx.path.id, true);
   const id = idOf(found);
-  const [daily, single] = await cx.env.DB.batch([
+  // Which line it is, read before it is gone: a line of refusals takes with it what is counted for it and not
+  // written yet (core#250), so that the line does not come back.
+  const [line, daily, single] = await cx.env.DB.batch([
+    cx.env.DB.prepare("SELECT action, day, client FROM key_activity_daily WHERE id = ? AND key_id = ? AND user_id = ?").bind(cx.path.entry_id, id, cx.user!.id),
     cx.env.DB.prepare("DELETE FROM key_activity_daily WHERE id = ? AND key_id = ? AND user_id = ?").bind(cx.path.entry_id, id, cx.user!.id),
     cx.env.DB.prepare("DELETE FROM key_activity WHERE id = ? AND key_id = ? AND user_id = ?").bind(cx.path.entry_id, id, cx.user!.id),
   ]);
   if ((daily!.meta.changes ?? 0) + (single!.meta.changes ?? 0) === 0) throw err("not_found");
+  const cleared = (line!.results as { action: string; day: string; client: string }[])[0];
+  if (cleared) await forgetRefusalLine(cx.env, id, cleared);
   return NO_CONTENT;
 };
 

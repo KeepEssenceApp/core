@@ -105,7 +105,7 @@ describe("K33 the record of a key's use", () => {
     expect(wordsIn([{ ...row, user_id: "Tea_AAAAthoughtAAAAA" }], ["Tea", "thought"])).toEqual(["user_id: Tea", "user_id: thought"]);
   });
 
-  it("K33 record: a call that is refused or answered with an error leaves no line and is not a use", async () => {
+  it("K33 record: a call that is refused or answered with an error leaves no line of what was done and is not a use; only what a key may not do leaves `blocked` (K39)", async () => {
     const env = makeEnv();
     const ann = await signIn(env);
     const writer = await makeKey(env, ann, "writer");
@@ -140,12 +140,24 @@ describe("K33 the record of a key's use", () => {
     expect((await rpc(env, analyzer.key, "resources/list")).json.error.code).toBe(-32601);
     // A notification alone is answered with nothing: not a use either.
     expect((await rpc(env, analyzer.key, "notifications/initialized", undefined, null)).status).toBe(202);
+    // Of all those, four were refused because the key may not do that: of the writer key an operation outside its
+    // kind and a tool that is not listed, of the analyzer key an operation that is open to no key and one behind a
+    // switch that is off (core#250). They leave `blocked`, the first of each key as it is answered and the rest
+    // within the hour (test/key-refusals.test.ts), and it is no use of the key. Everything else left nothing: the
+    // gate of adding to the item just saved (403 too), 400, 404, a tool's error result, an unknown tool.
     for (const key of [writer, analyzer]) {
-      expect(await record(env, ann, key.id)).toEqual({ entries: [], next_cursor: null });
+      expect((await record(env, ann, key.id)).entries.map((e: any) => [e.type, e.action, e.client, e.count])).toEqual([["daily", "blocked", "Agent/1", 1]]);
       expect(await used(env, ann, key.id)).toEqual([null, null, null]);
     }
     expect(await db(env, "SELECT COUNT(*) AS n FROM key_activity")).toEqual([{ n: 0 }]);
-    expect(await db(env, "SELECT COUNT(*) AS n FROM key_activity_daily")).toEqual([{ n: 0 }]);
+    await runHourly(env);
+    expect(await db(env, "SELECT key_id = ? AS writer, action, client, count FROM key_activity_daily ORDER BY writer DESC, client DESC", writer.id)).toEqual([
+      { writer: 1, action: "blocked", client: "Agent/1", count: 1 },
+      { writer: 1, action: "blocked", client: "", count: 1 },
+      { writer: 0, action: "blocked", client: "Agent/1", count: 2 },
+    ]);
+    for (const key of [writer, analyzer]) expect(await used(env, ann, key.id)).toEqual([null, null, null]);
+    expect(await db(env, "SELECT COUNT(*) AS n FROM key_activity")).toEqual([{ n: 0 }]);
   });
 
   it("K33 record: a save is a line with the item; a save that was there already too; carrying bytes moves only the moment", async () => {
@@ -329,7 +341,9 @@ describe("K33 the record of a key's use", () => {
     await call(env, "DELETE", `/v1/keys/${analyzer.id}`, { token: ann.token });
     const revoked = await listed(env, ann, analyzer.id);
     expect(revoked).toMatchObject({ id: analyzer.id, revoked_at: "2026-11-25T04:01:00.000Z", can_copy: false, last_action: "mark" });
-    expect((await record(env, ann, analyzer.id)).entries).toHaveLength(1);
+    // The one line that was left, and what was refused to the key itself a moment ago (it may not read or clear a
+    // record: `blocked`, core#250), which is no use of it: what was done last is still the mark.
+    expect((await record(env, ann, analyzer.id)).entries.map((e: any) => e.action).sort()).toEqual(["blocked", "mark"]);
     // All of it: who came last and what was done go with the record, when it was used stays.
     expect((await call(env, "DELETE", `/v1/keys/${analyzer.id}/activity`, { token: ann.token })).status).toBe(204);
     expect(await listed(env, ann, analyzer.id)).toBeUndefined(); // revoked, and nothing left of it: no longer listed
@@ -586,5 +600,9 @@ describe("K33 the account's data download", () => {
     for (const secret of [key, key.slice(3), key.slice(8, 30), row.key_hash, row.cipher, master]) expect(doc.text).not.toContain(secret);
     expect(doc.text).not.toContain("key_hash");
     expect(doc.text).not.toContain("cipher");
+    // The key that was revoked has its hash kept aside in its row (core#250). That is not in the download either,
+    // by name or by value; compared as true or false, so that no hash is printed should this fail.
+    const aside = (await db(env, "SELECT revoked_hash FROM keys WHERE id = ?", writer.id))[0].revoked_hash;
+    expect([typeof aside, doc.text.includes(aside), doc.text.includes("revoked_hash")]).toEqual(["string", false, false]);
   });
 });

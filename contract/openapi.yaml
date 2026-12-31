@@ -74,7 +74,18 @@ info:
       outside this rule: it reads its body itself, as JSON-RPC. An operation that asks for a
       device credential, an assistant credential or a key checks it first: without a valid one
       the answer is 401, and with a device credential whose tier, or a key whose kind, does not
-      allow the operation it is 403.
+      allow the operation it is 403. A key made with `createKey` that was revoked is answered
+      401 with a code of its own, `key_revoked`, on every operation and on the assistant
+      endpoint alike: for 30 days after it was revoked, counted from the moment
+      `Key.revoked_at` names, and only while it is listed (`listKeys`). After those 30 days,
+      once it is no longer listed, and when it never was listed (revoked while the record of
+      its use was empty), it is answered `unauthorized`, as a credential the core does not
+      know. A revoke made when the operator of the deployment signs the account out does
+      not count: no hash of the key is kept, the key is answered `unauthorized` when it
+      comes back, and nothing is written into the record of its use. Every other 401 is as
+      it was: no credential, one the core does not know, one that has run out, and a
+      revoked device, also one that is listed as a `writer` key (it holds a device
+      credential), are `unauthorized`.
     - Operations marked `x-mcp-tool` are also offered as tools on the assistant endpoint, with
       the same input and output.
     - `x-tier` is the client permission an operation needs: `save`, `read` or `manage`.
@@ -130,6 +141,7 @@ servers:
 x-error-codes:
   bad_request: The request is malformed or a field is out of range.
   unauthorized: No credential, or it is unknown, revoked or expired.
+  key_revoked: The key that was sent has been revoked (401; `revokeKey`). The words of its `message` are not set in this contract.
   forbidden: The credential is valid but its tier, its steps or the kind of the key do not allow this.
   not_found: No such thing, or it belongs to another user.
   conflict: The request conflicts with the current state.
@@ -1043,12 +1055,19 @@ paths:
       operationId: revokeKey
       summary: Revoke a key. It stops working at the very next request and cannot be brought back.
       description: |
-        The hash and the encrypted copy are removed. Of the key itself only its revoked state
-        stays: what `listKeys` shows of it, with `revoked_at`, and nothing that opens
-        anything. For an `analyzer` key the assistant that stands for it is disconnected as
-        `revokeAssistant` does: its claims are released and the steps it was named for fall
-        back. For a key that is a device connected earlier, that device is revoked as
-        `revokeDevice` does. What was saved through the key stays.
+        The encrypted copy is removed at once. The hash is removed at once too, except that of
+        a key made with `createKey`: the core keeps that hash and, once 30 days have passed
+        since the revoke, removes it within one hour at the latest. These are two clocks. The
+        answer is exact to the moment: from the end of those 30 days the key is answered
+        `unauthorized`, whether its hash has been removed by then or not. Only the removal may be
+        late, by one hour at most. The kept hash serves one thing only, to tell that it is this key
+        when it is sent again, so that the request is answered 401 `key_revoked` and written
+        as `tried_after_revoke` (`listKeyActivity`). It opens nothing, and the key cannot be
+        had back from it. Beside that, only the revoked state of the key stays: what
+        `listKeys` shows of it, with `revoked_at`. For an `analyzer` key the assistant that
+        stands for it is disconnected as `revokeAssistant` does: its claims are released and
+        the steps it was named for fall back. For a key that is a device connected earlier,
+        that device is revoked as `revokeDevice` does. What was saved through the key stays.
 
         The record of the key's use is not removed with it: what a revoked key did is what the
         user wants to see then. Every line stays until its `key_activity_days` are over, a
@@ -1118,10 +1137,12 @@ paths:
         `initialize` on the assistant endpoint, when its request carries the `Mcp-Session-Id`
         it was given there (`assistantEndpoint`), and otherwise the `User-Agent` of the
         request (at most 80 characters of either). It is written when it was answered without
-        an error: a call that was refused (401, 403), or answered with any other error, leaves
-        no line and is not a use of the key. A device that is listed as a `writer` key is
-        recorded the same way, from the day the record exists; what it did before is not in
-        it.
+        an error: a call that was refused (401, 403), or answered with any other error, is not
+        a use of the key and leaves no line of what was done. Two refusals of a key made with
+        `createKey` leave a line of their own kind, said further down: `blocked` and
+        `tried_after_revoke`. A device that is listed as a `writer` key is recorded the same
+        way, from the day the record exists; what it did before is not in it. Nothing that is
+        refused to such a device leaves a line.
 
         On the assistant endpoint a call is a tool call. Three cases there, side by side:
 
@@ -1133,8 +1154,10 @@ paths:
           `clientInfo.name`, and its `User-Agent` only when it gives none (`assistantEndpoint`).
         - A tool call that comes back as an error result: it was answered with an error,
           though the status of the HTTP response is 200. No line, and not a use: nothing of
-          the key moves.
-        - A request that is refused (401, 403): no line, and not a use.
+          the key moves. One that carries a 403 because the key may not do that leaves the
+          line `blocked`, and is still not a use.
+        - A request that is refused (401, 403): not a use, and no line but `blocked` or
+          `tried_after_revoke`.
 
         A save that is answered `duplicate` was done: it is written like any save, with the id
         of the item it names, and is a use.
@@ -1157,6 +1180,36 @@ paths:
         one are merged into a line whose `client` is null. A change (`save`, `mark`, `edit`,
         `clear_thread`, `attach`, `delete`) is a line of its own each time, with the id of the
         item. A copy of the key (`copyKey`) is a line of its own too.
+
+        Two more lines say what was refused. Both are written only for a key made with
+        `createKey`: a device that is listed as a `writer` key has neither, and what is
+        refused to it leaves no line, as before. Neither is a use of the key: `last_used_at`,
+        `last_used_by` and `last_action` stay as they were.
+
+        - `blocked`: a call made with a key that works was refused with 403 because the key
+          may not do that (an operation outside its kind, one that is open to no key, one
+          whose switch is off); on the assistant endpoint, a tool called outside the list of
+          `tools/list`, which comes back as an error result carrying that 403. The line does
+          not say which operation it was and names no item.
+        - `tried_after_revoke`: a request came with a key after it was revoked and was
+          answered 401 `key_revoked`, whichever operation it asked for. That is so for 30 days
+          after the revoke, and only while the key is listed (`listKeys`). After those 30 days
+          a request with the key is answered `unauthorized` and nothing is written, though
+          the key may be listed still; so is one that comes once the key is no longer listed.
+          A key that is revoked while its record is empty is not listed at all, and never has
+          this line. Nor has a key that was revoked when the operator of the deployment
+          signed the account out: no hash of it is kept, and it is answered `unauthorized`.
+          A request that is refused 401 is not read beyond its headers: who came
+          is the name in the `Mcp-Session-Id` it carries, when the core can verify that it
+          signed it, and otherwise its `User-Agent`. The `clientInfo` in the body of an
+          `initialize` request is not read.
+
+        Both are merged as reading is: one line for a day, an action and a caller, with how
+        often and when last, and the callers of both are among the
+        `key_activity_clients_per_day` that are told apart. The `count` and the `last_at` of
+        these two lines may be up to one hour behind what happened: the core does not catch
+        up when the record is read. They are kept and removed like any other line, and a
+        revoked key stays listed while one of them is left.
 
         A line holds nothing of an item but its id: no address, no text, no attachment. The
         `title` of a line is read from the item when this answer is made, and is null once the
@@ -3232,7 +3285,13 @@ paths:
         shape of every operation. The `WWW-Authenticate` header points at the protected
         resource metadata, as before, and the `message` ends by naming the address of
         `getAssistantGuide`, where an assistant reads how to connect. A revoked key is answered
-        this way from the very next request.
+        401 from the very next request. For a key made with `createKey`, for 30 days after the
+        revoke and only while the key is listed (`listKeys`), the code is `key_revoked` and
+        the `message` is the sentence of that code and nothing after it: whoever holds the key
+        is connected the right way and needs a new key. The header is the same. After that,
+        for a key that was revoked when the operator of the deployment signed the account
+        out, and for every other revoked credential, the answer is as for any credential the
+        core does not know.
       security:
         - assistantCredential: []
         - connectCredential: []
@@ -3245,7 +3304,7 @@ paths:
       responses:
         "200": { description: JSON-RPC response, content: { application/json: { schema: { type: object } } } }
         "202": { description: Notification accepted }
-        "401": { description: "No credential, or one that does not work. The `WWW-Authenticate` header points at the protected resource metadata; the `message` names the address of `getAssistantGuide`." }
+        "401": { description: "No credential, or one that does not work. The `WWW-Authenticate` header points at the protected resource metadata; the `message` names the address of `getAssistantGuide`, except that of `key_revoked`." }
 
   /llms.txt:
     get:
@@ -3357,15 +3416,18 @@ components:
     KeyKind: { type: string, enum: [writer, analyzer], description: "`writer` can only save. `analyzer` can read the user's items and work on them, and can save too; it cannot manage the account." }
     KeyAction:
       type: string
-      enum: [read, analyze, save, mark, edit, clear_thread, attach, delete, copy]
+      enum: [read, analyze, save, mark, edit, clear_thread, attach, delete, copy, blocked, tried_after_revoke]
       description: >
         What was done with a key, as the record of its use says it (`x-key-action` of the operation). `read`: it
         read something. `analyze`: it worked (took or handed in work, wrote a note, asked in a conversation, put
         an item into the queue or took one out). `save`: it saved an item. `mark`: it marked an item (seen, not
         interested, pinned, or the opposite) or a daily digest as read. `edit`: it changed an item. `clear_thread`:
         it cleared the conversation about an item. `attach`: it added an attachment to an item. `delete`: it
-        deleted an item. `copy`: the user copied the key (`copyKey`). More values may be added: a client leaves
-        out a line whose action it has no words for.
+        deleted an item. `copy`: the user copied the key (`copyKey`). `blocked`: it was refused, with 403,
+        something a key of its kind may not do. `tried_after_revoke`: it was sent after it had been revoked, and
+        was refused with 401 `key_revoked`. The last two are no `x-key-action` of any operation and no use of the
+        key, and are written only for a key made with `createKey` (`listKeyActivity`). More values may be added:
+        a client leaves out a line whose action it has no words for.
 
     Meta:
       type: object
@@ -3533,8 +3595,8 @@ components:
             for without naming a source.
         created_at: { type: string, format: date-time }
         last_used_at: { type: [string, "null"], format: date-time, description: "When the key was last used: the last call made with it that was answered without an error, whichever operation it was, or the last request on the assistant endpoint that called no tool (`initialize`, `tools/list`); `listKeyActivity` says what is a use. Null until then: a key that was only ever refused shows as never used. A copy of the key (`copyKey`) is not a use and does not move it." }
-        last_used_by: { type: [string, "null"], description: "Who came last: the `client` of the last use that was written to its record, as it was written then, or who came with the last request on the assistant endpoint that called no tool (`initialize`, `tools/list`), whichever is later. Who came with `initialize` itself is the name that request gives as `clientInfo.name`, and its `User-Agent` only when it gives none (`assistantEndpoint`). A copy of the key is not a use: the line of a copy never sets it. Null until such a use, when that caller gave no name, after the record was cleared (`clearKeyActivity`), and for a use that came before this field existed." }
-        last_action: { oneOf: [{ $ref: "#/components/schemas/KeyAction" }, { type: "null" }], description: "What was done last, of what is written to its record. Never `copy`: a copy is not a use of the key. Null until then, and after the record was cleared (`clearKeyActivity`)." }
+        last_used_by: { type: [string, "null"], description: "Who came last: the `client` of the last use that was written to its record, as it was written then, or who came with the last request on the assistant endpoint that called no tool (`initialize`, `tools/list`), whichever is later. Who came with `initialize` itself is the name that request gives as `clientInfo.name`, and its `User-Agent` only when it gives none (`assistantEndpoint`). A copy of the key is not a use: the line of a copy never sets it, and neither does a line of `blocked` or `tried_after_revoke`. Null until such a use, when that caller gave no name, after the record was cleared (`clearKeyActivity`), and for a use that came before this field existed." }
+        last_action: { oneOf: [{ $ref: "#/components/schemas/KeyAction" }, { type: "null" }], description: "What was done last, of what is written to its record. Never `copy`, `blocked` or `tried_after_revoke`: a copy is not a use of the key, and neither is a call that was refused. Null until then, and after the record was cleared (`clearKeyActivity`)." }
         can_copy: { type: boolean, description: "Whether `copyKey` would hand this key out now: the switch `key_copy` is on and the core keeps an encrypted copy of it. False for a device connected earlier, for a key made while the switch was off or before it was last switched off, and for a revoked key. A key that works and cannot be copied can only be replaced." }
         assistant_id: { type: [string, "null"], description: "For an `analyzer` key, the id of the assistant that stands for it in `listAssistants` and in `Settings.roles`. Null for a `writer` key. For a revoked key, the id it had: that assistant is disconnected and no longer in `listAssistants`." }
         expired: { type: boolean, description: "True only for a device connected earlier that is listed as a `writer` key and has been idle for `device_idle_days`: the core no longer accepts its credential. Such a key opens nothing, is not counted in `keys_per_user_max`, and stays listed until it is revoked. Always false for a key made with `createKey`: such a key does not expire." }
@@ -3545,7 +3607,9 @@ components:
       required: [id, type, action, client]
       description: >
         One line of the record of a key's use (`listKeyActivity`). `daily`: a merged line, with `day`, `count`
-        and `last_at`. `single`: a line of its own, with `at`, `item_id` and `title`.
+        and `last_at`. `single`: a line of its own, with `at`, `item_id` and `title`. A line of `blocked` or
+        of `tried_after_revoke` is `daily`; its `count` and `last_at` may be up to one hour behind what
+        happened (`listKeyActivity`).
       properties:
         id: { type: string, description: "Names the line in `clearKeyActivityEntry`." }
         type: { type: string, enum: [daily, single] }

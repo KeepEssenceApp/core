@@ -13,11 +13,14 @@
 // column of `items` and one of `item_attachments`, and no row is changed.
 // 0110 is keys (core#186): three new tables and their indexes, every statement `IF NOT EXISTS`; no table that was
 // there is changed and no row is written.
+// 0111 is the hash kept aside of a key that was revoked (core#250): one nullable column of `keys` and one index over
+// it, and no row is changed.
 import { createHash } from "node:crypto";
 import { appendFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { NodeD1Database } from "../src/node/d1";
 import { applyMigrations, readMigrations, type Migration } from "../src/node/migrate";
+import { REVOKED_KEY_SET } from "../src/services/keys";
 
 const REAL = readMigrations("migrations");
 const ALL = REAL;
@@ -26,8 +29,8 @@ const tables = (db: NodeD1Database): string[] => db.execute<{ name: string }>("S
 const later = (n: string): Migration => ({ name: `${n}_later.sql`, queries: [`CREATE TABLE later_${n} (id TEXT PRIMARY KEY)`] });
 
 describe("migrations: what has not run is every file d1_migrations does not name", () => {
-  it("the repository's own files are 0001..0009, 0013 and 0100..0110, and a new database gets them in that order", () => {
-    expect(REAL.map((m) => m.name.slice(0, 4))).toEqual(["0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009", "0013", "0100", "0101", "0102", "0103", "0104", "0105", "0106", "0107", "0108", "0109", "0110"]);
+  it("the repository's own files are 0001..0009, 0013 and 0100..0111, and a new database gets them in that order", () => {
+    expect(REAL.map((m) => m.name.slice(0, 4))).toEqual(["0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009", "0013", "0100", "0101", "0102", "0103", "0104", "0105", "0106", "0107", "0108", "0109", "0110", "0111"]);
     const db = new NodeD1Database(":memory:");
     expect(applyMigrations(db, REAL)).toEqual(REAL.map((m) => m.name));
     expect(applyMigrations(db, REAL)).toEqual([]);
@@ -268,6 +271,8 @@ describe("migrations: what has not run is every file d1_migrations does not name
     expect(base.map((m) => m.name).at(-1)).toBe("0109_unavailable_reason.sql");
     expect(base).toHaveLength(20);
     const keys = ALL.find((m) => m.name === "0110_keys.sql")!;
+    // This checkout's files as they were when 0110 was the last one.
+    const UPTO = ALL.filter((m) => m.name < "0111");
     // It only adds: every statement makes a table or an index, and only if it is not there.
     const text = keys.queries.join("\n");
     const statements = text.replace(/--[^\n]*/g, "").split(";").map((q) => q.trim().replace(/\s+/g, " ")).filter(Boolean);
@@ -299,7 +304,7 @@ describe("migrations: what has not run is every file d1_migrations does not name
     const counts = () => was.filter((o) => o.type === "table" && !o.name.startsWith("sqlite_")).map((o) => `${o.name} ${db.execute<{ n: number }>(`SELECT COUNT(*) AS n FROM "${o.name}" -- ${Math.random()}`, []).results[0]!.n}`);
     const countsWere = counts().filter((c) => !c.startsWith("d1_migrations "));
 
-    if (!process.env.KEYS_MIGRATION_BASE) expect(applyMigrations(db, ALL)).toEqual(["0110_keys.sql"]);
+    if (!process.env.KEYS_MIGRATION_BASE) expect(applyMigrations(db, UPTO)).toEqual(["0110_keys.sql"]);
     else expect(applyMigrations(db, [...base, keys])).toEqual(["0110_keys.sql"]);
     const now = schema();
     // Everything that was there is there as it was, to the letter.
@@ -338,13 +343,13 @@ describe("migrations: what has not run is every file d1_migrations does not name
     expect(db.execute("SELECT id, name, kind, head, tail FROM keys", []).results).toEqual([{ id: "key_1", name: "Clipper", kind: "writer", head: "kw_abcd", tail: "wxyz" }]);
     expect(db.execute("SELECT id FROM key_activity", []).results).toEqual([{ id: "kal_1" }]);
     // And through the start of the server a second time: nothing is left to run.
-    expect(applyMigrations(db, process.env.KEYS_MIGRATION_BASE ? [...base, keys] : ALL)).toEqual([]);
+    expect(applyMigrations(db, process.env.KEYS_MIGRATION_BASE ? [...base, keys] : UPTO)).toEqual([]);
     // The way back: the three tables dropped, the database is to the letter what it was before, and the version
     // before runs on it. (The row of d1_migrations is taken out with them, so that the file runs again later.)
     for (const t of ["key_activity", "key_activity_daily", "keys"]) db.execute(`DROP TABLE ${t}`, []);
     db.execute("DELETE FROM d1_migrations WHERE name = '0110_keys.sql'", []);
     expect(schema()).toEqual(was);
-    expect(applyMigrations(db, process.env.KEYS_MIGRATION_BASE ? [...base, keys] : ALL)).toEqual(["0110_keys.sql"]);
+    expect(applyMigrations(db, process.env.KEYS_MIGRATION_BASE ? [...base, keys] : UPTO)).toEqual(["0110_keys.sql"]);
     // The proof for the pull request, written where KEYS_MIGRATION_PROOF says: which files the structure was built
     // from (their number, the last one, one hash over their names and texts) and what the migration added to it.
     if (process.env.KEYS_MIGRATION_PROOF) {
@@ -355,11 +360,63 @@ describe("migrations: what has not run is every file d1_migrations does not name
     db.close();
   });
 
+  it("0111 on a database that holds keys: one column more on `keys`, empty for every row there is, one index over it, and nothing else changed", () => {
+    const db = new NodeD1Database(":memory:");
+    // The files as they were when 0110 was the last one: the structure of the version before.
+    const before = ALL.filter((m) => m.name < "0111");
+    expect(before.map((m) => m.name).at(-1)).toBe("0110_keys.sql");
+    const file = ALL.find((m) => m.name === "0111_key_revoked_hash.sql")!;
+    // It only adds: one column, and one index if it is not there.
+    const statements = file.queries.join("\n").replace(/--[^\n]*/g, "").split(";").map((q) => q.trim().replace(/\s+/g, " ")).filter(Boolean);
+    expect(statements).toEqual(["ALTER TABLE keys ADD COLUMN revoked_hash TEXT", "CREATE INDEX IF NOT EXISTS keys_revoked_hash ON keys (revoked_hash) WHERE revoked_hash IS NOT NULL"]);
+    applyMigrations(db, before);
+    const columns = () => db.execute<{ name: string; type: string; notnull: number; dflt_value: unknown }>(`SELECT name, type, "notnull", dflt_value FROM pragma_table_info('keys') ORDER BY cid`, []).results;
+    const schema = () => db.execute<{ type: string; name: string; tbl_name: string; sql: string | null }>("SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE name NOT IN ('keys', 'd1_migrations') ORDER BY type, name", []).results;
+    const [had, restWas] = [columns(), schema()];
+    // Rows as the version before leaves them: a key that works, a key that was revoked (its hash went when it was),
+    // a device connected earlier that is listed as a key, and lines of their record.
+    db.execute("INSERT INTO users (id, email, created_at) VALUES ('usr_1', 'ann@example.com', 1)", []);
+    db.execute("INSERT INTO keys (id, user_id, name, kind, key_hash, head, tail, created_at) VALUES ('key_works', 'usr_1', 'Clipper', 'writer', 'hash-of-a-key', 'kw_abcd', 'wxyz', 2)", []);
+    db.execute("INSERT INTO keys (id, user_id, name, kind, key_hash, head, tail, assistant_id, created_at, revoked_at) VALUES ('key_gone', 'usr_1', 'Reader', 'analyzer', NULL, 'ka_abcd', 'wxyz', 'ast_1', 2, 3)", []);
+    db.execute("INSERT INTO keys (id, user_id, name, kind, device_id, created_at) VALUES ('dev_1', 'usr_1', 'Shortcut', 'writer', 'dev_1', 1)", []);
+    db.execute("INSERT INTO key_activity (id, user_id, key_id, at, action, expires_at) VALUES ('kal_1', 'usr_1', 'key_gone', 3, 'mark', 4)", []);
+    db.execute("INSERT INTO key_activity_daily (id, user_id, key_id, day, action, client, count, last_at, expires_at) VALUES ('kal_2', 'usr_1', 'key_works', '2026-11-24', 'read', '', 2, 3, 4)", []);
+    // The adapter remembers a statement's columns by its text (src/node/d1.ts): after the migration the rows are read
+    // with another text, as a process started after it does.
+    const read = (table: string, when = "") => db.execute<Record<string, unknown>>(`SELECT rowid AS rowid, * FROM ${table} ORDER BY rowid${when}`, []).results;
+    const [keysWere, linesWere, mergedWere] = [read("keys"), read("key_activity"), read("key_activity_daily")];
+
+    expect(applyMigrations(db, ALL)).toEqual(["0111_key_revoked_hash.sql"]);
+    // One column more on `keys`, the last; the others are as they were.
+    expect(columns()).toEqual([...had, { name: "revoked_hash", type: "TEXT", notnull: 0, dflt_value: null }]);
+    // Every other table and every index that was there is as it was, to the letter; what is new is the one index.
+    const now = schema();
+    expect(now.filter((o) => restWas.some((w) => w.name === o.name))).toEqual(restWas);
+    expect(now.filter((o) => !restWas.some((w) => w.name === o.name)).map((o) => `${o.type} ${o.name} on ${o.tbl_name}`)).toEqual(["index keys_revoked_hash on keys"]);
+    // No row was changed, and nothing is filled in: the key that was revoked before has no hash that could be kept.
+    expect(read("keys", " -- after")).toEqual(keysWere.map((r) => ({ ...r, revoked_hash: null })));
+    expect(read("key_activity", " -- after")).toEqual(linesWere);
+    expect(read("key_activity_daily", " -- after")).toEqual(mergedWere);
+    // The version before writes a key by naming its columns and revokes one without naming this column: it still
+    // can, beside this version and on the way back, and the column stays empty for such a key.
+    db.execute("INSERT INTO keys (id, user_id, name, kind, key_hash, head, tail, created_at) VALUES ('key_by_old_version', 'usr_1', 'Clipper 2', 'writer', 'hash-of-another-key', 'kw_efgh', 'stuv', 5)", []);
+    db.execute("UPDATE keys SET revoked_at = 6, key_hash = NULL, cipher = NULL, cipher_version = NULL WHERE id = 'key_by_old_version' AND revoked_at IS NULL", []);
+    expect(db.execute("SELECT key_hash, revoked_hash, revoked_at FROM keys WHERE id = 'key_by_old_version'", []).results).toEqual([{ key_hash: null, revoked_hash: null, revoked_at: 6 }]);
+    // This version's revoke moves the hash aside, in the one statement: the column gets the hash the row had.
+    db.execute(`UPDATE keys SET revoked_at = 7, ${REVOKED_KEY_SET} WHERE id = 'key_works' AND revoked_at IS NULL`, []);
+    expect(db.execute("SELECT key_hash, revoked_hash, revoked_at FROM keys WHERE id = 'key_works'", []).results).toEqual([{ key_hash: null, revoked_hash: "hash-of-a-key", revoked_at: 7 }]);
+    // The index is the one a credential is looked up by.
+    const plan = db.execute<{ detail: string }>("EXPLAIN QUERY PLAN SELECT id FROM keys WHERE revoked_hash = ?", ["hash-of-a-key"]).results.map((r) => r.detail).join("; ");
+    expect(plan).toContain("keys_revoked_hash");
+    expect(applyMigrations(db, ALL)).toEqual([]);
+    db.close();
+  });
+
   it("files with a smaller number than one that ran are applied when they arrive, once, in the order of their names", () => {
     const db = new NodeD1Database(":memory:");
     applyMigrations(db, REAL);
     const merged = [...REAL, later("0012"), later("0010"), later("0011")].sort((a, b) => (a.name < b.name ? -1 : 1));
-    expect(merged.map((m) => m.name.slice(0, 4)).slice(-15)).toEqual(["0010", "0011", "0012", "0013", "0100", "0101", "0102", "0103", "0104", "0105", "0106", "0107", "0108", "0109", "0110"]);
+    expect(merged.map((m) => m.name.slice(0, 4)).slice(-16)).toEqual(["0010", "0011", "0012", "0013", "0100", "0101", "0102", "0103", "0104", "0105", "0106", "0107", "0108", "0109", "0110", "0111"]);
     expect(applyMigrations(db, merged)).toEqual(["0010_later.sql", "0011_later.sql", "0012_later.sql"]);
     expect(tables(db)).toEqual(["later_0010", "later_0011", "later_0012"]);
     // 0013 and 0100..0109 have their one row still: they were not run again.

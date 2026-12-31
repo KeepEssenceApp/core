@@ -6,6 +6,7 @@ export type Text = { zh: string; en: string };
 export type ErrorCode =
   | "bad_request"
   | "unauthorized"
+  | "key_revoked"
   | "forbidden"
   | "not_found"
   | "conflict"
@@ -23,6 +24,10 @@ export type ErrorCode =
 export const DEFAULT_TEXTS: Record<ErrorCode, Text> = {
   bad_request: { zh: "请求格式不对，或有字段超出范围。", en: "The request is malformed or a field is out of range." },
   unauthorized: { zh: "没有凭据，或凭据无效、已撤销、已过期。", en: "No credential, or it is unknown, revoked or expired." },
+  // The one sentence a revoked key is told (core#250), word for word as the technical specification gives it
+  // (chapter 12.7). Nothing is put after it, on the assistant endpoint either: whoever holds the key is connected
+  // the right way and needs a new key. It is the one sentence here that names the product.
+  key_revoked: { zh: "这把钥匙已经被它的主人在 KeepEssence 里撤掉了。请向对方要一把新的。", en: "This key was revoked by its owner in KeepEssence. Ask them for a new key." },
   forbidden: { zh: "这个凭据的权限不允许这样做。", en: "This credential's permission does not allow this." },
   not_found: { zh: "没有这个东西。", en: "There is no such thing." },
   conflict: { zh: "这个请求和当前状态冲突。", en: "The request conflicts with the current state." },
@@ -46,6 +51,7 @@ export const DEFAULT_TEXTS: Record<ErrorCode, Text> = {
 const STATUS: Record<ErrorCode, number> = {
   bad_request: 400,
   unauthorized: 401,
+  key_revoked: 401,
   forbidden: 403,
   not_found: 404,
   conflict: 409,
