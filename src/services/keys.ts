@@ -3,9 +3,10 @@
 //
 // What is where:
 //   keys.key_hash   SHA-256 of the key. A request is compared against it; the key itself is in no column.
-//   keys.revoked_hash  the same hash of a key the user made, from the moment it is revoked and for at most 30 days
-//                   (core#250). Nothing is let in by it: it only tells that a credential that was not let in is this
-//                   key (key-refusals.ts).
+//   keys.revoked_hash  the same hash of a key the user made, from the moment its user revokes it until its 30 days
+//                   are over, and removed within the hour after that (core#250). Nothing is let in by it: it only
+//                   tells that a credential that was not let in is this key (key-refusals.ts). A key that is revoked
+//                   as the operator signs the account out has none.
 //   keys.cipher     only while the switch `key_copy` is on: the key under AES-256-GCM, with the number of the master
 //                   key's version. The master key is in the server's configuration (KEY_MASTER_KEYS), in no table,
 //                   and so in no backup of the database.
@@ -33,18 +34,28 @@ export const DEVICE_CREDENTIAL_PREFIX = "kd_";
 
 /**
  * For so many days after it was revoked, counted from `revoked_at`, a key the user made is told that it was revoked
- * (401 `key_revoked`) and not that it is unknown, and for so long at most its hash is kept (core#250). The contract
- * says the number in words and has no limit of that name.
+ * (401 `key_revoked`) and not that it is unknown, and its hash is kept (core#250). These are two clocks. The answer
+ * is exact: it is read against `revoked_at` at each request, so from the moment the days are over the key is
+ * `unauthorized`, whether its hash is still in the row or not. The hash is removed within one hour after that
+ * (`expiredRevokedHashStatement`). The contract says the number in words and has no limit of that name.
  */
 export const REVOKED_KEY_DAYS = 30;
 
 /**
- * What a revoke writes into the row of a key the user made, wherever it is revoked from (its user, the assistant
- * that stands for it being disconnected, the operator signing the account out): the hash leaves `key_hash`, so the
+ * What a revoke by the key's own user writes into the row of a key the user made (revoked on the keys page or the
+ * devices page, or the assistant that stands for it disconnected by the user): the hash leaves `key_hash`, so the
  * key is let in nowhere from the next request on, and is kept in `revoked_hash`; the encrypted copy goes. In one
  * statement every right side is read before anything is written, so `revoked_hash` gets the hash the row had.
  */
 export const REVOKED_KEY_SET = "revoked_hash = key_hash, key_hash = NULL, cipher = NULL, cipher_version = NULL";
+
+/**
+ * What a revoke that is not the user's own writes: the operator signing the account out. No hash is kept. The key
+ * is then a credential the core does not know, answered `unauthorized`, and nothing is written into the record of
+ * its use: the sentence of `key_revoked` says that the owner revoked the key, and here the owner did not. A key
+ * its user revoked before that keeps what it had.
+ */
+export const SIGNED_OUT_KEY_SET = "key_hash = NULL, cipher = NULL, cipher_version = NULL";
 
 /** The steps of the assistant that stands for an `analyzer` key. */
 export const ANALYZER_STEPS = ["analysis", "digest", "deep_read", "deep_dive"] as const;
@@ -55,7 +66,7 @@ export interface KeyRow {
   name: string;
   kind: KeyKind;
   key_hash: string | null;
-  /** The hash of a key the user made, kept from its revoke for at most `REVOKED_KEY_DAYS`. It lets nothing in. */
+  /** The hash of a key its user revoked, kept until `REVOKED_KEY_DAYS` are over and the hour after. It lets nothing in. */
   revoked_hash: string | null;
   head: string;
   tail: string;
@@ -608,13 +619,30 @@ export function clearKeyRecordStatements(env: Env, userId: string, keyId: string
 }
 
 /**
+ * The statement that removes the hash kept of a revoked key once its `REVOKED_KEY_DAYS` are over: from that moment
+ * it was told nothing by already.
+ */
+export function expiredRevokedHashStatement(env: Env, t: number): D1PreparedStatement {
+  return env.DB.prepare("UPDATE keys SET revoked_hash = NULL WHERE revoked_hash IS NOT NULL AND revoked_at <= ?").bind(t - REVOKED_KEY_DAYS * DAY);
+}
+
+/**
+ * Removes those hashes now. The hour's scheduled work does it among its statements (`expiredKeyRecordStatements`);
+ * a server process does it by itself at each full hour as well (node/server.ts), so that a deployment whose
+ * scheduled work is off (CRON=0) removes them too, and none keeps a hash for good. How many rows it changed.
+ */
+export async function removeExpiredRevokedHashes(env: Env): Promise<number> {
+  return (await expiredRevokedHashStatement(env, now()).run()).meta.changes ?? 0;
+}
+
+/**
  * Every hour: the lines of the record whose thirty days are over go, a kept title with them; and after them the
  * revoked keys no line is left of, which are then no longer listed. Before either, the hash kept of a revoked key
- * goes once its `REVOKED_KEY_DAYS` are over: from that moment it was told nothing by already.
+ * goes once its `REVOKED_KEY_DAYS` are over.
  */
 export function expiredKeyRecordStatements(env: Env, t: number): D1PreparedStatement[] {
   return [
-    env.DB.prepare("UPDATE keys SET revoked_hash = NULL WHERE revoked_hash IS NOT NULL AND revoked_at <= ?").bind(t - REVOKED_KEY_DAYS * DAY),
+    expiredRevokedHashStatement(env, t),
     env.DB.prepare("DELETE FROM key_activity_daily WHERE expires_at <= ?").bind(t),
     env.DB.prepare("DELETE FROM key_activity WHERE expires_at <= ?").bind(t),
     env.DB.prepare(

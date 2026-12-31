@@ -80,9 +80,12 @@ info:
       `Key.revoked_at` names, and only while it is listed (`listKeys`). After those 30 days,
       once it is no longer listed, and when it never was listed (revoked while the record of
       its use was empty), it is answered `unauthorized`, as a credential the core does not
-      know. Every other 401 is as it was: no credential, one the core does not know, one
-      that has run out, and a revoked device, also one that is listed as a `writer` key (it
-      holds a device credential), are `unauthorized`.
+      know. A revoke made when the operator of the deployment signs the account out does
+      not count: no hash of the key is kept, the key is answered `unauthorized` when it
+      comes back, and nothing is written into the record of its use. Every other 401 is as
+      it was: no credential, one the core does not know, one that has run out, and a
+      revoked device, also one that is listed as a `writer` key (it holds a device
+      credential), are `unauthorized`.
     - Operations marked `x-mcp-tool` are also offered as tools on the assistant endpoint, with
       the same input and output.
     - `x-tier` is the client permission an operation needs: `save`, `read` or `manage`.
@@ -1053,8 +1056,11 @@ paths:
       summary: Revoke a key. It stops working at the very next request and cannot be brought back.
       description: |
         The encrypted copy is removed at once. The hash is removed at once too, except that of
-        a key made with `createKey`: the core keeps it for at most 30 days after the revoke
-        and removes it then. The kept hash serves one thing only, to tell that it is this key
+        a key made with `createKey`: the core keeps that hash and, once 30 days have passed
+        since the revoke, removes it within one hour at the latest. These are two clocks. The
+        answer is exact to the moment: from the end of those 30 days the key is answered
+        `unauthorized`, whether its hash has been removed by then or not. Only the removal may be
+        late, by one hour at most. The kept hash serves one thing only, to tell that it is this key
         when it is sent again, so that the request is answered 401 `key_revoked` and written
         as `tried_after_revoke` (`listKeyActivity`). It opens nothing, and the key cannot be
         had back from it. Beside that, only the revoked state of the key stays: what
@@ -1191,7 +1197,9 @@ paths:
           a request with the key is answered `unauthorized` and nothing is written, though
           the key may be listed still; so is one that comes once the key is no longer listed.
           A key that is revoked while its record is empty is not listed at all, and never has
-          this line. A request that is refused 401 is not read beyond its headers: who came
+          this line. Nor has a key that was revoked when the operator of the deployment
+          signed the account out: no hash of it is kept, and it is answered `unauthorized`.
+          A request that is refused 401 is not read beyond its headers: who came
           is the name in the `Mcp-Session-Id` it carries, when the core can verify that it
           signed it, and otherwise its `User-Agent`. The `clientInfo` in the body of an
           `initialize` request is not read.
@@ -3281,8 +3289,9 @@ paths:
         revoke and only while the key is listed (`listKeys`), the code is `key_revoked` and
         the `message` is the sentence of that code and nothing after it: whoever holds the key
         is connected the right way and needs a new key. The header is the same. After that,
-        and for every other revoked credential, the answer is as for any credential the core
-        does not know.
+        for a key that was revoked when the operator of the deployment signed the account
+        out, and for every other revoked credential, the answer is as for any credential the
+        core does not know.
       security:
         - assistantCredential: []
         - connectCredential: []

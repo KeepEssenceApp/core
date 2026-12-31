@@ -564,7 +564,8 @@ describe("K31 keys: a key that is revoked is refused at the very next request", 
     const writer = await make(ann, "writer");
     const reader = await make(ann, "analyzer", "Reader");
     const night = await make(ann, "analyzer", "Night reader");
-    const gone = await makeKey(env, ann, "writer", "Gone before");
+    // Copied once, so that a line of its record is left and it stays listed once its user has revoked it.
+    const gone = await make(ann, "writer", "Gone before");
     const [bobWriter, bobReader, bobDevice] = [await make(bob, "writer"), await make(bob, "analyzer"), await connectDevice(env, bob, "save", "shortcut")];
     // The user gave the analysis to the assistant of one analyzer key, and revoked one key at a time of its own.
     expect((await call(env, "PATCH", "/v1/settings", { token: ann.token, body: { roles: { analysis: night.view.assistant_id } } })).status).toBe(200);
@@ -581,8 +582,9 @@ describe("K31 keys: a key that is revoked is refused at the very next request", 
       return [saved.status, `${savedByTool.status} ${savedByTool.json.result?.isError ?? savedByTool.json.error?.code}`, read.status, `${readByTool.status} ${readByTool.json.result?.isError ?? readByTool.json.error?.code}`, tools.status];
     };
     const WORKS = [201, "200 false", 200, "200 false", 200];
-    // A key the user made is told that it was revoked, whoever revoked it (core#250): the code of that 401 is its own.
-    const REFUSED = [401, "401 key_revoked", 401, "401 key_revoked", 401];
+    // Signed out by the operator, a key is a credential the core does not know. It was not its owner who revoked it,
+    // so it is not told that the owner did (core#250): that answer is for a key its user revoked, further down.
+    const REFUSED = [401, "401 unauthorized", 401, "401 unauthorized", 401];
     const rows = (userId: string) =>
       db(
         env,
@@ -607,26 +609,33 @@ describe("K31 keys: a key that is revoked is refused at the very next request", 
     advance(HOUR);
     const at = now();
     expect((await call(env, "POST", `/admin/users/${ann.userId}/sign-out`, { token: ADMIN })).json).toEqual({ revoked: 2 });
-    // Nothing is written into the record of a key's use by the sign-out: the contract has no word for a revocation
-    // yet (spec#74), and no other word is used in its place. Looked at here, before any of the keys is tried again:
-    // a revoked key that is sent again leaves a line of its own (`tried_after_revoke`, core#250).
-    expect(await lines()).toEqual(linesBefore);
-    const words = (await db(env, "SELECT action FROM key_activity UNION SELECT action FROM key_activity_daily")).map((r: any) => r.action);
-    expect(words.filter((w: string) => !["read", "analyze", "save", "mark", "edit", "clear_thread", "attach", "delete", "copy"].includes(w))).toEqual([]);
 
-    // The very next request and the very next tool call of every key the user made: 401. The device too, as before,
-    // and with the code it always had.
+    // The very next request and the very next tool call of every key the user made: 401, as for a credential the
+    // core does not know. The device too, as before.
     expect(await answers(writer.key, reader.key)).toEqual(REFUSED);
     expect(await answers(writer.key, night.key)).toEqual(REFUSED);
     const [byDevice, byOwnDevice] = [await save(device.token), await call(env, "GET", "/v1/keys", { token: ann.token })];
     expect([byDevice.status, byDevice.json.error.code, byOwnDevice.status, byOwnDevice.json.error.code]).toEqual([401, "unauthorized", 401, "unauthorized"]);
-    // Each key went as it does when its user revokes it: the hash that lets it in and the encrypted copy are out of
-    // the row, the hash that tells it was this key is kept aside, the row stays. The key that was revoked earlier
-    // keeps the moment it was revoked at.
+    // The hash that lets a key in and the encrypted copy are out of the row, and the row stays. No hash is kept
+    // aside of a key the operator signed out. The key its user revoked earlier keeps the moment it was revoked at
+    // and the hash that was kept of it then.
     expect(await rows(ann.userId)).toEqual(
-      annBefore.map((k: any) => ({ ...k, revoked_at: k.name === "Gone before" ? earlier : at, hash: 0, aside: 1, copy: 0, version: 0 })),
+      annBefore.map((k: any) => ({ ...k, revoked_at: k.name === "Gone before" ? earlier : at, hash: 0, copy: 0, version: 0 })),
     );
+    expect((await rows(ann.userId)).map((k: any) => [k.name === "Gone before", k.aside]).sort()).toEqual([[false, 0], [false, 0], [false, 0], [true, 1]]);
     expect(at).toBeGreaterThan(earlier);
+    // Nothing is written into the record of a key's use by the sign-out, and nothing by the keys that were sent
+    // again after it: the contract has no word for a revocation yet (spec#74), no other word is used in its place,
+    // and a key the operator signed out leaves no line of having been tried (`tried_after_revoke`, core#250).
+    expect(await lines()).toEqual(linesBefore);
+    const words = (await db(env, "SELECT action FROM key_activity UNION SELECT action FROM key_activity_daily")).map((r: any) => r.action);
+    expect(words.filter((w: string) => !["read", "analyze", "save", "mark", "edit", "clear_thread", "attach", "delete", "copy"].includes(w))).toEqual([]);
+    // The key its user revoked before the sign-out is not touched by it: it is told that it was revoked, as it was
+    // before the sign-out, and that is the one line written since.
+    const goneAgain = await save(gone.key);
+    expect([goneAgain.status, goneAgain.json.error.code]).toEqual([401, "key_revoked"]);
+    expect(await db(env, "SELECT key_id, action, count FROM key_activity_daily WHERE action IN ('blocked', 'tried_after_revoke')")).toEqual([{ key_id: gone.id, action: "tried_after_revoke", count: 1 }]);
+    expect(await lines()).toEqual([linesBefore[0], linesBefore[1] + 1]);
     // The assistant that stands for an analyzer key goes with its key, and the role it held falls back as for any
     // assistant that is disconnected. An assistant the user connected is not a key: it works as before.
     expect(await db(env, "SELECT revoked_at FROM assistants WHERE id IN (?, ?)", reader.view.assistant_id, night.view.assistant_id)).toEqual([{ revoked_at: at }, { revoked_at: at }]);
@@ -654,10 +663,8 @@ describe("K31 keys: a key that is revoked is refused at the very next request", 
       expect([k.view.name, shown.revoked_at, shown.can_copy]).toEqual([k.view.name, new Date(at).toISOString(), false]);
       expect((await call(env, "POST", `/v1/keys/${k.id}/copy`, { token: back.token })).status).toBe(409);
     }
-    // The record of the key is what it was, and one line more: that it was tried after it was revoked.
-    const recordNow = (await call(env, "GET", `/v1/keys/${writer.id}/activity`, { token: back.token })).json.entries;
-    expect(recordNow.filter((e: any) => e.action !== "tried_after_revoke")).toEqual(recordBefore);
-    expect(recordNow.filter((e: any) => e.action === "tried_after_revoke").map((e: any) => e.type)).toEqual(["daily"]);
+    // The record of the key is what it was: sent again four times since, it left no line.
+    expect((await call(env, "GET", `/v1/keys/${writer.id}/activity`, { token: back.token })).json.entries).toEqual(recordBefore);
     expect(await answers(writer.key, reader.key)).toEqual(REFUSED);
     const [newWriter, newReader] = [await make(back, "writer", "New clipper"), await make(back, "analyzer", "New reader")];
     expect(await answers(newWriter.key, newReader.key)).toEqual(WORKS);

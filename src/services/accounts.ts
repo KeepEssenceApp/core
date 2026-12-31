@@ -310,8 +310,10 @@ export async function revokeAssistant(env: Env, user: UserRow, assistant: Assist
  * The statements of `revokeAssistant`, for a caller that has more to do in the same batch. The first of them is the
  * key the assistant stands for, when it stands for one (core#186): disconnecting that assistant, from whichever
  * side, revokes the key. The hash that lets it in and its encrypted copy go; the row stays, for the record of its
- * use, and keeps the hash aside as every revoke of a made key does (core#250: `REVOKED_KEY_SET` in services/keys.ts,
- * which imports this file, so the same four are written out here).
+ * use, and keeps the hash aside as every revoke by the key's own user does (core#250: `REVOKED_KEY_SET` in
+ * services/keys.ts, which imports this file, so the same four are written out here). The operator's sign-out of an
+ * account does not come through here: it disconnects these assistants with `revokeKeyAssistantsStatements` and
+ * revokes their keys itself, keeping no hash.
  */
 export function revokeAssistantStatements(env: Env, user: Pick<UserRow, "id">, assistant: Pick<AssistantRow, "id">, fallback: string | null, t: number): D1PreparedStatement[] {
   return [

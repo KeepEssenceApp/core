@@ -34,7 +34,7 @@ import { join, resolve } from "node:path";
 import { serve, type HttpBindings } from "@hono/node-server";
 import { archiveRetention, runHourly, runMinute } from "../cron";
 import { writeRefusals } from "../services/key-refusals";
-import { keyCopyWarning, removeKeyCopiesWhenOff, switchWarnings } from "../services/keys";
+import { keyCopyWarning, removeExpiredRevokedHashes, removeKeyCopiesWhenOff, switchWarnings } from "../services/keys";
 import type { Env } from "../env";
 import { handle } from "../index";
 import { jobsOn } from "../services/job-runner";
@@ -277,10 +277,15 @@ if (backgroundWork) schedule();
 // every process that answers requests writes its own at each full hour, whether the hour's work is its to run or
 // not (ROLE=api, CRON=0, the other process of an upgrade that claimed the hour). Where the hour's work ran here, it
 // wrote them a few seconds earlier and this finds nothing.
+// On the same clock, the hash kept of a revoked key goes once its thirty days are over (services/keys.ts). The
+// hour's work does that too; done here as well, a deployment whose scheduled work is off removes them all the same,
+// and none keeps such a hash for good. What a key is answered does not wait for this: that is read against the
+// moment it was revoked at, at each request.
 let refusalsTimer: NodeJS.Timeout | undefined;
 function refusalsHour(): void {
   refusalsTimer = setTimeout(() => {
     keep(writeRefusals(env));
+    keep(removeExpiredRevokedHashes(env));
     refusalsHour();
   }, 3_600_000 - (Date.now() % 3_600_000) + 5000);
 }

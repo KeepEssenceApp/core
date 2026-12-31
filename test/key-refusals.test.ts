@@ -10,7 +10,7 @@ import { runHourly } from "../src/cron";
 import { LIMITS, type Env } from "../src/env";
 import { CONTRACT } from "../src/generated/contract";
 import { noteRefusal, writeRefusals } from "../src/services/key-refusals";
-import { REVOKED_KEY_DAYS } from "../src/services/keys";
+import { removeExpiredRevokedHashes, REVOKED_KEY_DAYS } from "../src/services/keys";
 import { ADMIN, call, connectAssistant, connectDevice, db, idem, makeEnv, makeKey, rpc, saveText, sha256Hex, signIn, T0, watchedDb, type MadeKey, type Session } from "./helpers";
 
 /** The one sentence a revoked key is told, word for word as the technical specification gives it (chapter 12.7). */
@@ -156,7 +156,7 @@ describe("K38 a key that was revoked is told so", () => {
     expect(await refusals(env, ann, device.deviceId)).toEqual([]);
   });
 
-  it("K38 revoked: for 30 days counted from the moment it was revoked; after them the old answer, though the key is listed still; the hash is kept for those days at most, and tells only that it is this key", async () => {
+  it("K38 revoked: for 30 days counted from the moment it was revoked; after them the old answer, though the key is listed still; the hash goes with the next hourly work after them, and tells only that it is this key", async () => {
     const env = makeEnv();
     const ann = await signIn(env);
     const writer = await usedKey(env, ann, "writer");
@@ -278,6 +278,79 @@ describe("K38 a key that was revoked is told so", () => {
       expect(await kept(env, key.id)).toEqual({ hash: 0, aside: 1, copy: 0, revoked: 1 });
       expect(await asks(env, key.key)).toEqual(AS_REVOKED);
     }
+  });
+
+  it("K38 revoked: a key that was revoked as the operator signed the account out is not told so: no hash is kept, it is answered as a credential the core does not know, and nothing is written; a key its user revoked before that is told as before", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const [own, writer, analyzer] = [await usedKey(env, ann, "writer", "Revoked by its user"), await usedKey(env, ann, "writer"), await usedKey(env, ann, "analyzer")];
+    expect((await revoke(env, ann, own.id)).status).toBe(204);
+    expect(await asks(env, own.key)).toEqual(AS_REVOKED);
+    advance(HOUR);
+    const at = now();
+    expect((await call(env, "POST", `/admin/users/${ann.userId}/sign-out`, { token: ADMIN })).status).toBe(200);
+    // Signed out by the operator: the row stays, revoked, and holds no hash at all. On every operation and on the
+    // assistant endpoint the key is a credential the core does not know.
+    for (const key of [writer, analyzer]) {
+      expect(await kept(env, key.id)).toEqual({ hash: 0, aside: 0, copy: 0, revoked: 1 });
+      expect(await asks(env, key.key)).toEqual(AS_UNKNOWN);
+    }
+    // The key its user revoked before the sign-out keeps its hash and is told that it was revoked, as before.
+    expect(await kept(env, own.id)).toEqual({ hash: 0, aside: 1, copy: 0, revoked: 1 });
+    expect(await asks(env, own.key)).toEqual(AS_REVOKED);
+    // Written, also once the hour's work has run: the four times the user's own revoke was told so, and no line
+    // for the two keys of the sign-out. They are listed as revoked, each with the record it had.
+    await runHourly(env);
+    expect(await db(env, "SELECT key_id, action, count FROM key_activity_daily WHERE action IN ('blocked', 'tried_after_revoke')")).toEqual([{ key_id: own.id, action: "tried_after_revoke", count: 4 }]);
+    const back = await signIn(env);
+    for (const key of [writer, analyzer]) {
+      expect((await listed(env, back, key.id)).revoked_at).toBe(iso(at));
+      expect((await record(env, back, key.id)).map((e) => e.action)).toEqual([key === writer ? "save" : "read"]);
+      expect(await asks(env, key.key)).toEqual(AS_UNKNOWN);
+    }
+  });
+
+  it("K38 hash: once the 30 days are over the hash is removed by the one statement a server process runs at its own full hour, with no scheduled work at all; not a millisecond earlier, nothing else is changed, and the answer did not wait for it", async () => {
+    const env = makeEnv();
+    const ann = await signIn(env);
+    const old = await usedKey(env, ann, "writer", "Old");
+    const at = now();
+    expect((await revoke(env, ann, old.id)).status).toBe(204);
+    // A second key, used and revoked a day later: its line of the record and its 30 days both outlast the first's.
+    advance(DAY);
+    const young = await usedKey(env, ann, "writer", "Young");
+    expect((await revoke(env, ann, young.id)).status).toBe(204);
+    const asKept = { hash: 0, aside: 1, copy: 0, revoked: 1 };
+    // What is in the tables, compared as one string that is never printed: the rows hold hashes.
+    const all = async (but: string) =>
+      JSON.stringify([
+        await db(env, "SELECT * FROM keys WHERE id != ? ORDER BY id", but),
+        await db(env, "SELECT * FROM key_activity_daily ORDER BY rowid"),
+        await db(env, "SELECT * FROM key_activity ORDER BY rowid"),
+      ]);
+
+    // One millisecond short of the 30 days of the first key: nothing is removed, and it is told that it was revoked.
+    advance(at + REVOKED_KEY_DAYS * DAY - 1 - now());
+    expect(await removeExpiredRevokedHashes(env)).toBe(0);
+    expect([await kept(env, old.id), await kept(env, young.id)]).toEqual([asKept, asKept]);
+    expect(await asks(env, old.key)).toEqual(AS_REVOKED);
+    await writeRefusals(env);
+
+    // The 30 days are over. The answer is the old one from this millisecond on, with the hash still in the row:
+    // the answer and the removal are two clocks.
+    advance(1);
+    expect(await asks(env, old.key)).toEqual(AS_UNKNOWN);
+    expect(await kept(env, old.id)).toEqual(asKept);
+    // The statement alone removes it. The hour's scheduled work does not run anywhere in this case.
+    const before = await all(old.id);
+    expect(await removeExpiredRevokedHashes(env)).toBe(1);
+    expect([await kept(env, old.id), await kept(env, young.id)]).toEqual([{ ...asKept, aside: 0 }, asKept]);
+    expect((await all(old.id)) === before).toBe(true);
+    expect((await listed(env, ann, old.id)).revoked_at).toBe(iso(at));
+    // Nothing is left to remove, and each key is answered as it was before the removal.
+    expect(await removeExpiredRevokedHashes(env)).toBe(0);
+    expect(await asks(env, old.key)).toEqual(AS_UNKNOWN);
+    expect(await asks(env, young.key)).toEqual(AS_REVOKED);
   });
 
   it("K38 revoked: while its account is suspended a revoked key is answered as every credential of that account is, and nothing is written", async () => {

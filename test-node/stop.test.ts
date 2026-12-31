@@ -7,6 +7,7 @@ import { createServer } from "node:http";
 import { connect, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { build } from "esbuild";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { LIMITS, type Env } from "../src/env";
@@ -1155,4 +1156,83 @@ describe("what a key was refused and is counted but not written yet, as the serv
       { action: "tried_after_revoke", client: "Clipper/1", count: 1 },
     ]);
   }, 60_000);
+});
+
+// A process whose scheduled work is off (CRON=0) still has a full hour of its own: five seconds past it, it writes
+// what it counted of refusals and removes the hash kept of every revoked key whose thirty days are over, so that no
+// deployment keeps such a hash for good (cto on core#250). An hour cannot be waited for here, so the server starts
+// with its clock set to shortly before a full hour: a module loaded before the server (`--import`) adds a fixed
+// number of milliseconds to what `Date.now()` says. Nothing of the server itself is changed, and its scheduled work
+// stays off. The keys are made by the server while the test runs and are never printed: what is compared are
+// statuses, codes and counts.
+describe("a server whose scheduled work is off, at its own full hour (core#250)", () => {
+  const DAY = 86_400_000;
+  /** How long before a full hour the server's clock stands when the server starts. */
+  const BEFORE = 15_000;
+  const db = <T>(sql: string, values: unknown[] = []): T[] => {
+    const d = new NodeD1Database(join(top, "data", "core.sqlite"));
+    try {
+      return d.execute<T>(sql, values).results;
+    } finally {
+      d.close();
+    }
+  };
+  const asides = (ids: string[]) => ids.map((id) => db<{ aside: number }>("SELECT revoked_hash IS NOT NULL AS aside FROM keys WHERE id = ?", [id])[0]!.aside);
+  const lines = () => db<{ name: string; action: string; count: number }>("SELECT k.name, a.action, a.count FROM key_activity_daily a JOIN keys k ON k.id = a.key_id WHERE a.action IN ('blocked', 'tried_after_revoke') ORDER BY k.name", []);
+
+  it("writes what it counted of refusals and removes the hash of a revoked key whose 30 days are over; a hash whose days are not over stays, and what each key is answered is the same before and after", async () => {
+    const preload = join(top, "before-the-hour.mjs");
+    writeFileSync(preload, `const real = Date.now.bind(Date);\nconst shift = 3_600_000 - (real() % 3_600_000) - ${BEFORE};\nDate.now = () => real() + shift;\n`);
+    const s = await start({ NODE_OPTIONS: `--import ${pathToFileURL(preload).href}` });
+    const asked = async (method: string, path: string, headers: Record<string, string>, body?: unknown): Promise<number | string> => {
+      const r = await fetch(s.base + path, { method, headers, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+      const text = await r.text();
+      return r.status === 401 ? `401 ${(JSON.parse(text) as { error: { code: string } }).error.code}` : r.status;
+    };
+    /** A key the user made, used once (a line of its record is left, so it stays listed), then revoked by its user. */
+    const revoked = async (name: string) => {
+      const made = await fetch(`${s.base}/v1/keys`, { method: "POST", headers: { ...s.auth, ...json }, body: JSON.stringify({ kind: "writer", name }) });
+      expect(made.status).toBe(201);
+      const { id, key } = (await made.json()) as { id: string; key: string };
+      const as = { authorization: `Bearer ${key}`, "user-agent": "Clipper/1" };
+      expect(await asked("POST", "/v1/items", { ...as, ...json, "idempotency-key": `full-hour-${name}` }, { kind: "text", text: `A line of ${name}.` })).toBe(201);
+      expect(await asked("DELETE", `/v1/keys/${id}`, s.auth)).toBe(204);
+      return { id, again: () => asked("GET", "/v1/items?state=today", as) };
+    };
+    const [old, young, counted] = [await revoked("Old"), await revoked("Young"), await revoked("Sent again")];
+    const ids = [old.id, young.id, counted.id];
+    // The first was revoked thirty days and a minute ago, the second twenty-nine days ago: written into their rows,
+    // since the clock of a running process cannot be moved further.
+    db("UPDATE keys SET revoked_at = revoked_at - ? WHERE id = ?", [30 * DAY + 60_000, old.id]);
+    db("UPDATE keys SET revoked_at = revoked_at - ? WHERE id = ?", [29 * DAY, young.id]);
+    expect(asides(ids)).toEqual([1, 1, 1]);
+    // What each is answered now. The first is past its thirty days: the old answer, with its hash still in the row.
+    expect([await old.again(), await young.again(), await counted.again(), await counted.again(), await counted.again()]).toEqual([
+      "401 unauthorized", "401 key_revoked", "401 key_revoked", "401 key_revoked", "401 key_revoked",
+    ]);
+    // Of what was refused, the first of each key is in the database; two more are held by the process.
+    expect(lines()).toEqual([
+      { name: "Sent again", action: "tried_after_revoke", count: 1 },
+      { name: "Young", action: "tried_after_revoke", count: 1 },
+    ]);
+    expect(asides(ids)).toEqual([1, 1, 1]);
+
+    // The server's full hour comes BEFORE ms after its start, and its own work five seconds later.
+    const until = Date.now() + BEFORE + 5000 + 20_000;
+    while (Date.now() < until && (asides([old.id])[0] === 1 || lines()[0]?.count !== 3)) await new Promise((later) => setTimeout(later, 250));
+    // The hash whose thirty days are over is gone, the two others are where they were, and what was held is written.
+    expect(asides(ids)).toEqual([0, 1, 1]);
+    expect(lines()).toEqual([
+      { name: "Sent again", action: "tried_after_revoke", count: 3 },
+      { name: "Young", action: "tried_after_revoke", count: 1 },
+    ]);
+    // It was this process's own hour and not the scheduled work, which is off: no hour was claimed in the database.
+    expect(db<{ n: number }>("SELECT COUNT(*) AS n FROM core_state WHERE key LIKE 'cron%'", [])[0]!.n).toBe(0);
+    // Each key is answered as before.
+    expect([await old.again(), await young.again(), await counted.again()]).toEqual(["401 unauthorized", "401 key_revoked", "401 key_revoked"]);
+    expect(s.out()).not.toContain("background work failed");
+    s.server.kill("SIGTERM");
+    const end = await s.exited;
+    expect([end.status, end.signal]).toEqual([0, null]);
+  }, 120_000);
 });

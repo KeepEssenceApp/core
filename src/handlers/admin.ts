@@ -850,7 +850,8 @@ const signOutUser: AdminHandler = async (env, _request, params) => {
     env.DB.prepare("DELETE FROM push_targets WHERE user_id = ?").bind(user.id),
     // A device that was listed as a key (core#186): what the record of its use hangs on is marked revoked with it.
     env.DB.prepare("UPDATE keys SET revoked_at = ? WHERE user_id = ? AND device_id IS NOT NULL AND revoked_at IS NULL").bind(t, user.id),
-    // The keys the user made, and the assistants that stand for them: each as when its user revokes it.
+    // The keys the user made, and the assistants that stand for them. No hash of a key is kept aside here, as it is
+    // when its user revokes it: the key is `unauthorized` from the next request on (core#250).
     ...revokeMadeKeysStatements(env, user.id, t),
   ]);
   return json({ revoked: res[1].meta.changes ?? 0 });

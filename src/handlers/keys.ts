@@ -29,7 +29,7 @@ import {
   sealKey,
   switchOn,
   switchesView,
-  REVOKED_KEY_SET,
+  SIGNED_OUT_KEY_SET,
   type KeyKind,
   type KeyRow,
 } from "../services/keys";
@@ -338,11 +338,13 @@ export async function revokeMadeKey(env: Env, user: UserRow, key: KeyRow): Promi
 
 /**
  * The statements that revoke every key the user made and that still works: what the operator's sign-out of an
- * account does besides revoking its devices. Each key goes as it does when its user revokes it (`revokeMadeKey`):
- * the hash that lets it in and the encrypted copy leave the row, the row stays as what the record of its use hangs on, and an
- * `analyzer` key takes the assistant that stands for it with it: what that assistant had claimed is released, and a
- * role it held falls back as for any assistant that is disconnected. Keys of other accounts, keys revoked earlier
- * and devices listed as keys are not touched here.
+ * account does besides revoking its devices. The hash that lets a key in and the encrypted copy leave the row, the
+ * row stays as what the record of its use hangs on, and an `analyzer` key takes the assistant that stands for it
+ * with it: what that assistant had claimed is released, and a role it held falls back as for any assistant that is
+ * disconnected. Unlike a revoke by the key's user (`revokeMadeKey`), no hash is kept aside (`SIGNED_OUT_KEY_SET`):
+ * it was not the owner who revoked the key, so it is not told that the owner did, and it is `unauthorized` from the
+ * next request on. Keys of other accounts, keys revoked earlier and devices listed as keys are not touched here: a
+ * key its user revoked before the sign-out keeps the hash it had.
  *
  * Nothing is read beforehand. Which keys and which assistants there are is asked inside the statements, so in the
  * one batch they run in, which is one transaction, they are the ones there are at that moment. The assistants go
@@ -353,7 +355,7 @@ export async function revokeMadeKey(env: Env, user: UserRow, key: KeyRow): Promi
 export function revokeMadeKeysStatements(env: Env, userId: string, t: number): D1PreparedStatement[] {
   return [
     ...revokeKeyAssistantsStatements(env, userId, t),
-    env.DB.prepare(`UPDATE keys SET revoked_at = ?1, ${REVOKED_KEY_SET} WHERE device_id IS NULL AND user_id = ?2 AND revoked_at IS NULL`).bind(t, userId),
+    env.DB.prepare(`UPDATE keys SET revoked_at = ?1, ${SIGNED_OUT_KEY_SET} WHERE device_id IS NULL AND user_id = ?2 AND revoked_at IS NULL`).bind(t, userId),
   ];
 }
 
