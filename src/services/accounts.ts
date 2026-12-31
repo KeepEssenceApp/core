@@ -309,11 +309,13 @@ export async function revokeAssistant(env: Env, user: UserRow, assistant: Assist
 /**
  * The statements of `revokeAssistant`, for a caller that has more to do in the same batch. The first of them is the
  * key the assistant stands for, when it stands for one (core#186): disconnecting that assistant, from whichever
- * side, revokes the key. Its hash and its encrypted copy go; the row stays, for the record of its use.
+ * side, revokes the key. The hash that lets it in and its encrypted copy go; the row stays, for the record of its
+ * use, and keeps the hash aside as every revoke of a made key does (core#250: `REVOKED_KEY_SET` in services/keys.ts,
+ * which imports this file, so the same four are written out here).
  */
 export function revokeAssistantStatements(env: Env, user: Pick<UserRow, "id">, assistant: Pick<AssistantRow, "id">, fallback: string | null, t: number): D1PreparedStatement[] {
   return [
-    env.DB.prepare("UPDATE keys SET revoked_at = ?, key_hash = NULL, cipher = NULL, cipher_version = NULL WHERE assistant_id = ? AND user_id = ? AND revoked_at IS NULL").bind(t, assistant.id, user.id),
+    env.DB.prepare("UPDATE keys SET revoked_at = ?, revoked_hash = key_hash, key_hash = NULL, cipher = NULL, cipher_version = NULL WHERE assistant_id = ? AND user_id = ? AND revoked_at IS NULL").bind(t, assistant.id, user.id),
     env.DB.prepare("UPDATE assistants SET revoked_at = ? WHERE id = ? AND user_id = ?").bind(t, assistant.id, user.id),
     env.DB.prepare("DELETE FROM oauth_access WHERE assistant_id = ? AND user_id = ?").bind(assistant.id, user.id),
     env.DB.prepare("DELETE FROM oauth_refresh WHERE assistant_id = ? AND user_id = ?").bind(assistant.id, user.id),

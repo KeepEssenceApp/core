@@ -33,6 +33,7 @@ import type { Socket } from "node:net";
 import { join, resolve } from "node:path";
 import { serve, type HttpBindings } from "@hono/node-server";
 import { archiveRetention, runHourly, runMinute } from "../cron";
+import { writeRefusals } from "../services/key-refusals";
 import { keyCopyWarning, removeKeyCopiesWhenOff, switchWarnings } from "../services/keys";
 import type { Env } from "../env";
 import { handle } from "../index";
@@ -272,6 +273,18 @@ function schedule(): void {
 // turn off (a rehearsal on a copy of the live data sets CRON=0 so that nothing goes out with the live credentials).
 const backgroundWork = process.env.CRON !== "0" && role !== "api";
 if (backgroundWork) schedule();
+// What was refused to keys is counted in the memory of the process that refused it (services/key-refusals.ts), so
+// every process that answers requests writes its own at each full hour, whether the hour's work is its to run or
+// not (ROLE=api, CRON=0, the other process of an upgrade that claimed the hour). Where the hour's work ran here, it
+// wrote them a few seconds earlier and this finds nothing.
+let refusalsTimer: NodeJS.Timeout | undefined;
+function refusalsHour(): void {
+  refusalsTimer = setTimeout(() => {
+    keep(writeRefusals(env));
+    refusalsHour();
+  }, 3_600_000 - (Date.now() % 3_600_000) + 5000);
+}
+if (server) refusalsHour();
 const jobs = backgroundWork && jobsOn(env) ? new JobRunner(env) : undefined;
 jobs?.start();
 
@@ -291,8 +304,9 @@ jobs?.start();
 //   4. After STOP_REQUESTS_MS (default 10 s) every connection still open is closed, whatever is on it: the
 //      requests still being answered are cut off, and so is a caller that has not read its answer to the end. A
 //      line says how many of each. A caller that never reads is waited for until then, and no longer.
-//   5. The background work is waited for (model calls, the scheduled work that had started), the database is
-//      closed, exit status 0. Whoever stops the process decides how long that may take (compose: stop_grace_period).
+//   5. The background work is waited for (model calls, the scheduled work that had started), what was refused to
+//      keys and is counted but not written yet is written (services/key-refusals.ts), the database is closed, exit
+//      status 0. Whoever stops the process decides how long that may take (compose: stop_grace_period).
 //      A link saved in the last seconds, whose page is not asked for yet (SAVE_HOLD_SECONDS), is not waited for:
 //      its wait ends with the signal, and the next process asks for the page.
 // The worker of the jobs table stops beside 1 to 4, from the same moment: it takes nothing more, what it is running
@@ -314,6 +328,7 @@ async function stop(signal: string): Promise<void> {
   stopping = true;
   console.log(`${signal}: stopping`);
   clearTimeout(timer);
+  clearTimeout(refusalsTimer);
   for (const end of [...held]) end();
   const jobsStopped = jobs?.stop(stopJobsMs);
   if (server) {
@@ -343,6 +358,9 @@ async function stop(signal: string): Promise<void> {
   flushRequestCounts(true); // what was counted in the minute that will not end here
   await jobsStopped;
   await Promise.allSettled([...background]);
+  // Every request is answered by now: what this process counted of refusals of keys is all there, and is written
+  // before the database is closed. A process that is killed instead loses what it had not written.
+  await writeRefusals(env);
   db.close();
   process.exit(0);
 }

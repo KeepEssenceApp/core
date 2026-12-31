@@ -13,6 +13,7 @@ import { fetchItemContent, filesOfItem, saveHold, WAITING_STATES } from "./servi
 import { leaveQueueStatements } from "./services/notes";
 import { availability, closedSource } from "./services/sources";
 import { failOverdueTurns } from "./services/thread";
+import { writeRefusals } from "./services/key-refusals";
 import { expiredKeyRecordStatements, reencryptKeyCopies, removeKeyCopiesWhenOff } from "./services/keys";
 import { sendDueNotifications } from "./services/notify";
 import { cancelArchivedJob, pollVideo, POLLS_PER_RUN, type WaitingItem } from "./services/video";
@@ -320,6 +321,9 @@ export async function runHourly(env: Env): Promise<void> {
   await step("archive", () => cleanArchive(env));
   await step("queue", () => cleanQueue(env));
   await step("assets", () => cleanAssets(env));
+  // What was refused to keys and is counted in this process but not written yet (core#250): before the lines whose
+  // thirty days are over go, so that a key is listed, or not, by what its record holds at this hour.
+  await step("key refusals", () => writeRefusals(env));
   await step("tables", () => cleanTables(env));
   await step("key copies", () => keepKeyCopies(env));
   await step("record", () => recordRun(env, CRON_KEYS.hourly));

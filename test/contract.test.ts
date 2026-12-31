@@ -89,7 +89,11 @@ describe("C4 names: no product name and no assistant brand in contract-facing te
   it("C4 names: what the core says to clients and assistants is clean", async () => {
     expect(JSON.stringify(CONTRACT)).not.toMatch(banned);
     expect(SERVER_INSTRUCTIONS).not.toMatch(banned);
-    expect(JSON.stringify(DEFAULT_TEXTS)).not.toMatch(banned);
+    // One sentence of the core names the product: the one a revoked key is told (core#250). It is the user
+    // experience's, word for word as the technical specification gives it (chapter 12.7), and is in no contract.
+    const { key_revoked: revoked, ...others } = DEFAULT_TEXTS;
+    expect(JSON.stringify(others)).not.toMatch(banned);
+    expect(revoked).toEqual({ zh: "这把钥匙已经被它的主人在 KeepEssence 里撤掉了。请向对方要一把新的。", en: "This key was revoked by its owner in KeepEssence. Ask them for a new key." });
     const meta = await call(makeEnv(), "GET", "/v1/meta");
     expect(meta.text).not.toMatch(banned);
   });

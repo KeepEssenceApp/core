@@ -1083,3 +1083,76 @@ describe("the switches of keys at the start", () => {
     expect(s.out()).not.toContain("key copies");
   });
 });
+
+// What a key was refused is counted by the process that refused it and written at most once an hour for a key and a
+// kind (src/services/key-refusals.ts): the first as it is answered, the rest by the next refusal after the hour, at
+// the full hour, and as the process stops. A process that is stopped writes what it holds before it closes the
+// database. One that is killed cannot: what it held and had not written is lost, and nothing else is.
+// The key is made by the server while the test runs. It is never printed: what is compared are statuses and counts.
+describe("what a key was refused and is counted but not written yet, as the server stops (core#250)", () => {
+  const lines = () => {
+    const db = new NodeD1Database(join(top, "data", "core.sqlite"));
+    try {
+      return db.execute<{ action: string; client: string; count: number }>("SELECT action, client, count FROM key_activity_daily WHERE action IN ('blocked', 'tried_after_revoke') ORDER BY action", []).results;
+    } finally {
+      db.close();
+    }
+  };
+  // The server writes what it holds five seconds past each full hour as well. These cases show what is held between
+  // two writes, so they do not begin right before that moment.
+  const notAtTheFullHour = async () => {
+    const left = 3_600_000 - ((Date.now() - 5000) % 3_600_000);
+    if (left < 15_000) await new Promise((later) => setTimeout(later, left + 1000));
+  };
+  /** A key the user made: used once, refused three times what no key may do, revoked, and sent four times more. */
+  async function refused(s: Awaited<ReturnType<typeof start>>): Promise<void> {
+    const made = await fetch(`${s.base}/v1/keys`, { method: "POST", headers: { ...s.auth, ...json }, body: JSON.stringify({ kind: "writer", name: "Clipper" }) });
+    expect(made.status).toBe(201);
+    const { id, key } = (await made.json()) as { id: string; key: string };
+    const as = { authorization: `Bearer ${key}`, "user-agent": "Clipper/1" };
+    const statuses: (number | string)[] = [];
+    const ask = async (method: string, path: string, headers: Record<string, string>, body?: unknown) => {
+      const r = await fetch(s.base + path, { method, headers, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+      const text = await r.text();
+      statuses.push(r.status === 401 || r.status === 403 ? `${r.status} ${(JSON.parse(text) as { error: { code: string } }).error.code}` : r.status);
+    };
+    // A use: a line of the record is left, so the key stays listed once it is revoked.
+    await ask("POST", "/v1/items", { ...as, ...json, "idempotency-key": "refused-at-a-stop" }, { kind: "text", text: "A line." });
+    for (let i = 0; i < 3; i++) await ask("GET", "/v1/keys", as);
+    await ask("DELETE", `/v1/keys/${id}`, s.auth);
+    for (let i = 0; i < 4; i++) await ask("GET", "/v1/items?state=today", as);
+    expect(statuses).toEqual([201, "403 forbidden", "403 forbidden", "403 forbidden", 204, "401 key_revoked", "401 key_revoked", "401 key_revoked", "401 key_revoked"]);
+    // While the process runs the database has the first of each kind, written as it was answered; the rest is held.
+    expect(lines()).toEqual([
+      { action: "blocked", client: "Clipper/1", count: 1 },
+      { action: "tried_after_revoke", client: "Clipper/1", count: 1 },
+    ]);
+  }
+
+  it("SIGTERM: what is held is written before the database is closed, every refusal is in the record, and the exit status is 0", async () => {
+    await notAtTheFullHour();
+    const s = await start();
+    await refused(s);
+    s.server.kill("SIGTERM");
+    const end = await s.exited;
+    expect([end.status, end.signal]).toEqual([0, null]);
+    expect(lines()).toEqual([
+      { action: "blocked", client: "Clipper/1", count: 3 },
+      { action: "tried_after_revoke", client: "Clipper/1", count: 4 },
+    ]);
+    expect(s.out()).not.toContain("key record");
+  }, 60_000);
+
+  it("a process that is killed (SIGKILL) loses what it held and had not written: the record keeps what was written, and that is all that is lost", async () => {
+    await notAtTheFullHour();
+    const s = await start();
+    await refused(s);
+    s.server.kill("SIGKILL");
+    const end = await s.exited;
+    expect([end.status, end.signal]).toEqual([null, "SIGKILL"]);
+    expect(lines()).toEqual([
+      { action: "blocked", client: "Clipper/1", count: 1 },
+      { action: "tried_after_revoke", client: "Clipper/1", count: 1 },
+    ]);
+  }, 60_000);
+});

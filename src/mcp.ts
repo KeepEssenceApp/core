@@ -6,6 +6,7 @@ import type { Env } from "./env";
 import { ApiError, err, pickLang, type Lang } from "./errors";
 import { ASSISTANT_HANDLERS, TOOL_STEPS } from "./handlers/assistant";
 import { authAssistant, bearerOf } from "./services/accounts";
+import { letIn, noteRefusal } from "./services/key-refusals";
 import { authKey, callerOf, clientName, keyAsDevice, keyMayUseTool, mintSession, noteKeyUse, type KeyCaller } from "./services/keys";
 import type { AssistantActor, Cx, Result } from "./types";
 import { assertValid } from "./validate";
@@ -86,14 +87,17 @@ export async function callTool(env: Env, actor: AssistantActor, name: string, ar
 
 /**
  * Runs one tool for a key: the same operation a plain request of the key runs, with the same checks (the body
- * against the contract, the record of the key's use). A tool outside its list is the 403 of its operation.
+ * against the contract, the record of the key's use). A tool outside its list is the 403 of its operation, and the
+ * record of the key says that it was blocked (core#250), not which tool it was.
  */
 export async function callKeyTool(env: Env, caller: KeyCaller, name: string, args: Record<string, any>, lang: Lang, origin: string, who: string, deps: McpDeps) {
   const tool = CONTRACT.tools.find((t) => t.name === name);
   if (!tool) return null;
   try {
     const op = opsById.get(tool.operationId)!;
-    if (!keyMayUseTool(env, op, caller.key.kind) || !deps.run) {
+    const listed = keyMayUseTool(env, op, caller.key.kind);
+    if (!listed) await noteRefusal(env, { keyId: caller.key.id, user: caller.user, action: "blocked", client: who });
+    if (!listed || !deps.run) {
       throw err("forbidden", "这把钥匙不能用这个工具。", "This key is not allowed to use this tool.");
     }
     assertValid(args, tool.inputSchema, tool.operationId === "submitResult" ? "invalid_result" : "bad_request");
@@ -197,14 +201,15 @@ export async function handleMcp(env: Env, request: Request, lang: Lang, origin: 
   try {
     const bearer = bearerOf(request);
     // A key first: whether the value is one is asked of the table of keys, by its hash. One that does not work (unknown,
-    // revoked, of a suspended account) is answered by them, with the 401 they give for a value they do not know.
+    // revoked, of a suspended account) is answered by them, with the 401 they give for a value they do not know;
+    // only a key the user made and revoked is told that it was revoked (core#250; `letIn`, services/key-refusals.ts).
     const key = await authKey(env, bearer);
     let account: Lang;
     if (key) {
       caller = { key };
       account = key.user.lang;
     } else {
-      const assistant = await authAssistant(env, bearer);
+      const assistant = await letIn(env, request, bearer, () => authAssistant(env, bearer));
       caller = { actor: assistant.actor };
       account = assistant.lang;
     }
@@ -215,7 +220,8 @@ export async function handleMcp(env: Env, request: Request, lang: Lang, origin: 
     lang = pickLang(request.headers.get("accept-language"), account);
   } catch (e) {
     // The message is the one every 401 has. The sentence on where an assistant reads how to connect is the user
-    // experience's (spec#67) and is not here yet; nothing stands in for it.
+    // experience's (spec#67) and is not here yet; nothing stands in for it. A revoked key has the one sentence of
+    // `key_revoked`, and nothing is ever put after that one: its holder is connected the right way (core#250).
     const body = (e instanceof ApiError ? e : err("unauthorized")).body(lang);
     return Response.json(body, {
       status: 401,

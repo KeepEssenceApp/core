@@ -3,12 +3,15 @@
 //
 // What is where:
 //   keys.key_hash   SHA-256 of the key. A request is compared against it; the key itself is in no column.
+//   keys.revoked_hash  the same hash of a key the user made, from the moment it is revoked and for at most 30 days
+//                   (core#250). Nothing is let in by it: it only tells that a credential that was not let in is this
+//                   key (key-refusals.ts).
 //   keys.cipher     only while the switch `key_copy` is on: the key under AES-256-GCM, with the number of the master
 //                   key's version. The master key is in the server's configuration (KEY_MASTER_KEYS), in no table,
 //                   and so in no backup of the database.
 //   the record      key_activity_daily (reading and working, merged by day) and key_activity (a line for a change).
-//                   It outlives the key: a revoked key keeps its row, without hash and without copy, until the last
-//                   line of its record is gone.
+//                   It outlives the key: a revoked key keeps its row, without a hash that lets anything in and
+//                   without copy, until the last line of its record is gone.
 //
 // Nothing in this file writes a key, a master key or a ciphertext to the log or into the sentence of an error.
 import { DAY, now } from "../clock";
@@ -28,6 +31,21 @@ export const KEY_PREFIX: Record<KeyKind, string> = { writer: "kw_", analyzer: "k
 /** What a device connected earlier has in place of a key: the prefix of a device credential, and nothing of it. */
 export const DEVICE_CREDENTIAL_PREFIX = "kd_";
 
+/**
+ * For so many days after it was revoked, counted from `revoked_at`, a key the user made is told that it was revoked
+ * (401 `key_revoked`) and not that it is unknown, and for so long at most its hash is kept (core#250). The contract
+ * says the number in words and has no limit of that name.
+ */
+export const REVOKED_KEY_DAYS = 30;
+
+/**
+ * What a revoke writes into the row of a key the user made, wherever it is revoked from (its user, the assistant
+ * that stands for it being disconnected, the operator signing the account out): the hash leaves `key_hash`, so the
+ * key is let in nowhere from the next request on, and is kept in `revoked_hash`; the encrypted copy goes. In one
+ * statement every right side is read before anything is written, so `revoked_hash` gets the hash the row had.
+ */
+export const REVOKED_KEY_SET = "revoked_hash = key_hash, key_hash = NULL, cipher = NULL, cipher_version = NULL";
+
 /** The steps of the assistant that stands for an `analyzer` key. */
 export const ANALYZER_STEPS = ["analysis", "digest", "deep_read", "deep_dive"] as const;
 
@@ -37,6 +55,8 @@ export interface KeyRow {
   name: string;
   kind: KeyKind;
   key_hash: string | null;
+  /** The hash of a key the user made, kept from its revoke for at most `REVOKED_KEY_DAYS`. It lets nothing in. */
+  revoked_hash: string | null;
   head: string;
   tail: string;
   cipher: string | null;
@@ -499,7 +519,8 @@ export async function noteKeyUse(env: Env, use: KeyUse): Promise<void> {
 /**
  * Runs an operation for a caller that is a key, and writes the use when the answer was no error. A key here is one
  * the caller came with, or a device with the save tier, which is listed as a `writer` key and recorded the same way.
- * A call that is refused or answered with any other error leaves nothing and is not a use.
+ * A call that is refused or answered with any other error leaves nothing here and is not a use. The two refusals
+ * that leave a line of their own, and are no use either, are written where they are refused (key-refusals.ts).
  */
 export async function recorded(cx: Cx, run: () => Promise<Result | Response>): Promise<Result | Response> {
   const user = cx.user;
@@ -525,13 +546,14 @@ export async function recorded(cx: Cx, run: () => Promise<Result | Response>): P
 }
 
 /**
- * Statements that revoke a key the user made: the hash and the encrypted copy go, the row stays as the revoked
- * state the record of its use hangs on. Only a key that works is touched, so a second revoke changes nothing.
+ * Statements that revoke a key the user made: the hash that lets it in and the encrypted copy go (`REVOKED_KEY_SET`),
+ * the row stays as the revoked state the record of its use hangs on. Only a key that works is touched, so a second
+ * revoke changes nothing.
  */
 export function revokeKeyStatements(env: Env, userId: string, where: { id: string } | { assistantId: string }, t: number): D1PreparedStatement[] {
   const by = "id" in where ? "id = ?3" : "assistant_id = ?3";
   return [
-    env.DB.prepare(`UPDATE keys SET revoked_at = ?1, key_hash = NULL, cipher = NULL, cipher_version = NULL WHERE user_id = ?2 AND ${by} AND revoked_at IS NULL`).bind(
+    env.DB.prepare(`UPDATE keys SET revoked_at = ?1, ${REVOKED_KEY_SET} WHERE user_id = ?2 AND ${by} AND revoked_at IS NULL`).bind(
       t,
       userId,
       "id" in where ? where.id : where.assistantId,
@@ -587,10 +609,12 @@ export function clearKeyRecordStatements(env: Env, userId: string, keyId: string
 
 /**
  * Every hour: the lines of the record whose thirty days are over go, a kept title with them; and after them the
- * revoked keys no line is left of, which are then no longer listed.
+ * revoked keys no line is left of, which are then no longer listed. Before either, the hash kept of a revoked key
+ * goes once its `REVOKED_KEY_DAYS` are over: from that moment it was told nothing by already.
  */
 export function expiredKeyRecordStatements(env: Env, t: number): D1PreparedStatement[] {
   return [
+    env.DB.prepare("UPDATE keys SET revoked_hash = NULL WHERE revoked_hash IS NOT NULL AND revoked_at <= ?").bind(t - REVOKED_KEY_DAYS * DAY),
     env.DB.prepare("DELETE FROM key_activity_daily WHERE expires_at <= ?").bind(t),
     env.DB.prepare("DELETE FROM key_activity WHERE expires_at <= ?").bind(t),
     env.DB.prepare(
