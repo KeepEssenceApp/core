@@ -15,6 +15,8 @@
 // there is changed and no row is written.
 // 0111 is the hash kept aside of a key that was revoked (core#250): one nullable column of `keys` and one index over
 // it, and no row is changed.
+// 0112 switches FTS5's secure-delete on for the index of the notes and writes the index out again once (core#268):
+// no table and no row is changed. Its own cases are in test-node/fts-secure-delete-268.test.ts.
 import { createHash } from "node:crypto";
 import { appendFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
@@ -29,8 +31,8 @@ const tables = (db: NodeD1Database): string[] => db.execute<{ name: string }>("S
 const later = (n: string): Migration => ({ name: `${n}_later.sql`, queries: [`CREATE TABLE later_${n} (id TEXT PRIMARY KEY)`] });
 
 describe("migrations: what has not run is every file d1_migrations does not name", () => {
-  it("the repository's own files are 0001..0009, 0013 and 0100..0111, and a new database gets them in that order", () => {
-    expect(REAL.map((m) => m.name.slice(0, 4))).toEqual(["0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009", "0013", "0100", "0101", "0102", "0103", "0104", "0105", "0106", "0107", "0108", "0109", "0110", "0111"]);
+  it("the repository's own files are 0001..0009, 0013 and 0100..0112, and a new database gets them in that order", () => {
+    expect(REAL.map((m) => m.name.slice(0, 4))).toEqual(["0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009", "0013", "0100", "0101", "0102", "0103", "0104", "0105", "0106", "0107", "0108", "0109", "0110", "0111", "0112"]);
     const db = new NodeD1Database(":memory:");
     expect(applyMigrations(db, REAL)).toEqual(REAL.map((m) => m.name));
     expect(applyMigrations(db, REAL)).toEqual([]);
@@ -386,7 +388,9 @@ describe("migrations: what has not run is every file d1_migrations does not name
     const read = (table: string, when = "") => db.execute<Record<string, unknown>>(`SELECT rowid AS rowid, * FROM ${table} ORDER BY rowid${when}`, []).results;
     const [keysWere, linesWere, mergedWere] = [read("keys"), read("key_activity"), read("key_activity_daily")];
 
-    expect(applyMigrations(db, ALL)).toEqual(["0111_key_revoked_hash.sql"]);
+    // The files as they were when 0111 was the last one: a later file is not this case's.
+    const upTo = ALL.filter((m) => m.name < "0112");
+    expect(applyMigrations(db, upTo)).toEqual(["0111_key_revoked_hash.sql"]);
     // One column more on `keys`, the last; the others are as they were.
     expect(columns()).toEqual([...had, { name: "revoked_hash", type: "TEXT", notnull: 0, dflt_value: null }]);
     // Every other table and every index that was there is as it was, to the letter; what is new is the one index.
@@ -408,7 +412,7 @@ describe("migrations: what has not run is every file d1_migrations does not name
     // The index is the one a credential is looked up by.
     const plan = db.execute<{ detail: string }>("EXPLAIN QUERY PLAN SELECT id FROM keys WHERE revoked_hash = ?", ["hash-of-a-key"]).results.map((r) => r.detail).join("; ");
     expect(plan).toContain("keys_revoked_hash");
-    expect(applyMigrations(db, ALL)).toEqual([]);
+    expect(applyMigrations(db, upTo)).toEqual([]);
     db.close();
   });
 
@@ -416,7 +420,7 @@ describe("migrations: what has not run is every file d1_migrations does not name
     const db = new NodeD1Database(":memory:");
     applyMigrations(db, REAL);
     const merged = [...REAL, later("0012"), later("0010"), later("0011")].sort((a, b) => (a.name < b.name ? -1 : 1));
-    expect(merged.map((m) => m.name.slice(0, 4)).slice(-16)).toEqual(["0010", "0011", "0012", "0013", "0100", "0101", "0102", "0103", "0104", "0105", "0106", "0107", "0108", "0109", "0110", "0111"]);
+    expect(merged.map((m) => m.name.slice(0, 4)).slice(-17)).toEqual(["0010", "0011", "0012", "0013", "0100", "0101", "0102", "0103", "0104", "0105", "0106", "0107", "0108", "0109", "0110", "0111", "0112"]);
     expect(applyMigrations(db, merged)).toEqual(["0010_later.sql", "0011_later.sql", "0012_later.sql"]);
     expect(tables(db)).toEqual(["later_0010", "later_0011", "later_0012"]);
     // 0013 and 0100..0109 have their one row still: they were not run again.

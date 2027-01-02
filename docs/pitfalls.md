@@ -155,12 +155,28 @@ id 是前缀加 16 个字符（`src/util.ts` 的 `newId`：12 个随机字节写
 - **scope 的范围写成 `scope >= 'saveNote:' AND scope < 'saveNote;'`**（`;` 是 `:` 后面的那个字符），不用 `LIKE`：主键是 `(user_id, scope, key_hash)`，范围走得上主键，`LIKE` 缺省不分大小写、走不上。
 - **文件当场删**（K41）：batch 之后对这篇笔记的每个文件调 `deleteIfUnreferenced`，引用数到 0 的才删行、删对象、退配额；和别的条目或笔记共用的文件只是引用数少一。不等每小时的 `cleanAssets`。文件存储这时出错，笔记行已经没了，这次回 500（`deleteItem` 也是这样），剩下引用数是 0 的文件由 `cleanAssets` 收走。
 - **真删，结尾清日志**：`finally` 里调 `cx.env.EMPTY_LOG?.()`（见 core#141 那几条）。只有真删掉一篇的那一次才调，404 的不调（`test-node/note-delete-148.test.ts`）。
-- **`notes_fts` 按 `user_id` 和 `note_id` 删是全表扫**：这两列不是索引词（删账户也是这样删的）。笔记多了这里会慢。
-- **没验的一处**：FTS5 的 trigram 索引段（`notes_fts_data`）在 SQLite 自己合并段之前，可能还留着这篇笔记的三字词条和位置。用例只验了库文件和 `-wal` 里搜不到笔记的标题和正文里的词；索引段里的残留没有做实验。要当场抹掉得开 FTS5 自己的 `secure-delete` 选项，那是一条迁移，本单没有迁移。删账户今天也是同样的情况。
+- **`notes_fts` 按 `user_id` 和 `note_id` 删是全表扫**：这两列不是索引词（删账户也是这样删的）。笔记多了这里会慢。core#268 看过能不能改成按 rowid 删：没改，两边的 rowid 不保证对得上，见下面「全文索引里删掉的词条」那一段的最后一条。
+- **索引段里的残留（本单当时没验，core#268 补上了）**：FTS5 的 trigram 索引段（`notes_fts_data`）当时确实还留着删掉的笔记的三字词条和位置，等 SQLite 自己合并段才没有；本单的用例只验了库文件和 `-wal` 里搜不到笔记的标题和正文里的词。现在 `notes_fts` 开着 FTS5 自己的 `secure-delete`（迁移 `0112`），删的那一下就从索引里拿掉，删账户一样，以前留下的由迁移清掉。见下面「全文索引里删掉的词条」那一段。
 - **删条目不删它的笔记**：`purgeItemStatements` 不碰 `notes`，笔记还带着 `item_id`（到期也一样）。
 - **「值得深挖」的规则只有一处**：`underWorth`（`services/digests.ts`）。`getDigest` 只问它，`counts.worth` 就是它说「是」的行数。K44 读作：条目不在了的行（删了或到期了，处理过没处理过都算）一律在「其余的」、`available: false`、不算数；`worth` 里的每一行 `available` 都是 `true`。后果要记住：条目会自己到期，所以旧摘要的 `counts.worth` 会自己变小。它是读的时候现算的「这份摘要现在还能深读几条」，不是那天记下的数；谁要那天的数，得另外存。core 里没有别的地方读它（月历、统计读的是 `daily_counts`，那边的数不因删笔记或条目到期而变）。
 
 验证载体：自动测试（`test/note-delete-148.test.ts` 两种运行时，`test-node/note-delete-148.test.ts` 读库文件字节；假助手、编造的内容，时钟按条目自己的 `expires_at` 拨）；本地真实 Core 和线上没量。
+
+**全文索引里删掉的词条：`notes_fts` 开着 FTS5 的 `secure-delete`（core#268，迁移 `0112`）。** 要记住的几处：
+
+- **不开的时候，删掉的笔记的词条真的还在索引里。** FTS5 缺省删一行不动旧的索引段，只在新的一段里记一笔「这一行删了」；旧段里那篇笔记的三字词条和位置原样留着，等哪天段自己合并了才没有。量过，两种运行时一样：删之前那个词条在 `notes_fts_data` 的一块里，删之后在两块里。查是查不到了（`MATCH` 和 `GET /v1/notes?q=` 都不给），可是读得到库的人读得出来。Node 上连接自己的 `PRAGMA secure_delete`（core#141）管不到这里：它盖的是 SQLite 放掉的页，旧的索引段没有被放掉。
+- **开关记在库里，不是连接的设置**：`INSERT INTO notes_fts (notes_fts, rank) VALUES ('secure-delete', 1)` 写的是 `notes_fts_config` 里的一行，之后哪个进程、哪个连接来删都照它做，旧版本的进程也是。和 `PRAGMA secure_delete` 正相反（那个每个连接自己设）。两样都开着，文件里才搜不到：FTS5 的开关把词条从索引里拿掉，连接的设置把空出来的地方盖掉（SQLite 的文档也是这么说的）。
+- **开关只管以后的删除；以前删的留下的，要 `optimize` 一次。** 只开开关，旧残留原样在（量过）。迁移的第二句 `INSERT INTO notes_fts (notes_fts) VALUES ('optimize')` 把所有的段并成一段，旧的记号和它们指着的词条就都没了。Node 上，并完空出来的页由连接的设置盖掉，日志里的由启动时那一次清日志清掉（`server.ts` 在迁移之后调 `log.afterDelete()`）。`optimize` 把整个索引重写一遍，索引多大它就写多久，跑在迁移自己的那个事务里。重叠升级时旧进程这时还在同一个库上服务：它的读照常，写要等这把锁，最多等 5 秒（`busy_timeout`）；索引大到这一句要跑好几秒的库，升级走 `--stop-first`（`deploy/README.md` 的「两种升级」）。**迁移够不着的：`0112` 之前做的备份**，里面还是当时的索引。
+- **开了以后第一次删除，索引的格式版本从 4 变成 5**（`notes_fts_config` 的 `version`）。SQLite 的文档：3.42.0 之前的 FTS5 读不了也写不了这样的表，报 `invalid fts5 file format (found 5, expected 4) - run 'rebuild'`；要退回 4，得用 3.42.0 以上的版本对这张表跑 `rebuild`。所以从此以后碰这个库里 `notes_fts` 的东西都得是 3.42.0 以上。镜像钉的 Node（`deploy/Dockerfile`）自带的是 3.54.1，上一版的镜像钉的是同一个 Node，所以换回旧镜像照常读写。要当心的是别的工具：主机上系统自带的 `sqlite3` 命令行可能更旧，拿它碰 `notes_fts` 会报上面那一句（别的表不受影响）；部署脚本里没有一处用它。
+- **Workers 这边的测试运行时不给读 SQLite 的版本号**（`SELECT sqlite_version()` 报 `not authorized to use function`），所以那边「有没有这个选项」是看行为：开关开着删一行，索引的 `version` 从 4 变成 5，词条不在 `notes_fts_data` 里了。`test/fts-secure-delete-268.test.ts` 在两种运行时都跑。线上的 D1 没有验过（生产不在那边）。
+- **用例怎么在索引里找一个词条**：索引块里，一个词条只写它和前一个词条不一样的那一截，拿整个三字词去搜字节会搜不到。所以用例搜的是词的后两个字；词是编的，三个字各不相同，别的笔记里没有这几个字。对照也在：同一套动作把开关关掉再做一遍，搜得到，这才说明前一条不是因为「本来就搜不到」而过的。库文件字节的那一组在 `test-node/fts-secure-delete-268.test.ts`。
+- **迁移 `0112` 只动索引自己，不动任何表和行**：两句都是对 `notes_fts` 说的命令。新旧进程可以对着同一个库跑：开关在库里，旧版的进程删的时候也照它做。**回退：换回旧镜像就行，开关留着。** 要连开关也关掉：`INSERT INTO notes_fts (notes_fts, rank) VALUES ('secure-delete', 0)`（用例的对照就是这样关的）；格式版本要退回 4，照 SQLite 的文档再加一句 `INSERT INTO notes_fts (notes_fts) VALUES ('rebuild')`，这一句没试过。再跑一次这个迁移，索引不变：开关已经是开，索引已经是一段；变的只有 FTS5 自己记的「这张表的设置写过几次」那个数，加一（`notes_fts_data` 里 id 是 10 的那一条的头四个字节）。`d1_migrations` 按名字记着，正常不会有第二次。
+- **删一篇笔记因此慢了，写盘也多了。** 以前删索引行只是追加一笔记号；现在要把这篇笔记的每个三字词条所在的索引页找出来改写。本地量过（编的笔记，Node，库是文件、和服务一样的设置，200 篇和 2,000 篇各一组）：删除请求到答复的时间是原来的两到八倍，多出来的是几毫秒到二十几毫秒；每次删除写进日志的量是原来的几倍到三十倍。索引是一段的时候（迁移刚跑完）便宜些，保存了一阵又分成多段以后贵些。线上的量级没有量。
+- **全文索引现在只有 `notes_fts` 这一张**，用例里钉着（`sqlite_master` 里的虚拟表就它一个）。以后新建一张放用户内容的全文索引，开关要在建它的那个迁移里自己开：开关是每张表自己的，不跟着 `notes_fts` 走。那条用例到时候会因为多了一张表而红，就是提醒这件事的。
+- **删账户走的是同一条路**：`deleteAccount`（`handlers/admin.ts`）对每张带 `user_id` 的表做 `DELETE`，`notes_fts` 在里面；用户自己删（`DELETE /v1/account`）和运营方删（`DELETE /admin/users/{id}`）最后都到这里。都是对 `notes_fts` 的普通 `DELETE`，所以开关一样管着，用例两条路各走了一遍。
+- **没有改成按 rowid 删，那条全表扫还在。** `notes` 的主键是文字的 `id`，rowid 是 SQLite 自己给的；笔记行在一个 `batch` 里写，索引行在它后面单独写一句，写不进也不报错（`services/notes.ts`）。所以两边的 rowid 没有东西拴在一起：两次保存交错，两边的先后就反过来（用例里有这一条：按笔记的 rowid 去索引里拿到的是另一篇的行）；索引行有一次没写进去，后面的就差着号；没有 `INTEGER PRIMARY KEY` 的表，rowid 在 `VACUUM` 之后还可能重排，而索引自己的 rowid 不会跟着动。按 rowid 删，对不上的时候删掉的是别的笔记的索引行，删掉的那篇的词条反而留下，比慢糟得多。要走这条路，得先让两边真的对上（比如索引行带着笔记行的 rowid、和它同一批写，旧的行补齐），那是另一张单的事。
+
+验证载体：自动测试（`test/fts-secure-delete-268.test.ts` 两种运行时，问索引自己；`test-node/fts-secure-delete-268.test.ts` 读库文件和日志的字节、在上一版的库上跑迁移、再跑一次；编造的内容）；线上没量，迁移由升级的人跑。
 
 ## 读取页面
 

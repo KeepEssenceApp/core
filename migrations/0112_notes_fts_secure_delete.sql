@@ -1,0 +1,25 @@
+-- core#268: what is deleted leaves the quick-find index of the notes as well.
+--
+-- `notes_fts` (0002) is the one full-text index there is, and the only one that holds what a user wrote: the title
+-- and the body of each note, as the three-character pieces the index is made of. Until now a delete from it only
+-- marked the row as gone: the pieces of the note stayed in the index, with where they stood in the text, until the
+-- index happened to fold the part that held them into another. A note its owner deleted, and the notes of an account
+-- that was deleted, were out of every answer and still in the file.
+--
+-- 1. FTS5's own `secure-delete` is switched on for the table. From here on a delete takes the row's pieces out of
+--    the index as it runs, whoever deletes: one note (`DELETE /v1/notes/{id}`) and an account (every table with a
+--    `user_id`, this one among them) go the same way. The switch is kept in the table's own settings
+--    (`notes_fts_config`), so it holds for every connection and every process, also one of the version before.
+-- 2. `optimize`, once: the index is written out again as one part, and what the deletes before this file had only
+--    marked is not in it. Nothing is deleted by it that was not deleted already.
+--
+-- No table of the schema is changed, no row of `notes` or of any other table is read or written, and the rows of the
+-- index (what quick find answers with) are the same before and after. Run a second time it changes nothing of the
+-- index: the switch is on, and the index is one part already. (FTS5 keeps, in a record of its own, a count of how
+-- often a setting of the table was written; that count goes up by one.)
+--
+-- It needs SQLite 3.42 or later, and so does everything that reads `notes_fts` afterwards: the first delete with the
+-- switch on writes the index in a form an older SQLite does not read. The service and its tools are on Node's own
+-- SQLite (docs/pitfalls.md).
+INSERT INTO notes_fts (notes_fts, rank) VALUES ('secure-delete', 1);
+INSERT INTO notes_fts (notes_fts) VALUES ('optimize');
