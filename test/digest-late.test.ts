@@ -22,6 +22,9 @@ describe("the daily digest after one that was written late", () => {
     await runMinute(env);
     expect(await digests(env, ann.token)).toEqual(["2026-11-24"]);
     expect(await today(env, ann.token)).toEqual([]);
+    // Since core#181 the model is not asked for a digest once 23:30 of its day has passed: what is written at 00:10 is
+    // the core's own short version. It is that day's digest all the same, and the days after go as they did.
+    expect((await call(env, "GET", "/v1/digests/2026-11-24", { token: ann.token })).json).toMatchObject({ short: true, question: "" });
 
     advance(12 * HOUR_MS); // 12:10 on the 25th
     const two = await saveText(env, ann.token, "Day two thought.");

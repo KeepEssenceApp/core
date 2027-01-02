@@ -4,11 +4,13 @@
 //    no summary, no question), with the day and the account's internal id, and nothing of what the model wrote.
 //  - That the two answers are spent is said once, at the moment the last one was spent. The runs that follow look at
 //    the budget before they claim anything: no row in `claims`, the assistant is not marked as seen, nothing is logged.
+// Since core#181 the run that spends the last answer goes on to write the digest itself, as a short version, and says so
+// in one more line: the day is then written, not left waiting (test/digest-short-181.test.ts has the short version).
 // Every item, sentence and address here is made up.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { advance } from "../src/clock";
 import { runMinute } from "../src/cron";
-import { analysed, builtinModel, db, HOUR_MS, LLM, makeEnv, refresh, withHelper, type Outbound, type Session } from "./helpers";
+import { analysed, builtinModel, db, HOUR_MS, LLM, makeEnv, refresh, shortLine, withHelper, type Connected, type Outbound, type Session } from "./helpers";
 
 /** A word that stands in every answer the stand-in model gives here: it must never reach the log. */
 const SAID = "QUOKKAVIOLET";
@@ -17,13 +19,13 @@ const SAVED = "oolong";
 const USAGE = { input_tokens: 120, output_tokens: 40 };
 
 /** A day with `n` analysed items (by a connected assistant; the digest stays the built-in assistant's) and the clock past 21:00. */
-async function dayOf(n = 3): Promise<{ ann: Session; day: string }> {
+async function dayOf(n = 3): Promise<{ ann: Session; day: string; off: ReturnType<typeof makeEnv>; helper: Connected }> {
   const off = makeEnv();
   const { ann, helper } = await withHelper(off, ["analysis"]);
   await analysed(off, ann, helper, Array.from({ length: n }, (_, k) => `Thought number ${k + 1} about ${SAVED} and brewing.`), { verdict: "skippable" });
   advance(9 * HOUR_MS);
   await refresh(off, helper);
-  return { ann, day: "2026-11-24" };
+  return { ann, day: "2026-11-24", off, helper };
 }
 
 /** Everything written to the console from here on, one string a call. */
@@ -76,10 +78,12 @@ const KINDS: [kind: string, shape: string, answer: () => Response][] = [
 ];
 
 const SPENT = (day: string, userId: string) => `digest of ${day} (${userId}) not written: the model has already answered 2 times for it; said once, it is not asked again for this day`;
+/** What follows it since core#181: the core wrote the digest itself. The three items of `dayOf`, none of them worth a deep dive. */
+const SHORT = (day: string, userId: string, items = 3) => shortLine(day, userId, "spent", items, 0);
 
 describe("core#169: an answer to the digest's request that cannot be used says which kind it was", () => {
   for (const [kind, shape, answer] of KINDS) {
-    it(`${kind} (${shape}): one line for each of the two answers, with the day and the account's id and nothing of the answer; then, once, that the two are spent`, async () => {
+    it(`${kind} (${shape}): one line for each of the two answers, with the day and the account's id and nothing of the answer; then, once, that the two are spent, and that the core wrote the short version`, async () => {
       const { ann, day } = await dayOf();
       const lines = logged();
       const model = digestAnswers(answer);
@@ -92,10 +96,11 @@ describe("core#169: an answer to the digest's request that cannot be used says w
         `digest of ${day} (${ann.userId}): answer 1 of 2 not usable: ${kind}`,
         `digest of ${day} (${ann.userId}): answer 2 of 2 not usable: ${kind}`,
         SPENT(day, ann.userId),
+        SHORT(day, ann.userId),
       ]);
       expect(model.asked()).toBe(2);
-      // The day in the line is the digest's own.
-      expect(await db(env, "SELECT day, status FROM digests")).toEqual([{ day, status: "due" }]);
+      // The day in the line is the digest's own. It is written now (core#181): by the core, so by no assistant.
+      expect(await db(env, "SELECT day, status, assistant_id FROM digests")).toEqual([{ day, status: "done", assistant_id: null }]);
       // Only the kind and the two ids: not a word of what the model wrote, of what was saved, and no address.
       for (const line of lines) {
         expect(line).not.toContain(SAID);
@@ -117,6 +122,7 @@ describe("core#169: an answer to the digest's request that cannot be used says w
       `digest of ${day} (${ann.userId}): answer 1 of 2 not usable: not JSON`,
       `digest of ${day} (${ann.userId}): answer 2 of 2 not usable: no question`,
       SPENT(day, ann.userId),
+      SHORT(day, ann.userId),
     ]);
   });
 
@@ -172,7 +178,7 @@ describe("core#169: an answer to the digest's request that cannot be used says w
   });
 });
 
-describe("core#169: once the two answers are spent, the day is left alone until it is another day", () => {
+describe("core#169: once the two answers are spent, the model is not asked again for that day (core#181: the day has its short version by then)", () => {
   /** What a run that claims the digest leaves behind. */
   const traces = async (env: any, userId: string) => ({
     claims: await db(env, "SELECT id, status FROM claims WHERE kind = 'digest' ORDER BY created_at, id"),
@@ -181,7 +187,7 @@ describe("core#169: once the two answers are spent, the day is left alone until 
     usage: await db(env, "SELECT id, calls, outcome FROM usage_records WHERE kind = 'digest' ORDER BY created_at, id"),
   });
 
-  it("thirty more minutes: no claim, the assistant is not marked as seen, the model is not asked, and the line that says it is spent stays the one", async () => {
+  it("thirty more minutes: no claim, the assistant is not marked as seen, the model is not asked, and the lines that say it is spent and that the short version was written stay the ones", async () => {
     const { ann, day } = await dayOf();
     const lines = logged();
     const model = digestAnswers(() => text(`${SAID} and no JSON`));
@@ -192,10 +198,13 @@ describe("core#169: once the two answers are spent, the day is left alone until 
     const before = await traces(env, ann.userId);
     // The two runs that asked the model each claimed the day and gave it back.
     expect(before.claims.map((c: any) => c.status)).toEqual(["released", "released"]);
-    expect(before.digests).toEqual([{ day, status: "due", claim_id: null, claim_expires_at: null }]);
+    // The run that spent the second answer wrote the short version: the day is written, and nothing holds it.
+    expect(before.digests).toEqual([{ day, status: "done", claim_id: null, claim_expires_at: null }]);
+    // Writing it asked nobody and claimed nothing: the two rows are the two answers.
     expect(before.usage.map((u: any) => u.calls)).toEqual([1, 1]);
     const said = about(lines).length;
     expect(about(lines).filter((l) => l.includes("not written"))).toEqual([SPENT(day, ann.userId)]);
+    expect(about(lines).filter((l) => l.includes("short version"))).toEqual([SHORT(day, ann.userId)]);
 
     for (let n = 0; n < 30; n++) {
       advance(60_000);
@@ -206,10 +215,11 @@ describe("core#169: once the two answers are spent, the day is left alone until 
     // Not one line more in thirty minutes, of any kind.
     expect(about(lines)).toHaveLength(said);
     expect(about(lines).filter((l) => l.includes("not written"))).toEqual([SPENT(day, ann.userId)]);
+    expect(about(lines).filter((l) => l.includes("short version"))).toEqual([SHORT(day, ann.userId)]);
   });
 
   it("the next evening is another day with two answers of its own: it is claimed and asked again, and its lines name the new day", async () => {
-    const { ann, day } = await dayOf();
+    const { ann, day, off, helper } = await dayOf();
     const lines = logged();
     const model = digestAnswers(() => text(`${SAID} and no JSON`));
     const env = makeEnv({ ...LLM, OUTBOUND: model.out });
@@ -219,6 +229,9 @@ describe("core#169: once the two answers are spent, the day is left alone until 
     }
     expect(model.asked()).toBe(2);
     advance(24 * HOUR_MS);
+    // The first evening's three items went into its short version (core#181), so the new day needs something of its own.
+    await refresh(off, helper);
+    await analysed(off, ann, helper, [`One more thought about ${SAVED}.`], { verdict: "skippable" });
     for (let n = 0; n < 5; n++) {
       await runMinute(env);
       advance(60_000);
@@ -229,9 +242,11 @@ describe("core#169: once the two answers are spent, the day is left alone until 
       `digest of ${day} (${ann.userId}): answer 1 of 2 not usable: not JSON`,
       `digest of ${day} (${ann.userId}): answer 2 of 2 not usable: not JSON`,
       SPENT(day, ann.userId),
+      SHORT(day, ann.userId),
       `digest of ${next} (${ann.userId}): answer 1 of 2 not usable: not JSON`,
       `digest of ${next} (${ann.userId}): answer 2 of 2 not usable: not JSON`,
       SPENT(next, ann.userId),
+      SHORT(next, ann.userId, 1),
     ]);
     expect((await db(env, "SELECT COUNT(*) AS n FROM claims WHERE kind = 'digest'"))[0].n).toBe(4);
   });

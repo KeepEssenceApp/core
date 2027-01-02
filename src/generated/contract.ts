@@ -33,6 +33,8 @@ export const CONTRACT: Contract = {
     "analysis_point_max_chars": 300,
     "analysis_points_max": 3,
     "digest_hour": 21,
+    "digest_short_hour": 23,
+    "digest_short_minute": 30,
     "notify_wait_seconds": 30,
     "notify_max_wait_seconds": 600,
     "text_max_chars": 200000,
@@ -178,6 +180,17 @@ export const CONTRACT: Contract = {
     "content_unavailable": {
       "zh": "没取到内容",
       "en": "Content could not be fetched"
+    },
+    "digest_short": {
+      "description": "The short version of a daily digest (`Digest.short`): the one the core writes itself, without an assistant. `summary` is the sentence the core stores as that digest's `summary`, in the language the digest would have been written in. `label` is what a client shows on the digest's own page in the place of the line that names the assistant: no assistant wrote this one.\n",
+      "summary": {
+        "zh": "这一份没能写出总结和睡前一问。条目都在，一条没少。",
+        "en": "The summary and the question to sleep on couldn't be written for this one. Every item is still here."
+      },
+      "label": {
+        "zh": "简版",
+        "en": "Short version"
+      }
     },
     "video": {
       "description": "What an item says about its video, which is read apart from the item's text (`video_state`). The core returns the key; a client shows the text in the user's language. `recognized_text_label` and `recognized_text_note` go with every block of recognized text: it is not the author's, and it may contain mistakes.\n",

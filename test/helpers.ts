@@ -356,6 +356,19 @@ export function builtinModel(calls: any[] = [], overrides: { triage?: (input: an
 
 export const HOUR_MS = 60 * 60 * 1000;
 
+/**
+ * The one sentence a short version of a daily digest has for its summary (core#181), written out here and not read
+ * from the contract: a change of a word in it is a change to this.
+ */
+export const SHORT_SUMMARY = {
+  zh: "这一份没能写出总结和睡前一问。条目都在，一条没少。",
+  en: "The summary and the question to sleep on couldn't be written for this one. Every item is still here.",
+};
+
+/** The one line the log gets when the core writes a digest itself (core#181): why, and two counts. */
+export const shortLine = (day: string, userId: string, why: "spent" | "late", items: number, worth: number): string =>
+  `digest of ${day} (${userId}): the core wrote the short version itself (${why === "spent" ? "the model's 2 answers for it are spent" : "not written by 23:30 of its day"}): ${items} ${items === 1 ? "item" : "items"}, ${worth} of them worth a deep dive`;
+
 /** The assistant renews its own credentials (they last an hour); no user involved. */
 export async function refresh(env: Env, helper: Connected): Promise<void> {
   const r = await call(env, "POST", "/oauth/token", { form: { grant_type: "refresh_token", refresh_token: helper.refresh, client_id: helper.clientId } });
