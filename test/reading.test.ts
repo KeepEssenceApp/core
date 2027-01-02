@@ -327,9 +327,11 @@ describe("K16 expiry", () => {
     await runMinute(env);
     expect((await db(env, "SELECT triaged_at FROM items WHERE id = ?", waiting))[0].triaged_at).toBeNull();
     expect((await get(env, ann.token, "/v1/status")).waiting).toBe(0);
-    // The digest keeps its sentence about it.
+    // The digest keeps its line about it. Since core#148 the line of an item that is gone is in the rest (before:
+    // under worth, with its sentence): it has the title, and says that it cannot be opened.
     const d = await get(env, ann.token, "/v1/digests/latest");
-    expect(d.worth.find((w: any) => w.item_id === gone)).toMatchObject({ line: `Line for ${gone}`, title: "A thought that will expire.", available: false });
+    expect(d.worth.map((w: any) => w.item_id)).toEqual([kept]);
+    expect(d.rest.find((r: any) => r.item_id === gone)).toMatchObject({ title: "A thought that will expire.", available: false, can_restore: false });
     expect(d.worth.find((w: any) => w.item_id === kept).available).toBe(true);
   });
 
@@ -360,8 +362,10 @@ describe("K16 expiry", () => {
     for (const table of ["items", "analyses", "item_tags"]) {
       expect(await db(env, `SELECT * FROM ${table} WHERE ${table === "items" ? "id" : "item_id"} = ?`, ids[0])).toEqual([]);
     }
+    // Its line of the digest stays. Since core#148 it is in the rest (before: under worth, with its sentence).
     const d = await get(env, ann.token, "/v1/digests/latest");
-    expect(d.worth.find((w: any) => w.item_id === ids[0])).toMatchObject({ available: false, line: `Line for ${ids[0]}` });
+    expect(d.worth.map((w: any) => w.item_id)).toEqual([ids[1]]);
+    expect(d.rest.find((r: any) => r.item_id === ids[0])).toMatchObject({ available: false, can_restore: false });
     expect(helper.assistantId).toBeTruthy();
   });
 

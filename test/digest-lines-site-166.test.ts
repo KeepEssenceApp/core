@@ -139,18 +139,20 @@ describe("core#166: a line of a digest says the site of its item", () => {
     ['DELETE_COPIES_ON_USER_DELETE = "true" (the default): the row is removed', "true"],
     ['DELETE_COPIES_ON_USER_DELETE = "false": the row is archived', "false"],
   ] as const)("%s", (_name, copies) => {
-    it("a line whose item was deleted carries null, in `worth[]` and in `rest[]`; the lines whose items are still there say theirs", async () => {
+    it("a line whose item was deleted carries null, whether it was a worth line or not: both are in `rest[]` (core#148); the lines whose items are still there say theirs", async () => {
       const env = makeEnv({ OUTBOUND: outbound, DELETE_COPIES_ON_USER_DELETE: copies });
       const { ann, named, plain, hosted, note, unread } = await withDay(env);
       // One worth line whose item goes, one line of the rest whose item goes.
       await remove(env, ann.token, named);
       await remove(env, ann.token, hosted);
       const d = await digest(env, ann.token);
-      expect(d.counts).toEqual({ saved: 5, worth: 2 });
+      // Since core#148 the worth line whose item is gone is in the rest and is not counted (before: under worth, `available: false`, counted).
+      expect(d.counts).toEqual({ saved: 5, worth: 1 });
       const worth = byId(d.worth);
       const rest = byId(d.rest);
       // Gone: the line stays, says it cannot be opened, and names no site any more (the key is there, with null).
-      expect(worth[named]).toEqual({ item_id: named, title: "Cooler water", site: null, line: "The one about water.", verdict: "worth_deep_dive", available: false, in_queue: false });
+      expect(worth[named]).toBeUndefined();
+      expect(rest[named]).toEqual({ item_id: named, title: "Cooler water", site: null, signal: null, verdict: "worth_deep_dive", in_queue: false, available: false, can_restore: false });
       expect(rest[hosted]).toEqual({ item_id: hosted, title: "Oolong", site: null, signal: null, verdict: "good_to_know", in_queue: false, available: false, can_restore: false });
       // Still there: untouched.
       expect(worth[plain]).toEqual({ item_id: plain, title: "A thought of my own", site: null, line: "Your own thought.", verdict: "worth_deep_dive", available: true, in_queue: false });

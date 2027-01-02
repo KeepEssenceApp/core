@@ -264,7 +264,7 @@ ALLOW_HTTP=1 SIGNING_KEY=... ADMIN_SECRET=... npm run start:node   # http://127.
   | 名字以 `_cf_` 开头的表（`_cf_KV`、`_cf_METADATA`） | 整张跳过 | D1 自己的内部表。这个前缀是 D1 保留的：它的导出代码自己就跳过这些表（miniflare 的 `dumpSql.ts`，和线上是同一份逻辑），用户的语句碰这些名字会被拒绝。里面没有应用的数据 |
   | `sqlite_sequence` | 不照搬，导入完再对齐 | SQLite 给 `AUTOINCREMENT` 列记的计数（`d1_migrations.id`、`admin_audit.seq`）。只往高处对齐，不会低于已导入的行 |
   | `sqlite_stat1` 等、`ANALYZE` | 跳过 | 查询计划用的统计，是从数据算出来的，不是数据 |
-  | `notes_fts` 和它的影子表（`notes_fts_data`、`_idx`、`_content`、`_docsize`、`_config`），以及 `INSERT INTO sqlite_schema …` | 跳过，导入后从 `notes` 重新写入 | 这张表没有触发器，只由代码写：保存笔记时 `services/notes.ts` 写一行 `(note_id, user_id, title, body)`，值就是这条笔记自己的四个字段；笔记没有修改和单独删除，另外唯一动它的是删账户（连同 `notes` 一起按 `user_id` 删）。重建用的是同样的四列、同样的值，按 `notes` 的顺序。代码里那次写入失败是被吞掉的，所以线上可能比重建的少几行，不会多 |
+  | `notes_fts` 和它的影子表（`notes_fts_data`、`_idx`、`_content`、`_docsize`、`_config`），以及 `INSERT INTO sqlite_schema …` | 跳过，导入后从 `notes` 重新写入 | 这张表没有触发器，只由代码写：保存笔记时 `services/notes.ts` 写一行 `(note_id, user_id, title, body)`，值就是这条笔记自己的四个字段；笔记没有修改；删一篇笔记（`DELETE /v1/notes/{id}`）按 `user_id` 和 `note_id` 删掉它这一行，删账户连同 `notes` 一起按 `user_id` 删，此外没有别的地方动它。重建用的是同样的四列、同样的值，按 `notes` 的顺序。代码里那次写入失败是被吞掉的，所以线上可能比重建的少几行，不会多 |
   | `d1_migrations` | **保留** | 不是 D1 的内部表，是 wrangler 记迁移进度的表；V2 的迁移（`src/node/migrate.ts`）用同一张表、同样的列，所以能接着往下跑 |
   | 其他任何语句（`UPDATE`、`DELETE`、`DROP`、`ALTER` …） | 停下并报行号（只报行号和语句的第一个关键字） | 导出文件里不该有 |
 

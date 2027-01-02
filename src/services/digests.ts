@@ -106,6 +106,24 @@ export function digestParts(row: DigestRow) {
 }
 
 /**
+ * Is a line of a digest under "worth a deep dive" as the digest is read now? Every other line is in the rest.
+ * This is the one place that says so: `getDigest` asks here and nowhere else, and `counts.worth` is the number of
+ * lines this says yes to.
+ * - `line`: the digest itself listed the item as worth a deep dive when it was written;
+ * - `marked`: the user marked the item or put it in the deep-read queue (what they can take back);
+ * - `noted`: a note of the user's came out of the item;
+ * - `there`: the item is still there. A line whose item is gone (deleted, or its term ended) is in the rest whatever
+ *   the user had done with it by then, and also when they had done nothing (core#148, acceptance K44): it cannot be
+ *   opened, so it is not offered for a deep dive. Before, a line nobody had handled stayed under worth with
+ *   `available: false` and was counted, and deleting the last note of an item that was gone brought its line back.
+ *   Items end their term by themselves, so in an older digest the lines under worth move to the rest as their items
+ *   go, and `counts.worth` of that day drops with them.
+ */
+export function underWorth(l: { line: boolean; there: boolean; marked: boolean; noted: boolean }): boolean {
+  return l.line && l.there && !l.marked && !l.noted;
+}
+
+/**
  * Items are about to go: deleted, or archived at the end of their term. A "worth" line whose item
  * the user had marked or queued by then has been dealt with for good, but the row and its place in
  * the queue will not be there to say so. So the digest writes it on its own entry, with the mark.

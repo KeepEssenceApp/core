@@ -5,10 +5,11 @@ import { addDays, addMonths, daysInMonth, localDay, localParts } from "../time";
 import { NO_CONTENT, ok, type AssistantRow, type Cx, type Handler, type ItemRow, type UserRow } from "../types";
 import { decodeCursor, encodeCursor, iso, parseJson } from "../util";
 import { listAssistants } from "../services/accounts";
-import { DIGEST_HOUR, digestParts, type DigestRow } from "../services/digests";
+import { deleteIfUnreferenced } from "../services/assets";
+import { DIGEST_HOUR, digestParts, underWorth, type DigestRow } from "../services/digests";
 import { idempotent } from "../services/guard";
 import { claimHeld, displayTitle, liveItem, namesOf, signature } from "../services/items";
-import { createNote, findNotes, leaveQueueStatements, noteMarkdown, noteSummary, noteView, type NoteRow } from "../services/notes";
+import { createNote, deleteNoteStatements, findNotes, leaveQueueStatements, noteMarkdown, noteSummary, noteView, type NoteRow } from "../services/notes";
 import { setting } from "../services/settings";
 import { entryOrNull, openingLine, recordDeepDive, usageCounted } from "../services/work";
 import type { Env } from "../env";
@@ -40,7 +41,8 @@ async function loadDigest(cx: Cx, day: string): Promise<DigestRow> {
  * One digest. The core stores what the assistant handed in and arranges the two lists now,
  * from what the user did since: a "worth" line the user marked or queued, or whose item a note
  * came out of, moves to the rest. Starting a deep dive moves nothing: it only says the user went.
- * A line whose item is gone goes by what the user had done with it by then.
+ * A line whose item is gone is in the rest, whatever the user had done with it by then (core#148); which lines are
+ * under worth is said in one place, `underWorth` (services/digests.ts).
  * A line also says where its item came from (core#166): the item's own `site` as it is now, read from the same
  * column `Item.site` is, and null once the item is gone or when it has no source.
  */
@@ -79,15 +81,16 @@ export const getDigest: Handler = async (cx) => {
     // What the user can take back: a mark, or a place in the queue.
     const marked = state ? state.signal !== null || state.in_queue : false;
     const hasNote = noted.has(e.item_id);
-    // An item that is gone can be neither marked nor queued any more: its worth line goes by what was written
-    // down when it went, or by the mark still on its archived row. Taken back before it went, it counts again.
+    // An item that is gone can be neither marked nor queued any more. Its worth line says the mark that was written
+    // down when it went, or the one still on its archived row. Only the mark: where the line is listed does not
+    // depend on it (core#148, `underWorth`).
     const mark = archived.get(e.item_id);
     const before = state || line === undefined ? undefined : (e.handled ?? (mark ? { signal: mark } : undefined));
     // Only an item that is still there says its site; an archived row keeps the column, and the line does not give it.
     const site = state?.site ?? null;
-    if (line !== undefined && !marked && !hasNote && !before) {
-      // A deleted item keeps its line; it just cannot be opened any more.
-      worth.push({ item_id: e.item_id, title: e.title, site, line, verdict: e.verdict ?? undefined, available: state !== undefined, in_queue: false });
+    if (underWorth({ line: line !== undefined, there: state !== undefined, marked, noted: hasNote })) {
+      // Every line here can be opened: the line of an item that is gone is in the rest.
+      worth.push({ item_id: e.item_id, title: e.title, site, line: line!, verdict: e.verdict ?? undefined, available: true, in_queue: false });
     } else {
       rest.push({
         item_id: e.item_id,
@@ -345,6 +348,30 @@ export const getNote: Handler = async (cx) => {
     return new Response(noteMarkdown(note), { headers: { "content-type": "text/markdown; charset=utf-8" } });
   }
   return ok(noteView(note));
+};
+
+/**
+ * Deleting a note takes effect at once and cannot be undone (core#148). Only the user's own note: one that is not
+ * there (it never was, it is another user's, it was deleted before) is 404, so the same DELETE sent again is 404.
+ * What goes and what is cleared is in deleteNoteStatements, one batch. A file that nothing refers to any more is
+ * removed now, row and object: left for the hourly job it would count towards the quota until then, and
+ * `GET /v1/assets/{id}` would still answer for it.
+ */
+export const deleteNote: Handler = async (cx) => {
+  const user = cx.user!;
+  const note = await cx.env.DB.prepare("SELECT id, asset_ids FROM notes WHERE id = ? AND user_id = ?").bind(cx.path.id, user.id).first<Pick<NoteRow, "id" | "asset_ids">>();
+  if (!note) throw err("not_found");
+  const removed = (await cx.env.DB.batch(deleteNoteStatements(cx.env, user.id, note.id))).at(-1);
+  // Another request removed it between the read and the batch: this one removed nothing, and says what a later one hears.
+  if (!removed?.meta.changes) throw err("not_found");
+  try {
+    for (const file of parseJson<string[]>(note.asset_ids, [])) await deleteIfUnreferenced(cx.env, user.id, file);
+  } finally {
+    // As after the delete of an item (handlers/items.ts, core#141): the rows are overwritten in the file, and the
+    // pages they were first written to are still in the log beside it. This only asks; the answer does not wait.
+    cx.env.EMPTY_LOG?.();
+  }
+  return NO_CONTENT;
 };
 
 // ---------------------------------------------------------------- status

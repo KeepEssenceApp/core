@@ -72,8 +72,11 @@ async function expireAt(env: any, token: string, id: string, at: number): Promis
 
 /** A worth line the user had dealt with before its item went: in the rest, cannot be opened, nothing to take back. */
 const dealtWith = (id: string, signal: string | null) => expect.objectContaining({ item_id: id, signal, in_queue: false, available: false, can_restore: false });
-/** A worth line the user had not dealt with when its item went: it stays where it was and cannot be opened. */
-const stays = (id: string) => expect.objectContaining({ item_id: id, line: `Line for ${id}`, available: false, in_queue: false });
+/**
+ * A worth line the user had not dealt with when its item went. Since core#148 (acceptance K44) it is in the rest as
+ * well, with no mark: before, it stayed under worth with `available: false` and was counted.
+ */
+const gone = (id: string) => dealtWith(id, null);
 
 describe("QA #130: a worth line the user had dealt with stays in the rest when its item is deleted or expires", () => {
   describe.each(DELETES)("%s", (_name, copies) => {
@@ -119,7 +122,7 @@ describe("QA #130: a worth line the user had dealt with stays in the rest when i
       expect(d.worth).toEqual([expect.objectContaining({ item_id: b, available: true })]);
     });
 
-    it("QA #130 ⑤: the mark was taken back, or the item taken out of the queue, before the user deleted it: the line stays in worth and is counted", async () => {
+    it("QA #130 ⑤: the mark was taken back, or the item taken out of the queue, before the user deleted it: nothing is written down for it; the line is in the rest with no mark and is not counted (core#148)", async () => {
       const env = makeEnv({ DELETE_COPIES_ON_USER_DELETE: copies });
       const { ann, itemIds } = await withDigest(env, ["First thought.", "Second thought.", "Third thought."]);
       const [a, b, c] = itemIds;
@@ -135,23 +138,25 @@ describe("QA #130: a worth line the user had dealt with stays in the rest when i
       await unqueue(env, ann.token, c);
       expect((await digest(env, ann.token)).counts).toEqual({ saved: 3, worth: 3 });
 
+      const stored = (await db(env, "SELECT entries FROM digests"))[0].entries;
       for (const id of itemIds) await remove(env, ann.token, id);
+      // What was taken back is not written down: the stored lines are as they were.
+      expect((await db(env, "SELECT entries FROM digests"))[0].entries).toBe(stored);
       const d = await digest(env, ann.token);
-      expect(d.rest).toEqual([]);
-      expect(d.counts).toEqual({ saved: 3, worth: 3 });
-      for (const id of itemIds) expect(byId(d.worth)[id]).toEqual(stays(id));
+      expect(d.worth).toEqual([]);
+      expect(d.counts).toEqual({ saved: 3, worth: 0 });
+      expect(d.rest).toEqual(itemIds.map((id) => gone(id)));
     });
 
-    it("QA #130 ⑥: never marked, never queued, no note, then deleted by the user: the line stays in worth and is counted", async () => {
+    it("QA #130 ⑥: never marked, never queued, no note, then deleted by the user: the line is in the rest with no mark and is not counted (core#148)", async () => {
       const env = makeEnv({ DELETE_COPIES_ON_USER_DELETE: copies });
       const { ann, itemIds } = await withDigest(env, ["First thought.", "Second thought."]);
       const [a, b] = itemIds;
       await remove(env, ann.token, a);
       const d = await digest(env, ann.token);
-      expect(d.rest).toEqual([]);
-      expect(d.counts).toEqual({ saved: 2, worth: 2 });
-      expect(byId(d.worth)[a]).toEqual(stays(a));
-      expect(byId(d.worth)[b]).toMatchObject({ available: true });
+      expect(d.rest).toEqual([gone(a)]);
+      expect(d.counts).toEqual({ saved: 2, worth: 1 });
+      expect(d.worth).toEqual([expect.objectContaining({ item_id: b, available: true })]);
     });
 
     it("QA #130: a line that never was a worth line is as before: marked, then deleted, it carries no mark, and nothing is written for it", async () => {
@@ -212,10 +217,13 @@ describe("QA #130: a worth line the user had dealt with stays in the rest when i
     expect(byId(d.rest)[a]).toMatchObject({ signal: null, in_queue: true, available: true, can_restore: true });
 
     await expireAt(env, ann.token, a, t.hard_expires_at);
+    // The other item was given the longest term there is, which ends at this same instant: it is gone too. Nothing
+    // had been done with it, and since core#148 its line is in the rest as well (before: under worth, and counted).
+    expect((await call(env, "GET", `/v1/items/${b}`, { token: ann.token })).status).toBe(404);
     d = await digest(env, ann.token);
-    expect(d.counts).toEqual({ saved: 2, worth: 1 });
-    expect(d.rest).toEqual([dealtWith(a, null)]);
-    expect(d.worth.map((w: any) => w.item_id)).toEqual([b]);
+    expect(d.counts).toEqual({ saved: 2, worth: 0 });
+    expect(d.rest).toEqual([dealtWith(a, null), gone(b)]);
+    expect(d.worth).toEqual([]);
   });
 
   it("QA #130 ④: after ②, the archived row is cleaned up ARCHIVE_RETENTION_DAYS later", async () => {
@@ -281,7 +289,7 @@ describe("QA #130: a worth line the user had dealt with stays in the rest when i
     expect(d.rest).toEqual([dealtWith(a, "seen")]);
   });
 
-  it("QA #130 ⑤: the mark was taken back, or the item taken out of the queue, before it expired: the line stays in worth and is counted", async () => {
+  it("QA #130 ⑤: the mark was taken back, or the item taken out of the queue, before it expired: the line is in the rest with no mark and is not counted (core#148)", async () => {
     const env = makeEnv();
     const { ann, itemIds } = await withDigest(env, ["First thought.", "Second thought."]);
     const [a, b] = itemIds;
@@ -296,23 +304,21 @@ describe("QA #130: a worth line the user had dealt with stays in the rest when i
     await expireAt(env, ann.token, a, t.expires_at);
     expect((await call(env, "GET", `/v1/items/${b}`, { token: ann.token })).status).toBe(404);
     const d = await digest(env, ann.token);
-    expect(d.rest).toEqual([]);
-    expect(d.counts).toEqual({ saved: 2, worth: 2 });
-    expect(byId(d.worth)[a]).toEqual(stays(a));
-    expect(byId(d.worth)[b]).toEqual(stays(b));
+    expect(d.worth).toEqual([]);
+    expect(d.counts).toEqual({ saved: 2, worth: 0 });
+    expect(d.rest).toEqual([gone(a), gone(b)]);
   });
 
-  it("QA #130 ⑥: never marked, never queued, no note, then it expires: the line stays in worth and is counted", async () => {
+  it("QA #130 ⑥: never marked, never queued, no note, then it expires: the line is in the rest with no mark and is not counted (core#148)", async () => {
     const env = makeEnv();
     const { ann, itemIds } = await withDigest(env, ["First thought.", "Second thought."]);
     const [a, b] = itemIds;
     const t = await term(env, a);
     await expireAt(env, ann.token, a, t.expires_at);
     const d = await digest(env, ann.token);
-    expect(d.rest).toEqual([]);
-    expect(d.counts).toEqual({ saved: 2, worth: 2 });
-    expect(byId(d.worth)[a]).toEqual(stays(a));
-    expect(byId(d.worth)[b]).toEqual(stays(b));
+    expect(d.worth).toEqual([]);
+    expect(d.counts).toEqual({ saved: 2, worth: 0 });
+    expect(d.rest).toEqual([gone(a), gone(b)]);
   });
 
   it("QA #130 the reported case: two lines marked seen read 2/0; one deleted, still 2/0; the other expires, still 2/0", async () => {
@@ -361,16 +367,17 @@ describe("QA #130: a worth line the user had dealt with stays in the rest when i
     for (const id of [e, b, c, d4]) await remove(env, ann.token, id);
 
     const after = await digest(env, ann.token);
-    expect(after.counts).toEqual({ saved: 6, worth: 2 });
-    expect(after.worth.map((w: any) => w.item_id)).toEqual(order.filter((id: string) => id === c || id === f));
-    expect(after.rest.map((r: any) => r.item_id)).toEqual(order.filter((id: string) => [a, b, d4, e].includes(id)));
+    // c was deleted untouched: since core#148 its line is in the rest too, and only f is counted (before: c and f).
+    expect(after.counts).toEqual({ saved: 6, worth: 1 });
+    expect(after.worth.map((w: any) => w.item_id)).toEqual([f]);
+    expect(after.rest.map((r: any) => r.item_id)).toEqual(order.filter((id: string) => [a, b, c, d4, e].includes(id)));
     for (const x of [...after.worth, ...after.rest]) expect(x.title).toBe(titles[x.item_id]);
     const rest = byId(after.rest);
     expect(rest[a]).toMatchObject({ signal: "seen", available: true, can_restore: true });
     expect(rest[b]).toEqual(dealtWith(b, "not_interested"));
     expect(rest[d4]).toEqual(dealtWith(d4, null));
     expect(rest[e]).toEqual(dealtWith(e, "seen"));
-    expect(byId(after.worth)[c]).toEqual(stays(c));
+    expect(rest[c]).toEqual(gone(c));
 
     // The stored snapshot: the worth lines are not rewritten; the entries differ only by what was noted on b, d4 and e.
     const last = await stored();
@@ -418,14 +425,17 @@ describe("QA #130: a worth line the user had dealt with stays in the rest when i
     await expireAt(env, ann.user.token, a1, t.expires_at);
     expect(await db(env, "SELECT COUNT(*) AS n FROM items WHERE archived_at = ?", t.expires_at)).toEqual([{ n: 5 }]);
 
+    // The third of Ann's and the second of Bob's were never dealt with: since core#148 their lines are in the rest
+    // as well, with no mark, and are not counted (before: under worth, counted).
     const da = await digest(env, ann.user.token);
-    expect(da.counts).toEqual({ saved: 3, worth: 1 });
+    expect(da.counts).toEqual({ saved: 3, worth: 0 });
     expect(byId(da.rest)[a1]).toEqual(dealtWith(a1, "seen"));
     expect(byId(da.rest)[a2]).toEqual(dealtWith(a2, "not_interested"));
-    expect(da.worth).toEqual([stays(a3)]);
+    expect(byId(da.rest)[a3]).toEqual(gone(a3));
+    expect(da.worth).toEqual([]);
     const dbob = await digest(env, bob.user.token);
-    expect(dbob.counts).toEqual({ saved: 2, worth: 1 });
-    expect(dbob.rest).toEqual([dealtWith(b1, "seen")]);
-    expect(dbob.worth).toEqual([stays(b2)]);
+    expect(dbob.counts).toEqual({ saved: 2, worth: 0 });
+    expect(dbob.rest).toEqual([dealtWith(b1, "seen"), gone(b2)]);
+    expect(dbob.worth).toEqual([]);
   });
 });

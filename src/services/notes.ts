@@ -175,6 +175,63 @@ export async function createNote(env: Env, user: UserRow, input: NewNote, withNo
   return note;
 }
 
+/**
+ * Statements that remove one note of the user's, and what names it (core#148). `?1` is the user, `?2` the note.
+ * They go into one batch, in this order, and the last one removes the note's row: what it says it changed tells
+ * whether this batch was the one that removed the note.
+ *
+ * 1. The note's references to its files come off. The files are the ones the note's row names as the batch runs,
+ *    so they come off exactly when this batch is the one that removes the row: the same DELETE sent twice reads the
+ *    note twice, and the second batch finds no row and takes nothing off (as for an item, core#69). The caller
+ *    asks deleteIfUnreferenced about each file afterwards.
+ * 2. The answer kept under the Idempotency-Key the note was saved with (`pasteNote`, `saveNote`) goes: the same key
+ *    sent again is then not answered with the deleted note, it saves a new one. The answer is found by the note's
+ *    id in its body; the two scopes are read by the table's own key (user, scope), so only the answers still kept
+ *    for notes this user saved are opened.
+ * 3. A turn of a conversation the note was kept from no longer names it, so that answer can be kept once more.
+ * 4. Every answer of the user's conversations that lists the note among what was read for it (`read.notes`) has
+ *    that whole entry taken out: id and title. Nothing else of the answer is touched. The list is written back in
+ *    its order (the subquery with ORDER BY, as in keepHandledLines). An answer whose stored JSON cannot be read, or
+ *    whose list is not a list of objects, is left alone: one odd row must not make every delete fail.
+ *    item_thread_turns has no index on the note: 3 and 4 read the turns of this user, found by the user in
+ *    `item_thread_turn_order`. They are the conversations of the items the user still has.
+ * 5. The row of the quick-find index. It has no key of its own to be found by, so the index table is read through
+ *    once, as it is when an account is deleted.
+ * 6. The note.
+ *
+ * What is not touched: the item the note came out of (its analysis, its mark, its term, its place in the queue or
+ * out of it), the day's counts (`daily_counts.notes` records that a note was kept that day), the digests, and the
+ * words of every question and answer.
+ */
+export function deleteNoteStatements(env: Env, userId: string, noteId: string): D1PreparedStatement[] {
+  const listed = "json_each(item_thread_turns.answer, '$.read.notes')";
+  // The id of an entry is read from the answer itself, by the entry's path: on a valid answer that never fails,
+  // whatever the entry is.
+  const idOf = (e: string) => `json_extract(item_thread_turns.answer, ${e}.fullkey || '.id')`;
+  return [
+    env.DB.prepare(
+      `UPDATE assets SET refs = MAX(0, refs - 1) WHERE user_id = ?1 AND id IN (
+         SELECT f.value FROM notes n, json_each(CASE WHEN json_valid(n.asset_ids) THEN n.asset_ids ELSE '[]' END) f WHERE n.user_id = ?1 AND n.id = ?2)`,
+    ).bind(userId, noteId),
+    env.DB.prepare(
+      `DELETE FROM idempotency WHERE user_id = ?1 AND (scope = 'pasteNote' OR (scope >= 'saveNote:' AND scope < 'saveNote;'))
+         AND CASE WHEN json_valid(body) THEN json_extract(body, '$.id') = ?2 ELSE 0 END`,
+    ).bind(userId, noteId),
+    env.DB.prepare("UPDATE item_thread_turns SET note_id = NULL WHERE user_id = ?1 AND note_id = ?2").bind(userId, noteId),
+    env.DB.prepare(
+      `UPDATE item_thread_turns SET answer = json_set(answer, '$.read.notes', json((
+         SELECT json_group_array(json(kept.value)) FROM (SELECT e.value FROM ${listed} e WHERE ${idOf("e")} IS NOT ?2 ORDER BY e.key) kept)))
+       WHERE user_id = ?1 AND CASE WHEN json_valid(answer) THEN
+         json_type(answer, '$.read.notes') = 'array'
+         AND NOT EXISTS (SELECT 1 FROM ${listed} e WHERE e.type <> 'object')
+         AND EXISTS (SELECT 1 FROM ${listed} e WHERE ${idOf("e")} = ?2)
+       ELSE 0 END`,
+    ).bind(userId, noteId),
+    env.DB.prepare("DELETE FROM notes_fts WHERE user_id = ?1 AND note_id = ?2").bind(userId, noteId),
+    env.DB.prepare("DELETE FROM notes WHERE user_id = ?1 AND id = ?2").bind(userId, noteId),
+  ];
+}
+
 /** Statements that take an item out of the deep-read queue; its report goes with it. */
 export function leaveQueueStatements(env: Env, userId: string, itemId: string): D1PreparedStatement[] {
   return [

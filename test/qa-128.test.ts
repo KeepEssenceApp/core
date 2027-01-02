@@ -168,7 +168,7 @@ describe("QA #128: an item a note came out of has been handled, so its digest li
     expect(rest[b]).toMatchObject(NOTED);
   });
 
-  it("QA #128: the note stands after its item is deleted, so the line stays in the rest and does not come back to be counted", async () => {
+  it("QA #128: the note stands after its item is deleted, so the line stays in the rest and does not come back to be counted; a deleted item without a note is in the rest too (core#148)", async () => {
     const env = makeEnv();
     const { ann, helper, itemIds } = await withDigest(env, ["First thought.", "Second thought."]);
     const [a, b] = itemIds;
@@ -176,10 +176,14 @@ describe("QA #128: an item a note came out of has been handled, so its digest li
     expect((await call(env, "DELETE", `/v1/items/${a}`, { token: ann.token })).status).toBe(204);
     expect((await call(env, "DELETE", `/v1/items/${b}`, { token: ann.token })).status).toBe(204);
     const d = await digest(env, ann.token);
-    // b had no note: a deleted item keeps its line where it was, as before this change.
-    expect(d.worth).toEqual([expect.objectContaining({ item_id: b, available: false })]);
-    expect(d.rest).toEqual([expect.objectContaining({ item_id: a, signal: null, in_queue: false, available: false, can_restore: false })]);
-    expect(d.counts).toEqual({ saved: 2, worth: 1 });
+    // b had no note. Since core#148 the line of an item that is gone is in the rest whatever was done with it
+    // (acceptance K44): before, it kept its place under worth, could not be opened, and was counted.
+    expect(d.worth).toEqual([]);
+    expect(d.rest).toEqual([
+      expect.objectContaining({ item_id: a, signal: null, in_queue: false, available: false, can_restore: false }),
+      expect.objectContaining({ item_id: b, signal: null, in_queue: false, available: false, can_restore: false }),
+    ]);
+    expect(d.counts).toEqual({ saved: 2, worth: 0 });
   });
 
   it("QA #128: in a digest of more than 80 items a note about a later item is found too", async () => {

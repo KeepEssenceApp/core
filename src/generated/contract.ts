@@ -2254,6 +2254,32 @@ export const CONTRACT: Contract = {
       "body": null
     },
     {
+      "operationId": "deleteNote",
+      "method": "DELETE",
+      "path": "/v1/notes/{id}",
+      "auth": "device",
+      "tier": "manage",
+      "tool": null,
+      "readOnly": false,
+      "key": null,
+      "keySwitch": null,
+      "keyAction": null,
+      "idempotent": false,
+      "params": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "bodyType": null,
+      "bodyRequired": false,
+      "body": null
+    },
+    {
       "operationId": "requestUpload",
       "method": "POST",
       "path": "/v1/assets",
