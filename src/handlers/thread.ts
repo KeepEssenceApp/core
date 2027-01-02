@@ -36,6 +36,17 @@ const LEASE_MARGIN = 15_000;
 const OWNER = "user_id = ?1 AND item_id = ?2";
 const LIVE = "EXISTS (SELECT 1 FROM items WHERE user_id = ?1 AND id = ?2 AND archived_at IS NULL)";
 const LATEST = `(SELECT id FROM item_thread_turns WHERE ${OWNER} ORDER BY seq DESC LIMIT 1)`;
+/**
+ * The answer as it is stored (?5 is its JSON): without the notes it lists that are no longer there. The notes were
+ * read before the wait for the model, and the user may have deleted one of them during it. The delete takes a note out
+ * of the answers stored by then (`deleteNoteStatements`); this one is stored only now, so it looks itself. The entries
+ * that stay keep their order, and the id of an entry is read from the answer by the entry's path, as the delete does.
+ */
+const STORED_ANSWER = `json_set(?5, '$.read.notes', json((
+  SELECT json_group_array(json(kept.value)) FROM (
+    SELECT e.value FROM json_each(?5, '$.read.notes') e
+    WHERE EXISTS (SELECT 1 FROM notes WHERE user_id = ?1 AND id = json_extract(?5, e.fullkey || '.id'))
+    ORDER BY e.key) kept)))`;
 
 const waitMs = (cx: Cx) => num(cx.env.ASK_TIMEOUT_MS, 45_000);
 
@@ -122,9 +133,9 @@ async function generate(cx: Cx, turn: ThreadTurn) {
       active,
       // Only the attempt that is still waiting takes the answer, and only while its item is there: a stopped turn,
       // one asked again, one of a conversation that was started anew or of an item that was deleted meanwhile leaves
-      // a late answer out.
+      // a late answer out. A note the answer read that was deleted meanwhile is left out of what it lists.
       save: (answer) =>
-        sql(cx, `UPDATE item_thread_turns SET status = 'answered', answer = ?5, failure = NULL WHERE ${OWNER} AND id = ?3 AND attempt = ?4 AND status = 'pending' AND deadline > ?6 AND ${LIVE}`,
+        sql(cx, `UPDATE item_thread_turns SET status = 'answered', answer = ${STORED_ANSWER}, failure = NULL WHERE ${OWNER} AND id = ?3 AND attempt = ?4 AND status = 'pending' AND deadline > ?6 AND ${LIVE}`,
           turn.id, turn.attempt, JSON.stringify(answer), now()),
     });
   } catch (e) {
