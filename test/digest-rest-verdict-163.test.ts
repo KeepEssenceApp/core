@@ -103,13 +103,14 @@ describe("core#163: a line of a digest's rest carries the verdict of its item", 
       expect(rest[skip]).toEqual({ item_id: skip, title: "Teapot", site: null, signal: null, verdict: "skippable", in_queue: false, available: true, can_restore: false });
     });
 
-    it("a worth line not dealt with whose item was deleted stays a worth line, as before", async () => {
+    it("a worth line not dealt with whose item was deleted is a line of the rest too, with the verdict the digest wrote down (core#148)", async () => {
       const env = makeEnv({ DELETE_COPIES_ON_USER_DELETE: copies });
       const { ann, worth } = await withDay(env);
       await remove(env, ann.token, worth);
       const d = await digest(env, ann.token);
-      expect(d.worth).toEqual([{ ...worthLine(worth), available: false }]);
-      expect(byId(d.rest)[worth]).toBeUndefined();
+      // Before core#148 it stayed a worth line with `available: false` (acceptance K44 puts every line whose item is gone in the rest).
+      expect(d.worth).toEqual([]);
+      expect(byId(d.rest)[worth]).toEqual({ item_id: worth, title: "Cooler water", site: null, signal: null, verdict: "worth_deep_dive", in_queue: false, available: false, can_restore: false });
     });
   });
 });

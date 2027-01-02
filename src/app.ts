@@ -81,6 +81,7 @@ export const HANDLERS: Record<string, Handler> = {
   listNotes: reading.listNotes,
   pasteNote: reading.pasteNote,
   getNote: reading.getNote,
+  deleteNote: reading.deleteNote,
   requestUpload,
   completeUpload,
   getAsset,

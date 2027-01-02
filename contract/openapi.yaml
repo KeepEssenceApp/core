@@ -13,7 +13,9 @@ info:
       (`sendItemThreadQuestion`, and `updateItemThreadTurn` with `retry`): there the user has asked
       and waits for the answer.
     - Saving and submitting require an `Idempotency-Key` header. The same key within 7 days
-      returns the first response.
+      returns the first response. One exception: the answer kept for a note that was saved
+      (`pasteNote`, `saveNote`) is deleted with that note (`deleteNote`), and the same key
+      sent again after that saves a new note.
     - Errors are `{ "error": { "code", "message" } }`. `code` is one of `x-error-codes`.
       `message` is written for whoever sent the request and is in the language of that
       request, by the rule of the next point.
@@ -1554,6 +1556,7 @@ paths:
         - key: []
       responses:
         "204": { description: Deleted }
+        "404": { $ref: "#/components/responses/Error" }
 
   /v1/items/{id}/attachments:
     parameters:
@@ -2220,6 +2223,48 @@ paths:
               schema: { $ref: "#/components/schemas/Note" }
             text/markdown:
               schema: { type: string }
+        "404": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [settings]
+      operationId: deleteNote
+      summary: Delete a note. It disappears at once and cannot be restored.
+      description: |
+        Deletes one note of the calling user. Only the user does this, from a device of theirs:
+        the operation is not open to a key and is no tool on the assistant endpoint, so no
+        assistant deletes a note. It is written as `deleteItem` is: the tier is `manage`, the
+        answer is 204 without a body, and there is no `Idempotency-Key`. A note that is not
+        there is answered 404 `not_found`: one that never was, one of another user, and one
+        that was deleted before. So the same delete sent a second time is answered 404, and a
+        client that gets it knows the note is gone.
+
+        From then on no read has the note: not `listNotes` (with `q`, with `item_id`, or with
+        neither), not `getNote`, not `exportData`. An assistant's lookup
+        (`searchDigestsAndNotes`) does not find it, and it is handed to no assistant and to no
+        answer as context. What the note remembered of the item it came out of (`origin`: the
+        item's title and its address) goes with it. The note no longer holds the files it
+        carried (`asset_ids`). A file that nothing else refers to goes with the note: it is in
+        no export and no longer counts towards the storage quota. A file that an item or
+        another note refers to is not touched, and whether it counts stays the rule of
+        `requestUpload`. The answer the core kept under the `Idempotency-Key` when the note was
+        saved (`pasteNote`, `saveNote`) is deleted with the note: the same key sent again is
+        not answered with the deleted note, it saves a new one.
+
+        The item the note came out of is not touched: it stays, with its analysis, its mark
+        and its expiry as they are, and it is not put back into the deep-read queue. In the
+        conversations about items (`getItemThread`) no word of a question or of an answer is
+        changed; what names the note is taken out of them, in two places. The turn the note was
+        kept from no longer names it: its `note_id` is null again, and that answer can be kept
+        as a note once more (`updateItemThreadTurn` with `keep`). And an answer that was handed
+        the note, in any conversation of the user, no longer lists it: the whole entry of the
+        note is taken out of `read.notes`, its id and its title, and the other entries stay as
+        they are.
+
+        The other way round, deleting an item (`deleteItem`) does not delete the notes that
+        came out of it, and neither does the item's expiry. They stay, each with what it
+        remembers of the item, until the user deletes them here, one at a time.
+      x-tier: manage
+      responses:
+        "204": { description: Deleted }
         "404": { $ref: "#/components/responses/Error" }
 
   /v1/assets:
@@ -3849,7 +3894,7 @@ components:
             preference: { type: boolean, description: The user's preference note. }
             notes:
               type: array
-              description: The user's notes that were given, at most 8.
+              description: "The user's notes that were given, at most 8. A note the user has deleted since is no longer listed (`deleteNote`)."
               items:
                 type: object
                 required: [id, title]
@@ -3886,7 +3931,7 @@ components:
                   - { $ref: "#/components/schemas/ThreadAnswer" }
                   - { type: "null" }
               failure: { type: [string, "null"], description: "One sentence on why there is no answer, for a `failed` turn, in the language of the request that reads it." }
-              note_id: { type: [string, "null"], description: The note this answer was kept as. }
+              note_id: { type: [string, "null"], description: "The note this answer was kept as. Null while it is not kept, and null again once that note was deleted (`deleteNote`)." }
 
     Digest:
       type: object
@@ -3912,7 +3957,7 @@ components:
               site: { type: [string, "null"], description: "Name of the source site, the same value as the item's `site`. Never the raw address. Null when the item has no source or was deleted." }
               line: { type: string }
               verdict: { $ref: "#/components/schemas/Verdict" }
-              available: { type: boolean, description: False once the item was deleted; the line stays. }
+              available: { type: boolean, description: "True on every line here. A line whose item is no longer there (deleted, or expired) is listed in `rest`, where `available` is false: the line stays, and it cannot be opened." }
               in_queue: { type: boolean }
         rest:
           type: array
